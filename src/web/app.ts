@@ -25,6 +25,7 @@ import {
 } from "../pipeline/processJob.js";
 import { addResume, loadProfile, resumePath, saveProfile } from "../profile/store.js";
 import { getPairingCode, rotatePairingCode } from "../telegram/pairing.js";
+import { createTelegramState } from "../telegram/state.js";
 import { INTAKE_PATH, mountIntakeApi } from "./api.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
 import { renderJob, renderJobs, renderLogins, renderReveal, renderSetup, type JobSummary } from "./views.js";
@@ -295,6 +296,8 @@ export function createApp(deps: AppDeps): Hono {
       deps.onSecretsChanged(rest);
     }
     rotatePairingCode(deps.paths);
+    // The remembered question and hand-off messages belong to the chat that was just unbound.
+    createTelegramState(deps.paths).clearChatLinks();
     return c.redirect("/setup?saved=1");
   });
 

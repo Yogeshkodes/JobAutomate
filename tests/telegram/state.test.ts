@@ -97,6 +97,27 @@ describe("TelegramState", () => {
     expect(s.lookupMessage(2)).toEqual({ jobId: 6, kind: "question" });
   });
 
+  test("clearChatLinks forgets every message link and pending delivery but keeps the offset and pairing code", () => {
+    const s = createTelegramState(p);
+    const code = getPairingCode(p);
+    s.setOffset(77);
+    s.rememberMessage(1, { jobId: 5, kind: "question" });
+    s.rememberMessage(2, { jobId: 6, kind: "handoff" });
+    s.addPendingDelivery(5);
+    s.clearChatLinks();
+    expect(s.lookupMessage(1)).toBeUndefined();
+    expect(s.lookupMessage(2)).toBeUndefined();
+    expect(s.listPendingDeliveries()).toEqual([]);
+    expect(s.getOffset()).toBe(77);
+    expect(s.getPairingCode()).toBe(code);
+    expect(createTelegramState(p).lookupMessage(1)).toBeUndefined();
+  });
+
+  test("clearChatLinks on a fresh store does not create the file", () => {
+    createTelegramState(p).clearChatLinks();
+    expect(fs.existsSync(p.telegramStateFile)).toBe(false);
+  });
+
   test("setOffset rejects values that are not non-negative integers", () => {
     const s = createTelegramState(p);
     expect(() => s.setOffset(-1)).toThrow();

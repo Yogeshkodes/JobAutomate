@@ -8,6 +8,7 @@ import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
 import { getPairingCode } from "../../src/telegram/pairing.js";
+import { createTelegramState } from "../../src/telegram/state.js";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type Settings } from "../../src/config/settings.js";
 import { openDb } from "../../src/db/db.js";
 import { JobRepo, makeDedupKey, type JobRow } from "../../src/db/jobs.js";
@@ -287,6 +288,19 @@ describe("telegram and extension settings", () => {
     expect(after).toMatchObject(SECRETS);
     expect(getPairingCode(paths)).not.toBe(before);
     expect(await (await req(app, "/setup")).text()).toMatch(/Paired:\s*<strong>no<\/strong>/);
+  });
+
+  test("Unpair also forgets the Telegram message links and pending deliveries", async () => {
+    const { app, paths } = setup();
+    saveSecrets(paths, { ...SECRETS, telegramChatId: 555 });
+    const state = createTelegramState(paths);
+    state.setOffset(9);
+    state.rememberMessage(4, { jobId: 1, kind: "question" });
+    state.addPendingDelivery(1);
+    expect((await post(app, "/telegram/unpair", {})).status).toBe(302);
+    expect(state.lookupMessage(4)).toBeUndefined();
+    expect(state.listPendingDeliveries()).toEqual([]);
+    expect(state.getOffset()).toBe(9);
   });
 
   test("Unpair with nothing saved just rotates the code", async () => {

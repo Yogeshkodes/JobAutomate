@@ -44,6 +44,11 @@ export type TelegramState = {
   lookupMessage(messageId: number): MessageRef | undefined;
   /** Drops every remembered message of one job. */
   forgetJobMessages(jobId: number): void;
+  /**
+   * Forgets every message link and pending delivery. Used when the chat is unpaired or a new chat is
+   * bound: those links point at messages in the old chat. The offset and pairing code stay.
+   */
+  clearChatLinks(): void;
   addPendingDelivery(jobId: number): void;
   removePendingDelivery(jobId: number): void;
   listPendingDeliveries(): number[];
@@ -83,6 +88,13 @@ export function createTelegramState(p: Paths): TelegramState {
       if (state.messageToJob === undefined) return;
       const kept = Object.fromEntries(Object.entries(state.messageToJob).filter(([, ref]) => ref.jobId !== jobId));
       write({ ...state, messageToJob: kept });
+    },
+
+    clearChatLinks() {
+      const state = read();
+      if (state.messageToJob === undefined && state.pendingDeliveries === undefined) return;
+      const { messageToJob: _links, pendingDeliveries: _pending, ...rest } = state;
+      write(rest);
     },
 
     addPendingDelivery(jobId) {

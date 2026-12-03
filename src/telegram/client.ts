@@ -41,6 +41,13 @@ const UpdateSchema = z.looseObject({
           }),
         )
         .optional(),
+      document: z
+        .looseObject({
+          file_id: z.string(),
+          mime_type: z.string().optional(),
+          file_size: z.number().optional(),
+        })
+        .optional(),
       reply_to_message: z.looseObject({ message_id: z.number().int() }).optional(),
       forward_origin: z.looseObject({}).optional(),
       forward_date: z.number().optional(),
@@ -60,6 +67,26 @@ const UpdateSchema = z.looseObject({
 
 export type TelegramUpdate = z.infer<typeof UpdateSchema>;
 
+// What is left of an update that failed the full check: just its id, so the caller can still move
+// the offset past it. Without this one odd update would be re-delivered, and fail, forever.
+const UpdateIdSchema = z.looseObject({ update_id: z.number().int() });
+
+/** Keeps every well-formed update; a malformed one is reduced to `{ update_id }`; entries with no id are dropped. */
+function parseUpdates(result: unknown): TelegramUpdate[] | null {
+  if (!Array.isArray(result)) return null;
+  const updates: TelegramUpdate[] = [];
+  for (const entry of result) {
+    const full = UpdateSchema.safeParse(entry);
+    if (full.success) {
+      updates.push(full.data);
+      continue;
+    }
+    const idOnly = UpdateIdSchema.safeParse(entry);
+    if (idOnly.success) updates.push({ update_id: idOnly.data.update_id });
+  }
+  return updates;
+}
+
 const SentMessageSchema = z.looseObject({ message_id: z.number().int() });
 const FileSchema = z.looseObject({ file_path: z.string().optional(), file_size: z.number().optional() });
 const EditResultSchema = z.union([z.boolean(), SentMessageSchema]);
@@ -67,7 +94,11 @@ const EditResultSchema = z.union([z.boolean(), SentMessageSchema]);
 export type Button = { text: string; data: string };
 
 export type TelegramClient = {
-  /** Long poll. `offset` is the next update id wanted; pass a signal to stop a poll that is waiting. */
+  /**
+   * Long poll. `offset` is the next update id wanted; pass a signal to stop a poll that is waiting
+   * (an abort surfaces as a "network" error, so callers check `signal.aborted` first). Each update is
+   * checked on its own: a malformed one comes back as `{ update_id }` alone, never failing the batch.
+   */
   getUpdates(offset: number, timeoutSec: number, signal?: AbortSignal): Promise<TelegramUpdate[]>;
   sendMessage(chatId: number, text: string, opts?: { replyTo?: number; buttons?: Button[][] }): Promise<{ messageId: number }>;
   sendDocument(chatId: number, filePath: string, filename: string, caption?: string): Promise<{ messageId: number }>;
@@ -153,6 +184,8 @@ export function createTelegramClient(
     const env = parsed.data;
     if (!env.ok) {
       const status = env.error_code ?? response.status;
+      // The token is part of every method URL, and Telegram answers 404 when it does not exist.
+      if (status === 404) throw new TelegramError("unauthorized", "Telegram does not know this bot token");
       throw failure(status, env.description ?? `error ${status}`, env.parameters?.retry_after);
     }
     return env.result;
@@ -215,12 +248,15 @@ export function createTelegramClient(
   return {
     async getUpdates(offset, timeoutSec, signal) {
       const timeout = AbortSignal.timeout(timeoutSec * 1000 + POLL_GRACE_MS);
-      return call(
+      const result = await call(
         "getUpdates",
         { offset, timeout: timeoutSec, allowed_updates: ["message", "callback_query"] },
-        z.array(UpdateSchema),
+        z.unknown(),
         signal ? AbortSignal.any([signal, timeout]) : timeout,
       );
+      const updates = parseUpdates(result);
+      if (updates === null) throw new TelegramError("network", "Telegram sent an unexpected response (getUpdates)");
+      return updates;
     },
 
     async sendMessage(chatId, text, opts) {

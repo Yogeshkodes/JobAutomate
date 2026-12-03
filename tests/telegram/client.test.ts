@@ -107,8 +107,39 @@ describe("getUpdates", () => {
     expect(got[1]?.callback_query?.message?.chat.id).toBe(42);
   });
 
-  test("an update with an unexpected shape fails as a network error without the token", async () => {
-    const { client } = make(ok([{ nothing: true }]));
+  test("keeps the document fields the bot needs for screenshots sent as files", async () => {
+    const update = {
+      update_id: 3,
+      message: { message_id: 8, chat: { id: 42 }, document: { file_id: "doc1", mime_type: "image/png", file_size: 123 } },
+    };
+    const { client } = make(ok([update]));
+    const got = await client.getUpdates(0, 30);
+    expect(got[0]?.message?.document).toMatchObject({ file_id: "doc1", mime_type: "image/png", file_size: 123 });
+  });
+
+  test("a malformed update is skipped but its update_id is still returned so the offset can pass it", async () => {
+    const good = { update_id: 10, message: { message_id: 1, chat: { id: 42 }, text: "ok" } };
+    const badMessage = { update_id: 11, message: { message_id: "not a number", chat: { id: 42 }, text: "SECRET-TEXT" } };
+    const badCallback = { update_id: 12, callback_query: { id: 5 } };
+    const { client } = make(ok([good, badMessage, badCallback]));
+    const got = await client.getUpdates(0, 30);
+    expect(got.map((u) => u.update_id)).toEqual([10, 11, 12]);
+    expect(got[0]?.message?.text).toBe("ok");
+    expect(got[1]?.message).toBeUndefined();
+    expect(got[1]?.callback_query).toBeUndefined();
+    expect(JSON.stringify(got[1])).not.toContain("SECRET-TEXT");
+    expect(got[2]?.callback_query).toBeUndefined();
+  });
+
+  test("an entry without a usable update_id is dropped without failing the whole batch", async () => {
+    const good = { update_id: 4, message: { message_id: 1, chat: { id: 42 }, text: "ok" } };
+    const { client } = make(ok([{ nothing: true }, { update_id: "x" }, null, good]));
+    const got = await client.getUpdates(0, 30);
+    expect(got.map((u) => u.update_id)).toEqual([4]);
+  });
+
+  test("a result that is not a list fails as a network error without the token", async () => {
+    const { client } = make(ok({ not: "a list" }));
     const err = await errorOf(client.getUpdates(0, 30));
     expect(err.code).toBe("network");
     expect(err.message).not.toContain(TOKEN);
@@ -346,10 +377,20 @@ describe("errors", () => {
     expect(err.message).not.toContain("SECRET");
   });
 
-  test("400, 403 and 404 are bad_request", async () => {
-    for (const code of [400, 403, 404]) {
+  test("400 and 403 are bad_request", async () => {
+    for (const code of [400, 403]) {
       const { client } = make(fail(code, code, "nope"));
       expect((await errorOf(client.getFile("x"))).code).toBe("bad_request");
+    }
+  });
+
+  test("a 404 on a Bot API method means the token is wrong: unauthorized, with no token in the message", async () => {
+    const { client } = make(fail(404, 404, "Not Found"));
+    for (const call of [() => client.getUpdates(0, 30), () => client.sendMessage(42, "hi"), () => client.getFile("x")]) {
+      const err = await errorOf(call());
+      expect(err.code).toBe("unauthorized");
+      expect(err.message).not.toContain(TOKEN);
+      expect(err.message).not.toContain("api.telegram.org");
     }
   });
 
