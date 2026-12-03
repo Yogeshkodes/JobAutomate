@@ -113,16 +113,39 @@ export const SCAN_SCRIPT = `(() => {
 })()`;
 
 /**
- * Links and buttons that might lead to an application. Buttons inside a form are left out on
- * purpose: they are submit controls, and the tool must never submit anything while discovering.
+ * Elements that are clearly navigation: links with an http(s) address, and buttons that are not
+ * submit controls. The tool must never submit anything while discovering, so a button is left out
+ * when it is explicitly type=submit, belongs to a form (inside it or through the form attribute),
+ * or sits in any container (below the page body) that holds fillable fields, which covers
+ * framework forms without a form tag.
  */
 export const APPLY_CANDIDATES_SCRIPT = `(() => {
+  const MARK = ${JSON.stringify(FORM_MARK_ATTRIBUTE)};
   const isVisible = (el) => (typeof el.checkVisibility === "function" ? el.checkVisibility() : true);
+  const NOT_FIELDS = ["hidden", "submit", "button", "reset", "image"];
+  const isField = (el) =>
+    el.tagName !== "INPUT" || !NOT_FIELDS.includes((el.getAttribute("type") || "text").toLowerCase());
+  const holdsFields = (root) => Array.from(root.querySelectorAll("input, textarea, select")).some(isField);
+  const partOfAForm = (el) => {
+    if (el.closest("form") || el.closest("[" + MARK + "]")) return true;
+    for (let p = el.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+      if (holdsFields(p)) return true;
+    }
+    return false;
+  };
+  const isHttpLink = (el) => typeof el.href === "string" && /^https?:\\/\\//i.test(el.href);
+  const isSubmitControl = (el) =>
+    (el.getAttribute("type") || "").toLowerCase() === "submit" ||
+    el.hasAttribute("form") ||
+    Boolean(el.form) ||
+    partOfAForm(el);
+
   return Array.from(document.querySelectorAll(${JSON.stringify(APPLY_CANDIDATE_SELECTOR)}))
     .map((el, index) => {
       const isLink = el.tagName === "A";
       const text = (el.innerText || el.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ");
-      const usable = isVisible(el) && !el.disabled && (isLink || !el.closest("form"));
+      const navigates = isLink ? isHttpLink(el) : !isSubmitControl(el);
+      const usable = isVisible(el) && !el.disabled && navigates;
       return usable && text.length > 0 && text.length <= 80
         ? { index, text, href: isLink ? el.href : null }
         : null;

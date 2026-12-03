@@ -124,6 +124,16 @@ export async function startFixtureServer(): Promise<FixtureServer> {
         return;
       }
 
+      // A real HTTP redirect, for tests that check where the browser is sent: /redirect?to=<url>.
+      if (req.method === "GET" && pathname === "/redirect") {
+        const to = new URL(req.url ?? "/", "http://fixture.local").searchParams.get("to");
+        if (to) {
+          res.writeHead(302, { location: to });
+          res.end();
+          return;
+        }
+      }
+
       const file = req.method === "GET" || req.method === "HEAD" ? resolveFixtureFile(pathname) : null;
       if (file) sendFile(res, file);
       else notFound(res);

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Quick apply</title></head>
+<body>
+  <h1>Quick apply</h1>
+  <!-- A framework-style form: no form tag, two fields, and buttons that submit by script. -->
+  <div id="app">
+    <input name="email" type="text" placeholder="Email">
+    <input name="phone" type="text" placeholder="Phone">
+    <button class="btn" onclick="fetch('/submitted', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'x=1' })">Apply</button>
+    <div role="button" tabindex="0" onclick="fetch('/submitted', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'x=2' })">Apply now</div>
+  </div>
+</body>
+</html>

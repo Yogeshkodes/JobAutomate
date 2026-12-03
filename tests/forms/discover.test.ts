@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Page } from "playwright";
 import { launchTestBrowser } from "../../src/browser/browser.js";
 import { findApplicationForm, isBlocker } from "../../src/forms/discover.js";
+import { isLinkedIn } from "../../src/intake/intake.js";
 import type { Blocker, FormHandle } from "../../src/forms/types.js";
 import { startFixtureServer } from "../helpers/fixtureServer.js";
 
@@ -192,6 +193,191 @@ describe("findApplicationForm", () => {
     expect(blocker.kind).toBe("not_found");
     expect(page.url()).toBe(`${MOCK_ORIGIN}/job`);
     expect(posts).toEqual([]);
+  });
+
+  describe("controls that could submit something", () => {
+    function watchPosts(): string[] {
+      const posts: string[] = [];
+      page.on("request", (req) => {
+        if (req.method() === "POST") posts.push(req.url());
+      });
+      return posts;
+    }
+
+    it.each([
+      ["a button outside the form that submits it through the form attribute", "/submit-outside-form.html"],
+      ["buttons of a framework form that has no form tag", "/submit-div-form.html"],
+      ["mailto:, tel: and javascript: apply links", "/non-http-apply-links.html"],
+    ])("never clicks %s", async (_name, path) => {
+      const posts = watchPosts();
+      const blocker = expectBlocker(await findApplicationForm(page, server.url(path)));
+      expect(blocker.kind).toBe("not_found");
+      expect(page.url()).toBe(server.url(path));
+      expect(posts).toEqual([]);
+      expect(server.submissions).toEqual([]);
+    });
+
+    it("still follows a plain Apply button that sits next to a search box", async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title><header><input type="search" name="q"></header><main><button onclick="location.href='/form'">Apply now</button></main>`,
+        "/form": `<title>Form</title>${THREE_FIELD_FORM}`,
+      });
+      const handle = expectForm(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(handle.url).toBe(`${MOCK_ORIGIN}/form`);
+    });
+
+    it("does not treat Submit application as an apply label", async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title><a href="/form">Submit application</a>`,
+        "/form": `<title>Form</title>${THREE_FIELD_FORM}`,
+      });
+      const blocker = expectBlocker(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(blocker.kind).toBe("not_found");
+    });
+  });
+
+  describe("browser errors", () => {
+    it("returns not_found when a script evaluation fails", async () => {
+      vi.spyOn(page.mainFrame(), "evaluate").mockRejectedValue(
+        new Error("Execution context was destroyed, most likely because of a navigation"),
+      );
+      const blocker = expectBlocker(await findApplicationForm(page, server.url("/simple-form.html")));
+      expect(blocker.kind).toBe("not_found");
+      expect(blocker.url).toBe(server.url("/simple-form.html"));
+      expect(blocker.detail).not.toBe("");
+    });
+
+    it("scans again once when the page navigates during the first scan", async () => {
+      const evaluate = vi.spyOn(page.mainFrame(), "evaluate");
+      evaluate.mockRejectedValueOnce(
+        new Error("Execution context was destroyed, most likely because of a navigation"),
+      );
+      const handle = expectForm(await findApplicationForm(page, server.url("/simple-form.html")));
+      expect(handle.url).toBe(server.url("/simple-form.html"));
+    });
+
+    it("returns not_found when an overlay covers the Apply button", { timeout: 20_000 }, async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title><button onclick="location.href='/form'">Apply now</button>
+          <div style="position:fixed;inset:0;z-index:99;background:rgba(0,0,0,.4)"></div>`,
+        "/form": `<title>Form</title>${THREE_FIELD_FORM}`,
+      });
+      const started = Date.now();
+      const blocker = expectBlocker(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(blocker.kind).toBe("not_found");
+      expect(blocker.url).toBe(`${MOCK_ORIGIN}/job`);
+      expect(blocker.detail).not.toBe("");
+      expect(Date.now() - started).toBeLessThan(15_000);
+    });
+
+    it("returns not_found when the page closes during discovery", async () => {
+      await mockSite(page, { "/job": `<title>Job</title><a href="/step">Apply now</a>` });
+      await page.route(`${MOCK_ORIGIN}/step`, async () => {
+        await page.close();
+      });
+      const blocker = expectBlocker(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(blocker.kind).toBe("not_found");
+    });
+  });
+
+  describe("LinkedIn guard", () => {
+    const FORM_FOR_SINK =
+      '<title>Sink</title><form><input type="file" name="cv"><input name="a"><input name="b"></form>';
+
+    // Matches on the host only: a redirect address in a query string must not look like LinkedIn.
+    const isLinkedInHost = (url: URL) => isLinkedIn(url);
+
+    /** Stands in for the network behind the guard: records every request that gets through. */
+    async function linkedinSink(): Promise<string[]> {
+      const reached: string[] = [];
+      await page.route(isLinkedInHost, (route) => {
+        reached.push(route.request().url());
+        return route.fulfill({ status: 200, contentType: "text/html", body: FORM_FOR_SINK });
+      });
+      return reached;
+    }
+
+    /** A real HTTP redirect from the fixture server (a mocked 302 is not routed again). */
+    const redirectToLinkedIn = () =>
+      server.url(`/redirect?to=${encodeURIComponent("https://www.linkedin.com/jobs/view/1")}`);
+
+    it("skips an Apply with LinkedIn button and sends no request to LinkedIn", async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title><button onclick="location.href='https://www.linkedin.com/jobs/apply/1'">Apply with LinkedIn</button>`,
+      });
+      const reached = await linkedinSink();
+      const blocker = expectBlocker(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(blocker.kind).toBe("not_found");
+      expect(reached).toEqual([]);
+    });
+
+    it("returns a linkedin blocker when a button leads to LinkedIn", { timeout: 20_000 }, async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title><button onclick="location.href='https://www.linkedin.com/jobs/apply/1'">Apply now</button>`,
+      });
+      const reached = await linkedinSink();
+      const blocker = expectBlocker(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(blocker.kind).toBe("linkedin");
+      expect(reached).toEqual([]);
+    });
+
+    it("returns a linkedin blocker when the start URL redirects to LinkedIn", async () => {
+      const reached = await linkedinSink();
+      const blocker = expectBlocker(await findApplicationForm(page, redirectToLinkedIn()));
+      expect(blocker.kind).toBe("linkedin");
+      expect(reached).toEqual([]);
+    });
+
+    it("returns a linkedin blocker when an apply link redirects to LinkedIn", async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title><a href="${redirectToLinkedIn()}">Apply now</a>`,
+      });
+      const reached = await linkedinSink();
+      const blocker = expectBlocker(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(blocker.kind).toBe("linkedin");
+      expect(reached).toEqual([]);
+    });
+
+    it("never loads or uses a LinkedIn iframe", async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title>${THREE_FIELD_FORM}<iframe src="https://www.linkedin.com/embed/apply"></iframe>`,
+      });
+      const reached = await linkedinSink();
+      const handle = expectForm(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(handle.frame).toBe(page.mainFrame());
+      expect(reached).toEqual([]);
+    });
+
+    it("finds no form when the only form is in a LinkedIn iframe", async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title><iframe src="https://www.linkedin.com/embed/apply"></iframe>`,
+      });
+      const reached = await linkedinSink();
+      const blocker = expectBlocker(await findApplicationForm(page, `${MOCK_ORIGIN}/job`));
+      expect(blocker.kind).toBe("not_found");
+      expect(reached).toEqual([]);
+    });
+
+    it("sends no request to LinkedIn from a popup", { timeout: 20_000 }, async () => {
+      await mockSite(page, {
+        "/job": `<title>Job</title><button onclick="window.open('https://www.linkedin.com/jobs/apply/1')">Apply now</button>`,
+      });
+      const reached: string[] = [];
+      await page.context().route(isLinkedInHost, (route) => {
+        reached.push(route.request().url());
+        return route.fulfill({ status: 200, contentType: "text/html", body: FORM_FOR_SINK });
+      });
+      await findApplicationForm(page, `${MOCK_ORIGIN}/job`);
+      expect(reached).toEqual([]);
+    });
+
+    it("removes its route when discovery ends", async () => {
+      await mockSite(page, { "/job": `<title>Job</title><p>Nothing here</p>` });
+      await findApplicationForm(page, `${MOCK_ORIGIN}/job`);
+      const reached = await linkedinSink();
+      await page.goto("https://www.linkedin.com/jobs/view/1");
+      expect(reached).toEqual(["https://www.linkedin.com/jobs/view/1"]);
+    });
   });
 
   describe("LinkedIn", () => {
