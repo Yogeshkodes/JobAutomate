@@ -35,6 +35,29 @@ describe("registrableDomain", () => {
   });
 });
 
+describe("extractVerification: links that are never used (M6)", () => {
+  test.each([
+    "https://acme.com/unsubscribe?confirm=1",
+    "https://acme.com/email/opt-out/confirm",
+    "https://acme.com/optout?verify=1",
+    "https://acme.com/preferences/confirm",
+    "https://acme.com/privacy/confirm-consent",
+  ])("ignores %s", (link) => {
+    expect(extractVerification({ subject: "Account", text: `Click ${link}`, html: null }, "acme.com")).toBeNull();
+  });
+
+  test("still uses the real verification link in the same mail", () => {
+    const text = "Verify: https://acme.com/verify?t=abc\nUnsubscribe: https://acme.com/unsubscribe?confirm=1";
+    expect(extractVerification({ subject: "", text, html: null }, "acme.com")).toEqual({
+      link: "https://acme.com/verify?t=abc",
+    });
+    const reversed = "Unsubscribe: https://acme.com/unsubscribe?confirm=1\nVerify: https://acme.com/verify?t=abc";
+    expect(extractVerification({ subject: "", text: reversed, html: null }, "acme.com")).toEqual({
+      link: "https://acme.com/verify?t=abc",
+    });
+  });
+});
+
 describe("extractVerification: codes", () => {
   test("finds a code in plain text next to a keyword", () => {
     expect(
@@ -598,6 +621,10 @@ describe("createImapMailSource", () => {
       secure: true,
       auth: { user: "me@gmail.com", pass: "app-pass-secret" },
       logger: false,
+      // A hung connection must not hold the serialised pipeline for ImapFlow's 5-minute default (M5).
+      connectionTimeout: 30_000,
+      greetingTimeout: 30_000,
+      socketTimeout: 30_000,
     });
   });
 

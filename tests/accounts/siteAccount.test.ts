@@ -562,6 +562,55 @@ describe("ensureSignedIn", () => {
     });
   });
 
+  describe("sign-in details (minor fixes)", () => {
+    it("never clicks a default-submit button to find the sign-up page (M2)", async () => {
+      await page.goto(server.url("/account-login-default-button.html"));
+      const blocker: Blocker = { kind: "login", url: page.url(), detail: "x" };
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "login_failed" });
+      expect(server.submissions).toHaveLength(0);
+    });
+
+    it("registers in the sign-up form, not the sign-in form next to it (M3)", async () => {
+      const blocker = await blockerAt("/account-side-by-side.html");
+      await ensureSignedIn(page, blocker, deps());
+
+      expect(postsTo("/account-side-login.html")).toHaveLength(0);
+      const posts = postsTo("/account-side-register.html");
+      expect(posts).toHaveLength(1);
+      const password = vault.get(HOST)?.password ?? "missing";
+      expect(posts[0]?.fields).toMatchObject({ email: GMAIL, password, confirm: password });
+    });
+
+    it("logs in with the sign-in form when a saved login exists (M3)", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      const blocker: Blocker = { kind: "login", url: server.url("/account-side-by-side.html"), detail: "x" };
+      await page.goto(server.url("/account-side-by-side.html"));
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: true });
+      expect(postsTo("/account-side-register.html")).toHaveLength(0);
+      expect(postsTo("/account-side-login.html")[0]?.fields).toEqual({
+        login_email: "saved@example.com",
+        login_password: SAVED_PASSWORD,
+      });
+    });
+
+    it("logs the class name of an unexpected error, never its message (M4)", async () => {
+      vi.spyOn(vault, "get").mockImplementation(() => {
+        throw new RangeError("secret-detail-in-message");
+      });
+      const blocker = await blockerAt("/account-login.html");
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result.ok).toBe(false);
+      const logged = JSON.stringify(consoleSpies.map((spy) => spy.mock.calls));
+      expect(logged).toContain("RangeError");
+      expect(logged).not.toContain("secret-detail-in-message");
+    });
+  });
+
   describe("never applies from the sign-in code (I2)", () => {
     it("does not click Submit application on a registration form", async () => {
       const blocker = await blockerAt("/account-register-apply.html");

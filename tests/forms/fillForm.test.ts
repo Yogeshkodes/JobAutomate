@@ -458,6 +458,22 @@ describe("fillAndSubmit", () => {
     });
   });
 
+  describe("read-only fields (M7)", () => {
+    it("are skipped: nothing is typed and nothing throws", async () => {
+      const handle = await open("/readonly-form.html");
+      const outcome = await fillAndSubmit(
+        handle,
+        plan({ full_name: "Jane Doe", email: "jane@example.test", job_ref: "SOMETHING-ELSE" }),
+        resumeFile(),
+        { practiceMode: false, screenshotPath: shotPath(), settleTimeoutMs: 5_000 },
+      );
+
+      expect(outcome.kind).toBe("submitted");
+      expect(server.submissions).toHaveLength(1);
+      expect(server.submissions[0]?.fields).toMatchObject({ full_name: "Jane Doe", job_ref: "REF-42" });
+    });
+  });
+
   describe("validation errors after a real Next (Q1)", () => {
     it("are unconfirmed, because the first step may already be on the site", async () => {
       const handle = await open("/multi-step-invalid.html");

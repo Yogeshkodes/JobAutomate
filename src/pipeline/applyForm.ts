@@ -85,7 +85,9 @@ export function formRetriesAfterUnconfirmed(apps: ApplicationRow[]): number | nu
   const first = form.findIndex(
     (a) => a.status === "submitting" || (a.status === "failed" && outcomeOf(a) === "unconfirmed"),
   );
-  return first === -1 ? null : form.length - first - 1;
+  if (first === -1) return null;
+  // A practice run sends nothing, so it is not an attempt (M1).
+  return form.slice(first + 1).filter((a) => a.status !== "practiced").length;
 }
 
 const errorName = (err: unknown): string => (err instanceof Error ? err.name : typeof err);

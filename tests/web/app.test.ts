@@ -1381,6 +1381,20 @@ describe("form channel: retry the form once", () => {
     expect(opened).not.toHaveBeenCalled();
   });
 
+  test("while practice mode is on, Retry form once is hidden and refused (M1)", async () => {
+    const { deps, repo } = setup({ settings: { practiceMode: true } });
+    const opened = noBrowser();
+    const app = createApp({ ...deps, openPage: opened });
+    const job = formJob(repo, { state: "failed", reason: "form: unconfirmed_submit", apps: [unconfirmed], pendingData: memo });
+
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).not.toContain("retry-form");
+    expect(html).toMatch(/practice mode/i);
+    expect((await post(app, `/jobs/${job.id}/retry-form`, {})).status).toBe(400);
+    expect(opened).not.toHaveBeenCalled();
+    expect(repo.applicationsFor(job.id)).toHaveLength(1);
+  });
+
   test("other failures and other states have no Retry form once", async () => {
     const { app, repo } = setup();
     const formError = formJob(repo, {
@@ -1414,7 +1428,7 @@ describe("form channel: retry the form once", () => {
   });
 
   test("with a failed email as well, the general Retry is offered next to Retry form once", async () => {
-    const { app, repo } = setup();
+    const { app, repo } = setup({ settings: { practiceMode: false } });
     const job = formJob(repo, {
       state: "failed",
       reason: "email: Could not reach Gmail.; form: unconfirmed_submit",

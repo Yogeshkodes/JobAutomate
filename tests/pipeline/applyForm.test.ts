@@ -16,7 +16,7 @@ import { openDb } from "../../src/db/db.js";
 import { JobRepo, type JobRow } from "../../src/db/jobs.js";
 import type { FieldDescriptor } from "../../src/forms/fields.js";
 import type { JobInput } from "../../src/intake/intake.js";
-import { applyViaForm } from "../../src/pipeline/applyForm.js";
+import { applyViaForm, formRetriesAfterUnconfirmed } from "../../src/pipeline/applyForm.js";
 import {
   answerQuestion,
   canRetryFormOnce,
@@ -594,6 +594,41 @@ describe("form channel", () => {
       expect(postsTo("/no-confirmation.html")).toHaveLength(2);
     });
 
+    test("practice mode does not spend the one real form retry (M1)", async () => {
+      const t = setup();
+      const job = await t.submit(triageFor([server.url("/no-confirmation.html")]));
+      expect(job.reason).toBe("form: unconfirmed_submit");
+      const opened = t.pages.opened;
+
+      t.settings.practiceMode = true;
+      expect(canRetryFormOnce(t.repo.get(job.id) as JobRow, t.repo.applicationsFor(job.id), true)).toBe(false);
+      await expect(retryFormOnce(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
+      expect(t.pages.opened).toBe(opened);
+
+      t.settings.practiceMode = false;
+      expect(canRetryFormOnce(t.repo.get(job.id) as JobRow, t.repo.applicationsFor(job.id), false)).toBe(true);
+      await retryFormOnce(job.id, t.deps);
+      expect(postsTo("/no-confirmation.html")).toHaveLength(2);
+      await expect(retryFormOnce(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
+    });
+
+    test("a practised row after an unconfirmed submit is not counted as the real retry (M1)", () => {
+      const row = (status: "failed" | "practiced", outcome: string, id: number) => ({
+        id,
+        jobId: 1,
+        channel: "form" as const,
+        target: "t",
+        status,
+        payloadJson: JSON.stringify({ outcome }),
+        error: null,
+        createdAt: "",
+      });
+      expect(formRetriesAfterUnconfirmed([row("failed", "unconfirmed", 1), row("practiced", "practiced", 2)])).toBe(0);
+      expect(
+        formRetriesAfterUnconfirmed([row("failed", "unconfirmed", 1), row("practiced", "practiced", 2), row("failed", "unconfirmed", 3)]),
+      ).toBe(1);
+    });
+
     test("a real-mode Next that saved step one and then broke is unconfirmed: one form retry, then none", async () => {
       const t = setup();
       const site = "/next-posts-then-breaks.html";
@@ -876,7 +911,7 @@ describe("form channel", () => {
       expect(after[0]?.error).toBe("unconfirmed_submit");
       expect(JSON.parse(after[0]?.payloadJson ?? "{}")).toMatchObject({ outcome: "unconfirmed" });
       expect(retryKind(recovered, false)).toBeNull();
-      expect(canRetryFormOnce(recovered, t.repo.applicationsFor(job.id))).toBe(true);
+      expect(canRetryFormOnce(recovered, t.repo.applicationsFor(job.id), false)).toBe(true);
       expect(recoverInterruptedSubmits(t.repo)).toBe(0);
 
       // The one manual retry is still there, and works once.

@@ -648,9 +648,11 @@ export class RetryError extends Error {
  * True when the user may retry the career form by hand: the job failed and its form submit was
  * unconfirmed with no manual attempt since. Read from the applications table, the same source
  * applyViaForm enforces the limit from, so a lost pending memo cannot hand out a second retry.
+ * Never while practice mode is on: a practice run would only fill the form, and the one real
+ * retry must stay for when practice mode is off (M1).
  */
-export function canRetryFormOnce(job: JobRow, applications: ApplicationRow[]): boolean {
-  return job.state === "failed" && formRetriesAfterUnconfirmed(applications) === 0;
+export function canRetryFormOnce(job: JobRow, applications: ApplicationRow[], practiceMode: boolean): boolean {
+  return !practiceMode && job.state === "failed" && formRetriesAfterUnconfirmed(applications) === 0;
 }
 
 /** The "Retry form once" button: runs the form channel again and leaves the email channel as it was. */
@@ -660,7 +662,10 @@ export function retryFormOnce(jobId: number, deps: PipelineDeps): Promise<JobRow
 
 async function retryFormOnceNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   const job = mustGetJob(jobId, deps);
-  if (!canRetryFormOnce(job, deps.repo.applicationsFor(jobId))) {
+  if (deps.getSettings().practiceMode) {
+    throw new RetryError("Turn practice mode off in Setup first: Retry form once is for a real submit.");
+  }
+  if (!canRetryFormOnce(job, deps.repo.applicationsFor(jobId), false)) {
     throw new RetryError("The form can't be retried: it did not end unconfirmed, or its one retry is used.");
   }
   const email = parsePendingData(job.pendingData)?.channels?.email ?? { state: "skipped" as const, reason: null };

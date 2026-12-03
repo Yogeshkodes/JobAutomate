@@ -206,6 +206,7 @@ export function createApp(deps: AppDeps): Hono {
   function jobPage(c: Context, job: JobRow, opts: { error?: string; status?: 200 | 400 } = {}) {
     const triage = readTriage(job);
     const applications = deps.repo.applicationsFor(job.id);
+    const practiceMode = deps.getSettings().practiceMode;
     return c.html(
       renderJob({
         job,
@@ -213,9 +214,10 @@ export function createApp(deps: AppDeps): Hono {
         applications,
         noResumeQuestion: NO_RESUME_QUESTION,
         pendingKind: pendingKindOf(job),
-        retryAction: retryKind(job, deps.getSettings().practiceMode, applications),
+        retryAction: retryKind(job, practiceMode, applications),
         applyLink: applyUrlOf(triage)?.href ?? null,
-        canRetryForm: canRetryFormOnce(job, applications),
+        canRetryForm: canRetryFormOnce(job, applications, practiceMode),
+        retryFormAfterPractice: practiceMode && canRetryFormOnce(job, applications, false),
         canMarkDone: canMarkDone(job, applications),
         ...(opts.error !== undefined ? { error: opts.error } : {}),
       }),
@@ -410,7 +412,10 @@ export function createApp(deps: AppDeps): Hono {
     const id = parseId(c.req.param("id"));
     const job = id === null ? null : deps.repo.get(id);
     if (!job) return c.text("Job not found.", 404);
-    if (!canRetryFormOnce(job, deps.repo.applicationsFor(job.id))) {
+    if (deps.getSettings().practiceMode) {
+      return jobPage(c, job, { error: "Turn practice mode off in Setup first: Retry form once is for a real submit.", status: 400 });
+    }
+    if (!canRetryFormOnce(job, deps.repo.applicationsFor(job.id), false)) {
       return jobPage(c, job, { error: "The form can't be retried: it did not end unconfirmed, or its one retry is used.", status: 400 });
     }
     try {

@@ -73,6 +73,11 @@ const YEAR_AFTER = new RegExp(
 const DIGITS = /(?<![A-Za-z0-9])\d{4,8}(?![A-Za-z0-9])/g;
 const URL_PATTERN = /https:\/\/[^\s"'<>\\]+/gi;
 const LINK_PATH = /verify|confirm|activate/i;
+// Opening one of these has a real side effect (or is not about the account at all), even when the
+// address also says "confirm" (M6).
+const NEVER_LINK = /unsubscribe|opt-?out|preferences|privacy/i;
+// ImapFlow waits up to 5 minutes on a silent socket; the pipeline queue must not (M5).
+const IMAP_TIMEOUT_MS = 30_000;
 const SECOND_LEVEL_LABELS = new Set(["co", "com", "org", "net", "ac", "gov", "edu"]);
 
 /** Error whose message is written by this module only: it never carries mail content or secrets. */
@@ -179,6 +184,7 @@ function findLink(sources: string[], domains: string[]): string | null {
       }
       const host = url.hostname.toLowerCase();
       const onAllowedDomain = domains.some((d) => isOnDomain(host, d));
+      if (NEVER_LINK.test(candidate)) continue;
       if (url.protocol === "https:" && onAllowedDomain && LINK_PATH.test(url.pathname + url.search)) {
         return candidate;
       }
@@ -315,6 +321,9 @@ export type ImapClientOptions = {
   secure: true;
   auth: { user: string; pass: string };
   logger: false;
+  connectionTimeout: number;
+  greetingTimeout: number;
+  socketTimeout: number;
 };
 
 export type ImapClientFactory = (options: ImapClientOptions) => ImapClientLike;
@@ -343,6 +352,9 @@ export function createImapMailSource(secrets: Secrets, createClient: ImapClientF
         secure: true,
         auth: { user: secrets.gmailAddress, pass: secrets.gmailAppPassword },
         logger: false,
+        connectionTimeout: IMAP_TIMEOUT_MS,
+        greetingTimeout: IMAP_TIMEOUT_MS,
+        socketTimeout: IMAP_TIMEOUT_MS,
       });
       // ImapFlow emits socket errors as events; without a listener Node would crash the process.
       client.on("error", () => {});

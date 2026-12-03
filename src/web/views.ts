@@ -415,6 +415,8 @@ export function renderJob(view: {
   applyLink: string | null;
   /** True while the one manual retry of an unconfirmed form is still unused. */
   canRetryForm: boolean;
+  /** True when that retry is only held back because practice mode is on. */
+  retryFormAfterPractice?: boolean;
   /** True when the user may record the application as done by hand. */
   canMarkDone: boolean;
   error?: string;
@@ -458,6 +460,9 @@ export function renderJob(view: {
     if (view.canRetryForm) {
       parts.push(`<form method="post" action="/jobs/${id}/retry-form"><button type="submit">Retry form once</button></form>
 <p class="hint">The first try may have gone through. Check the screenshot and the site before you retry. This button works once.</p>`);
+    }
+    if (view.retryFormAfterPractice) {
+      parts.push(`<p class="hint">Retry form once becomes available when you turn practice mode off in <a href="/setup">Setup</a>. Practice runs never use it up.</p>`);
     }
     action = parts.join("\n");
   }

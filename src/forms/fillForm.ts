@@ -319,6 +319,13 @@ async function uploadResume(
 
 async function fillField(handle: FormHandle, field: FieldDescriptor, value: string): Promise<void> {
   const control = handle.form.locator(fieldSelector(field.id)).first();
+  // The site fills read-only fields itself (a job reference); typing there throws (M7).
+  const readOnly = await control.evaluate(
+    new Function("el", 'return el.readOnly === true || el.hasAttribute("readonly");') as (el: unknown) => boolean,
+    undefined,
+    { timeout: ACTION_TIMEOUT_MS },
+  );
+  if (readOnly) return;
   switch (field.kind) {
     case "select": {
       const option = matchOption(field, value);

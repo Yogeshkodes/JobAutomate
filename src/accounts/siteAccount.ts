@@ -183,7 +183,9 @@ export async function ensureSignedIn(
     return await run(page, blocker, ctx);
   } catch (err) {
     if (err instanceof CombinedApplicationForm) return fail("combined_application_form");
-    // Playwright's messages can include the text that was typed (the password among it).
+    // Playwright's messages can include the text that was typed (the password among it), so only
+    // the kind of error is logged, never its message.
+    console.error(`Signing in stopped on an unexpected error (${err instanceof Error ? err.name : typeof err}).`);
     return fail(ctx.failure);
   } finally {
     await removeGuard();
@@ -194,14 +196,16 @@ async function run(page: Page, blocker: Blocker, ctx: Ctx): Promise<SignInResult
   let scan = await scanAuthPage(page);
   if (scan.captcha) return fail("captcha");
   // Checked before following any link: such a page needs the form channel, not a sign-in.
-  const first = await findAuthForm(page, ctx);
+  const first = await findAuthForm(page, ctx, blocker.kind === "register" ? "register" : "login");
   if (first) await assertAuthOnly(first);
 
   ctx.creds = ctx.deps.vault.get(ctx.host);
   if (ctx.creds) {
     ctx.failure = "login_failed";
-    // A registration page, but this site already has an account: go to its sign-in page.
-    if (scan.confirmPassword || blocker.kind === "register") {
+    // A registration page, but this site already has an account: go to its sign-in page, unless
+    // a sign-in form sits right next to the sign-up form.
+    const loginHere = (await findAuthForm(page, ctx, "login", { exact: true })) !== null;
+    if ((scan.confirmPassword || blocker.kind === "register") && !loginHere) {
       if (!(await followLink(page, SIGN_IN_LINK, ctx))) return fail("login_failed");
       if (!onSite(page.url(), ctx)) return fail("cross_site_redirect");
       scan = await scanAuthPage(page);
@@ -224,7 +228,7 @@ async function run(page: Page, blocker: Blocker, ctx: Ctx): Promise<SignInResult
 }
 
 async function register(page: Page, ctx: Ctx): Promise<SignInResult> {
-  const handle = await findAuthForm(page, ctx);
+  const handle = await findAuthForm(page, ctx, "register");
   if (!handle) return fail("registration_failed");
   await assertAuthOnly(handle);
 
@@ -260,7 +264,7 @@ async function register(page: Page, ctx: Ctx): Promise<SignInResult> {
 async function attemptLogin(page: Page, ctx: Ctx): Promise<boolean> {
   const creds = ctx.creds;
   if (!creds) return false;
-  const handle = await findAuthForm(page, ctx);
+  const handle = await findAuthForm(page, ctx, "login");
   if (!handle) return false;
   await assertAuthOnly(handle);
 
@@ -400,18 +404,32 @@ async function hasVisibleButton(scope: Scope): Promise<boolean> {
 // The login or registration form
 
 /**
- * The form around the first visible password input of the top-level page, and only while that page
- * is on the site the login belongs to. Frames are never searched: a password input inside an iframe
- * can belong to anyone, and a login is typed only where the user can see whose page it is.
+ * The login or sign-up form of the top-level page, and only while that page is on the site the
+ * login belongs to: for "login" the form with exactly one visible password input, for "register"
+ * the one with a password and its confirmation (M3). Without such a form, the first form with a
+ * visible password input (or the page itself) is used, unless `exact` is set. Frames are never
+ * searched: a password input inside an iframe can belong to anyone, and a login is typed only
+ * where the user can see whose page it is.
  */
-async function findAuthForm(page: Page, ctx: Ctx): Promise<FormHandle | null> {
+async function findAuthForm(
+  page: Page,
+  ctx: Ctx,
+  mode: "login" | "register",
+  opts: { exact?: boolean } = {},
+): Promise<FormHandle | null> {
   if (!onSite(page.url(), ctx)) return null;
   const frame = page.mainFrame();
-  const passwords = frame.locator('input[type="password"]:visible');
-  if ((await passwords.count()) === 0) return null;
-  const forms = frame.locator("form").filter({ has: frame.locator('input[type="password"]') });
-  const form = (await forms.count()) > 0 ? forms.first() : frame.locator("body");
-  return { frame, form, url: page.url() };
+  const visiblePasswords = 'input[type="password"]:visible';
+  if ((await frame.locator(visiblePasswords).count()) === 0) return null;
+  let fallback: Locator | null = null;
+  for (const form of await frame.locator("form").all()) {
+    const count = await form.locator(visiblePasswords).count();
+    if (count === 0) continue;
+    if (mode === "login" ? count === 1 : count >= 2) return { frame, form, url: page.url() };
+    fallback ??= form;
+  }
+  if (opts.exact) return null;
+  return { frame, form: fallback ?? frame.locator("body"), url: page.url() };
 }
 
 /** Throws CombinedApplicationForm when the form has a file input or too many fields for a sign-in. */
@@ -502,25 +520,24 @@ async function findSubmit(
 }
 
 /**
- * Follows the first link or non-submit button whose text matches; false when there is none. A link
- * to another site is never followed. A button can navigate anywhere, so the caller checks where
- * the page ended up.
+ * Follows the first http(s) link or `<button type="button">` whose text matches; false when there
+ * is none. Buttons without that type submit their form by default, so they are never used (M2). A
+ * link to another site is never followed. A button can navigate anywhere, so the caller checks
+ * where the page ended up.
  */
 async function followLink(page: Page, pattern: RegExp, ctx: Ctx): Promise<boolean> {
-  const candidates = page
-    .locator('a[href], button:not([type=submit]), [role="button"]')
-    .filter({ hasText: pattern });
+  const candidates = page.locator('a[href], button[type="button"]').filter({ hasText: pattern });
   for (const candidate of await candidates.all()) {
     if (!(await candidate.isVisible())) continue;
     const text = (await candidate.innerText()).trim();
     if (text.length > MAX_LINK_TEXT_LENGTH || SOCIAL_LOGIN.test(text)) continue;
     if (APPLICATION_WORDS.test(await candidate.evaluate(LABEL_SCRIPT))) continue;
-    const href = await candidate.getAttribute("href");
-    const target = href ? resolveUrl(href, page.url()) : null;
-    if (href && !target) continue;
-    if (target && isLinkedIn(target)) continue;
-    if (target && (target.protocol === "http:" || target.protocol === "https:") && !sameSite(target.hostname, ctx.host)) {
-      continue;
+    const isLink = await candidate.evaluate(new Function("el", 'return el.tagName === "A";') as (el: unknown) => boolean);
+    if (isLink) {
+      const href = await candidate.getAttribute("href");
+      const target = href ? resolveUrl(href, page.url()) : null;
+      if (!target || (target.protocol !== "http:" && target.protocol !== "https:")) continue;
+      if (isLinkedIn(target) || !sameSite(target.hostname, ctx.host)) continue;
     }
     await actAndWait(page, () => candidate.click({ timeout: ACTION_TIMEOUT_MS }));
     return true;
