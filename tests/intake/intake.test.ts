@@ -12,6 +12,39 @@ const okPage = (html: string): FetchFn => async () => ({
   text: async () => html,
 });
 
+describe("input length cap", () => {
+  test("pasted text over 50,000 characters is rejected with a friendly message", async () => {
+    const err = await normaliseIntake({ text: "a".repeat(50_001) }, failFetch).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(IntakeError);
+    expect(err).toMatchObject({
+      code: "too_long",
+      message: "This post is very long. Paste only the job description.",
+    });
+  });
+
+  test("exactly 50,000 characters is accepted", async () => {
+    const input = await normaliseIntake({ text: "a".repeat(50_000) }, failFetch);
+    expect(input).toMatchObject({ kind: "text" });
+  });
+
+  test("the cap counts the trimmed text", async () => {
+    const input = await normaliseIntake({ text: `  ${"a".repeat(50_000)}  ` }, failFetch);
+    expect(input).toMatchObject({ kind: "text" });
+  });
+
+  test("text extracted from a fetched page is cut to 50,000 characters", async () => {
+    const input = await normaliseIntake(
+      { text: "https://example.com/careers" },
+      okPage(`<p>${"word ".repeat(30_000)}</p>`),
+    );
+    expect(input.kind).toBe("text");
+    if (input.kind === "text") {
+      expect(input.text).toHaveLength(50_000);
+      expect(input.url).toBe("https://example.com/careers");
+    }
+  });
+});
+
 describe("normaliseIntake", () => {
   test("plain text becomes a text input", async () => {
     expect(await normaliseIntake({ text: "  Hiring React dev, mail hr@x.com " }, failFetch)).toEqual({

@@ -62,6 +62,22 @@ describe("createClaudeAi", () => {
     expect(result.postText).toBe("Real post, mail hr@acme.com");
   });
 
+  test("for pasted text the model is told not to copy the post back, and has room to think", async () => {
+    await ai.triage({ kind: "text", text: "a long post", url: null }, profile);
+    const req = stub.messages.parse.mock.calls[0]![0];
+    expect(req.system).toContain("Return postText as an empty string");
+    expect(req.system).not.toContain("transcribe");
+    expect(req.max_tokens).toBe(16000);
+  });
+
+  test("for a screenshot the model still transcribes the visible text", async () => {
+    await ai.triage({ kind: "image", mediaType: "image/png", base64: "AAAA", note: "" }, profile);
+    const req = stub.messages.parse.mock.calls[0]![0];
+    expect(req.system).toContain("transcribe all visible text");
+    expect(req.system).not.toContain("empty string");
+    expect(req.max_tokens).toBe(16000);
+  });
+
   test("the job post is wrapped as untrusted data in both prompts", async () => {
     await ai.triage({ kind: "text", text: "post body", url: null }, profile);
     const triageReq = stub.messages.parse.mock.calls[0]![0];

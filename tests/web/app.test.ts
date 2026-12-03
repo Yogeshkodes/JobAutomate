@@ -362,6 +362,15 @@ describe("jobs", () => {
     expect(await res.text()).toContain("Nothing to read");
   });
 
+  test("POST /jobs with a very long post shows the friendly message and creates no job", async () => {
+    const { app, ai, repo } = setup();
+    const res = await post(app, "/jobs", { text: "a".repeat(50_001) });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("This post is very long. Paste only the job description.");
+    expect(ai.triageCalls).toBe(0);
+    expect(repo.list()).toHaveLength(0);
+  });
+
   test("POST /jobs runs the pipeline and redirects to the job page", async () => {
     const { app, repo, ai } = setup();
     const res = await post(app, "/jobs", { text: POST });

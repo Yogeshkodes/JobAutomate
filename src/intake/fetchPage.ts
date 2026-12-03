@@ -4,6 +4,8 @@ export type FetchFn = (
 ) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
 export const FETCH_TIMEOUT_MS = 15_000;
+/** Longest job text sent to the AI; fetched pages are cut to this, pasted text over it is refused. */
+export const MAX_TEXT_CHARS = 50_000;
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
@@ -58,7 +60,8 @@ export async function fetchPageText(
     ]);
     const text = htmlToText(body);
     if (text === "") throw new Error("the page has no readable text");
-    return text;
+    // Pages carry navigation and footers around the post, so cutting the tail is acceptable here.
+    return text.slice(0, MAX_TEXT_CHARS);
   } finally {
     clearTimeout(timer);
   }

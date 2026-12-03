@@ -1,4 +1,4 @@
-import { fetchPageText, htmlToText, type FetchFn } from "./fetchPage.js";
+import { MAX_TEXT_CHARS, fetchPageText, htmlToText, type FetchFn } from "./fetchPage.js";
 
 export { htmlToText };
 export type { FetchFn };
@@ -9,7 +9,7 @@ export type JobInput =
   | { kind: "text"; text: string; url: string | null }
   | { kind: "image"; mediaType: ImageMediaType; base64: string; note: string };
 
-export type IntakeErrorCode = "linkedin_url" | "empty" | "fetch_failed" | "unsupported_image";
+export type IntakeErrorCode = "linkedin_url" | "empty" | "fetch_failed" | "unsupported_image" | "too_long";
 
 export class IntakeError extends Error {
   readonly code: IntakeErrorCode;
@@ -49,6 +49,10 @@ export async function normaliseIntake(
   fetchFn: FetchFn,
 ): Promise<JobInput> {
   const text = (raw.text ?? "").trim();
+
+  if (text.length > MAX_TEXT_CHARS) {
+    throw new IntakeError("too_long", "This post is very long. Paste only the job description.");
+  }
 
   if (raw.image) {
     const mediaType = asImageType(raw.image.mediaType);
