@@ -6,10 +6,14 @@ import {
   PermissionDeniedError,
   RateLimitError,
 } from "@anthropic-ai/sdk";
+import type { Page } from "playwright";
 import { z } from "zod";
+import type { Vault } from "../accounts/vault.js";
+import type { MailSource, WaitOptions } from "../accounts/verification.js";
 import { AiRefusalError, SetupRequiredError, TriageSchema, type Ai, type EmailDraft, type Triage } from "../ai/types.js";
 import { EmailSendError, type EmailSender } from "../apply/emailSender.js";
 import type { Paths } from "../config/paths.js";
+import type { Secrets } from "../config/secrets.js";
 import type { Settings } from "../config/settings.js";
 import type { JobRepo, JobRow } from "../db/jobs.js";
 import { makeDedupKey } from "../db/jobs.js";
@@ -26,6 +30,13 @@ import type { JobInput } from "../intake/intake.js";
 import { isAffirmative } from "../profile/answers.js";
 import type { Profile } from "../profile/schema.js";
 import { resumePath, saveAnswer } from "../profile/store.js";
+import {
+  UNCONFIRMED_SUBMIT,
+  applyViaForm,
+  formRetriesAfterUnconfirmed,
+  type ChannelResult,
+  type FormChannelOptions,
+} from "./applyForm.js";
 
 export type PipelineDeps = {
   repo: JobRepo;
@@ -35,6 +46,15 @@ export type PipelineDeps = {
   getProfile(): Profile;
   getSettings(): Settings;
   now(): Date;
+  /** A fresh page for the form channel (app: in the persistent browser context). Closed by the caller. */
+  openPage(): Promise<{ page: Page; close(): Promise<void> }>;
+  /** Site logins for the login and registration step of the form channel. */
+  vault: Vault;
+  /** The inbox, read for verification mails after a registration. */
+  mail: MailSource;
+  getSecrets(): Secrets | null;
+  /** Shorter waits for tests; the defaults (D4, D10) apply when left out. */
+  formTimings?: { settleTimeoutMs?: number; verification?: WaitOptions };
 };
 
 export const NO_RESUME_QUESTION = "Upload at least one resume";
@@ -42,18 +62,41 @@ export { FACT_CHECK_QUESTION_PREFIX };
 export const RECIPIENT_CONFIRM_PREFIX = "Confirm the email address(es) read from the screenshot: ";
 
 /** A job that fails the fact check this many times stops asking and fails (no more AI calls). */
-const MAX_FACT_CHECK_ROUNDS = 3;
+export const MAX_FACT_CHECK_ROUNDS = 3;
 export const FACT_CHECK_UNRESOLVED = "fact_check_unresolved";
 
+type ChannelName = "email" | "form";
+
+const ChannelMemoSchema = z.object({
+  state: z.enum(["sent", "practiced", "needs_input", "needs_user", "failed", "skipped", "ready"]),
+  reason: z.string().nullable(),
+});
+type ChannelMemo = z.infer<typeof ChannelMemoSchema>;
+
+// What the last run of each channel ended with, so an answer or a retry re-runs only the channel
+// that needs it. Optional everywhere: rows written by Phase 1 have none of it.
+const runMemoFields = {
+  /** The channel that asked the pending question. Phase 1 questions all came from email. */
+  channel: z.enum(["email", "form"]).optional(),
+  channels: z.object({ email: ChannelMemoSchema.optional(), form: ChannelMemoSchema.optional() }).optional(),
+  /** Form attempts after the first unconfirmed submit (copied from the applications table). */
+  formRetries: z.number().int().min(0).optional(),
+};
+
 /**
- * Machine-readable details of a parked question, stored as JSON in jobs.pending_data so the
- * question type is never recovered by parsing the displayed text.
+ * Machine-readable details stored as JSON in jobs.pending_data, so the question type is never
+ * recovered by parsing the displayed text. `question` is a plain question (a field label, an
+ * unknown fact); `channels` carries only the channel memo of a job that is not waiting on anyone.
  */
 const PendingDataSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("fact_check"), items: z.array(z.string()) }),
-  z.object({ kind: z.literal("recipient_confirm"), addresses: z.array(z.string()) }),
+  z.object({ kind: z.literal("fact_check"), items: z.array(z.string()), ...runMemoFields }),
+  z.object({ kind: z.literal("recipient_confirm"), addresses: z.array(z.string()), ...runMemoFields }),
+  z.object({ kind: z.literal("question"), ...runMemoFields }),
+  z.object({ kind: z.literal("channels"), ...runMemoFields }),
 ]);
 type PendingData = z.infer<typeof PendingDataSchema>;
+
+type QuestionData = { kind: "fact_check"; items: string[] } | { kind: "recipient_confirm"; addresses: string[] };
 
 function parsePendingData(json: string | null): PendingData | null {
   if (json === null) return null;
@@ -66,8 +109,15 @@ function parsePendingData(json: string | null): PendingData | null {
 }
 
 /** Which kind of confirmation question a needs_input job is parked on, or null for a plain question. */
-export function pendingKindOf(job: JobRow): PendingData["kind"] | null {
-  return parsePendingData(job.pendingData)?.kind ?? null;
+export function pendingKindOf(job: JobRow): "fact_check" | "recipient_confirm" | null {
+  const kind = parsePendingData(job.pendingData)?.kind;
+  return kind === "fact_check" || kind === "recipient_confirm" ? kind : null;
+}
+
+/** A failed channel the user may retry. Fact-check loops and a used unconfirmed retry are final. */
+function retryableChannel(name: ChannelName, memo: ChannelMemo | undefined, formRetries: number): boolean {
+  if (memo?.state !== "failed" || memo.reason === FACT_CHECK_UNRESOLVED) return false;
+  return !(name === "form" && memo.reason === UNCONFIRMED_SUBMIT && formRetries > 0);
 }
 
 /**
@@ -76,9 +126,18 @@ export function pendingKindOf(job: JobRow): PendingData["kind"] | null {
  */
 export function retryKind(job: JobRow, practiceMode: boolean): "retry" | "send_for_real" | null {
   if (job.state === "practiced") return practiceMode ? null : "send_for_real";
+  if (job.state === "ready") return job.reason === "daily_cap" ? "retry" : null;
+  if (job.state !== "failed") return null;
+  const data = parsePendingData(job.pendingData);
+  const memos = [data?.channels?.email, data?.channels?.form];
+  // Without a channel memo that explains the failure (Phase 1 rows, a crash), the Phase 1 rule applies.
+  if (!data?.channels || !memos.some((m) => m?.state === "failed")) {
+    return job.reason !== FACT_CHECK_UNRESOLVED ? "retry" : null;
+  }
+  const formRetries = data.formRetries ?? 0;
   const retryable =
-    (job.state === "failed" && job.reason !== FACT_CHECK_UNRESOLVED) ||
-    (job.state === "ready" && job.reason === "daily_cap");
+    retryableChannel("email", data.channels.email, formRetries) ||
+    retryableChannel("form", data.channels.form, formRetries);
   return retryable ? "retry" : null;
 }
 
@@ -95,7 +154,7 @@ function normaliseText(text: string): string {
 
 // Company and role are the identity of a job. When the model could not read either,
 // fall back to the post text so unrelated unknown jobs do not all share the key "|".
-function dedupKeyFor(triage: Triage, sourceText: string): string {
+export function dedupKeyFor(triage: Triage, sourceText: string): string {
   const key = makeDedupKey(triage.company, triage.role);
   if (key !== "|") return key;
   const text = normaliseText(triage.postText) || normaliseText(sourceText);
@@ -107,7 +166,7 @@ function clampScore(score: number): number {
   return Math.min(100, Math.max(0, score));
 }
 
-function chooseResume(profile: Profile, triage: Triage): Profile["resumes"][number] | null {
+export function chooseResume(profile: Profile, triage: Triage): Profile["resumes"][number] | null {
   return profile.resumes.find((r) => r.id === triage.resumeId) ?? profile.resumes[0] ?? null;
 }
 
@@ -161,17 +220,14 @@ type Prepared = {
   attachmentPath: string;
 };
 
-/** Steps 3 and 4: pick recipients, then write, check and send (or practise) one email per recipient. */
-async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise<JobRow> {
+type EmailResult = ChannelResult & { data?: QuestionData };
+
+/** The email channel: pick recipients, then write, check and send (or practise) one email per recipient. */
+async function emailChannel(job: JobRow, triage: Triage, deps: PipelineDeps): Promise<EmailResult> {
   const { repo, ai, sender, paths } = deps;
   const settings = deps.getSettings();
   const recipients = validRecipients(triage, job.sourceText);
-
-  if (recipients.length === 0) {
-    return triage.applyUrls.length === 0
-      ? finish(deps, job.id, { state: "dropped", reason: "no_apply_path" })
-      : finish(deps, job.id, { state: "ready", reason: "career_form_pending" });
-  }
+  if (recipients.length === 0) return { state: "skipped", reason: "no_valid_recipient" };
 
   const dedupKey = job.dedupKey ?? dedupKeyFor(triage, job.sourceText);
   // Practice runs only block a repeat while practice mode is on; otherwise they must not stop the real send.
@@ -179,27 +235,25 @@ async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise
     (to) => !repo.hasApplication(dedupKey, "email", to, settings.practiceMode),
   );
   if (pending.length === 0) {
-    const own = repo.applicationsFor(job.id);
-    if (own.some((a) => a.status === "sent")) return finish(deps, job.id, { state: "sent", reason: null });
-    if (settings.practiceMode && own.some((a) => a.status === "practiced")) {
-      return finish(deps, job.id, { state: "practiced", reason: null });
-    }
-    return finish(deps, job.id, { state: "dropped", reason: "duplicate" });
+    const own = repo.applicationsFor(job.id).filter((a) => a.channel === "email");
+    if (own.some((a) => a.status === "sent")) return { state: "sent", reason: null };
+    if (settings.practiceMode && own.some((a) => a.status === "practiced")) return { state: "practiced", reason: null };
+    return { state: "skipped", reason: "duplicate" };
   }
 
-  type Parked = { question: string; data?: PendingData };
+  type Parked = { question: string; data?: QuestionData };
   // The model transcribes screenshots, so it would be both the source and the proof of an address.
   // A person has to confirm what was read before the first real send.
   if (job.sourceKind === "image" && !settings.practiceMode) {
     const confirmed = confirmedRecipients(job.sourceText);
     const unconfirmed = pending.filter((to) => !confirmed.has(to));
     if (unconfirmed.length > 0) {
-      return finish(deps, job.id, {
+      return {
         state: "needs_input",
         reason: null,
-        pendingQuestion: `${RECIPIENT_CONFIRM_PREFIX}${unconfirmed.join(", ")}`,
-        pendingData: { kind: "recipient_confirm", addresses: unconfirmed },
-      });
+        question: `${RECIPIENT_CONFIRM_PREFIX}${unconfirmed.join(", ")}`,
+        data: { kind: "recipient_confirm", addresses: unconfirmed },
+      };
     }
   }
 
@@ -227,18 +281,13 @@ async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise
 
   for (const to of pending) {
     if (!settings.practiceMode && repo.countSentToday("email", deps.now()) >= settings.dailyCaps.email) {
-      return finish(deps, job.id, { state: "ready", reason: "daily_cap" });
+      return { state: "ready", reason: "daily_cap" };
     }
 
     const ready = await prepare();
-    if ("failed" in ready) return finish(deps, job.id, { state: "failed", reason: ready.failed });
+    if ("failed" in ready) return { state: "failed", reason: ready.failed };
     if ("question" in ready) {
-      return finish(deps, job.id, {
-        state: "needs_input",
-        reason: null,
-        pendingQuestion: ready.question,
-        pendingData: ready.data ?? null,
-      });
+      return { state: "needs_input", reason: null, question: ready.question, ...(ready.data ? { data: ready.data } : {}) };
     }
 
     const { draft, resume, attachmentPath } = ready;
@@ -289,11 +338,100 @@ async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise
         payloadJson: JSON.stringify(payload),
         error: err.message,
       });
-      return finish(deps, job.id, { state: "failed", reason: err.message });
+      return { state: "failed", reason: err.message };
     }
   }
 
-  return finish(deps, job.id, { state: settings.practiceMode ? "practiced" : "sent", reason: null });
+  return { state: settings.practiceMode ? "practiced" : "sent", reason: null };
+}
+
+/** For each channel: run it now, or reuse what its last run ended with. */
+type ChannelPlan = { email: "run" | ChannelMemo; form: "run" | ChannelMemo };
+
+const RUN_ALL: ChannelPlan = { email: "run", form: "run" };
+
+// The job takes the state of the most pressing channel.
+const STATE_ORDER: ChannelResult["state"][] = [
+  "needs_input",
+  "needs_user",
+  "failed",
+  "ready",
+  "sent",
+  "practiced",
+  "skipped",
+];
+
+type Ran = { name: ChannelName; result: EmailResult };
+
+async function runChannel(run: () => Promise<EmailResult>): Promise<EmailResult> {
+  try {
+    return await run();
+  } catch (err) {
+    // One channel failing must not hide what the other one already did.
+    return { state: "failed", reason: failureReason(err) };
+  }
+}
+
+function aggregate(ran: Ran[]): { state: JobRow["state"]; reason: string | null } {
+  const email = ran.find((r) => r.name === "email")?.result;
+  if (ran.length === 1 && email) {
+    // Email only: exactly the Phase 1 states and reasons.
+    if (email.state !== "skipped") return { state: email.state, reason: email.reason };
+    return { state: "dropped", reason: email.reason === "no_valid_recipient" ? "no_apply_path" : email.reason };
+  }
+  const top = STATE_ORDER.find((s) => ran.some((r) => r.result.state === s)) ?? "skipped";
+  const state = top === "skipped" ? "dropped" : top;
+  // The daily sweep and the retry button look for exactly this reason.
+  if (state === "ready") return { state, reason: "daily_cap" };
+  // A skipped channel only explains anything when nothing else happened.
+  const parts = ran
+    .filter((r) => r.result.reason !== null && (state === "dropped" || r.result.state !== "skipped"))
+    .map((r) => `${r.name}: ${r.result.reason}`);
+  return { state, reason: parts.length > 0 ? parts.join("; ") : null };
+}
+
+/**
+ * Runs (or reuses) the email channel, then the form channel when the post has apply links, and
+ * stores the combined state. The first channel with a question gets to ask it; the other one is
+ * re-run after the answer if it was waiting for input too.
+ */
+async function runChannels(
+  job: JobRow,
+  triage: Triage,
+  deps: PipelineDeps,
+  plan: ChannelPlan,
+  formOpts: FormChannelOptions = {},
+): Promise<JobRow> {
+  const ran: Ran[] = [];
+  const email = plan.email === "run" ? await runChannel(() => emailChannel(job, triage, deps)) : plan.email;
+  ran.push({ name: "email", result: email });
+  if (triage.applyUrls.length > 0) {
+    const fresh = deps.repo.get(job.id) ?? job;
+    const form = plan.form === "run" ? await runChannel(() => applyViaForm(fresh, triage, deps, formOpts)) : plan.form;
+    ran.push({ name: "form", result: form });
+  }
+
+  const { state, reason } = aggregate(ran);
+  const channels: NonNullable<PendingData["channels"]> = {};
+  for (const r of ran) channels[r.name] = { state: r.result.state, reason: r.result.reason };
+  const formRetries = formRetriesAfterUnconfirmed(deps.repo.applicationsFor(job.id));
+  const memo = { channels, ...(formRetries !== null ? { formRetries } : {}) };
+
+  const asking = state === "needs_input" ? ran.find((r) => r.result.state === "needs_input") : undefined;
+  if (!asking) return finish(deps, job.id, { state, reason, pendingData: { kind: "channels", ...memo } });
+
+  const { result } = asking;
+  const question: QuestionData | { kind: "question" } = result.data
+    ? result.data
+    : result.factCheckItems
+      ? { kind: "fact_check", items: result.factCheckItems }
+      : { kind: "question" };
+  return finish(deps, job.id, {
+    state,
+    reason,
+    pendingQuestion: result.question ?? null,
+    pendingData: { ...question, channel: asking.name, ...memo },
+  });
 }
 
 // The web server handles requests concurrently (double clicks, a retry overlapping the hourly
@@ -341,12 +479,22 @@ async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps)
       return finish(deps, jobId, { state: "dropped", reason: `low_fit: ${triage.fitReason}` });
     }
 
-    return deliver(job, triage, deps);
+    return runChannels(job, triage, deps, RUN_ALL);
   });
 }
 
 export function answerQuestion(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
   return exclusive(() => answerQuestionNow(jobId, answer, deps));
+}
+
+/** After an answer: the asking channel runs again, and so does any other channel that was waiting. */
+function resumePlan(data: PendingData | null, override?: Partial<ChannelPlan>): ChannelPlan {
+  const asking = data?.channel ?? "email";
+  const reuse = (name: ChannelName): "run" | ChannelMemo => {
+    const memo = data?.channels?.[name];
+    return name === asking || !memo || memo.state === "needs_input" ? "run" : memo;
+  };
+  return { email: reuse("email"), form: reuse("form"), ...override };
 }
 
 async function answerQuestionNow(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
@@ -357,12 +505,14 @@ async function answerQuestionNow(jobId: number, answer: string, deps: PipelineDe
   const data = parsePendingData(job.pendingData);
   if (data?.kind === "recipient_confirm") {
     if (!isAffirmative(answer)) {
-      return finish(deps, jobId, { state: "dropped", reason: "recipient_not_confirmed" });
+      const cleared = deps.repo.update(jobId, { pendingQuestion: null, pendingData: null });
+      const plan = resumePlan(data, { email: { state: "skipped", reason: "recipient_not_confirmed" } });
+      return guarded(deps, jobId, () => runChannels(cleared, storedTriage(cleared), deps, plan));
     }
     // The stored text now holds the addresses in user-confirmed form, which validRecipients accepts.
     const confirmedText = `${job.sourceText}\n${USER_CONFIRMED_MARKER}${data.addresses.join(", ")}`;
     const confirmedJob = deps.repo.update(jobId, { sourceText: confirmedText, pendingQuestion: null, pendingData: null });
-    return guarded(deps, jobId, () => deliver(confirmedJob, storedTriage(confirmedJob), deps));
+    return guarded(deps, jobId, () => runChannels(confirmedJob, storedTriage(confirmedJob), deps, resumePlan(data)));
   }
   if (data?.kind === "fact_check") {
     // A yes turns the flagged values into profile facts; anything else is kept as typed so the
@@ -374,7 +524,7 @@ async function answerQuestionNow(jobId: number, answer: string, deps: PipelineDe
     saveAnswer(deps.paths, job.pendingQuestion, answer);
   }
   const cleared = deps.repo.update(jobId, { pendingQuestion: null, pendingData: null });
-  return guarded(deps, jobId, () => deliver(cleared, storedTriage(cleared), deps));
+  return guarded(deps, jobId, () => runChannels(cleared, storedTriage(cleared), deps, resumePlan(data)));
 }
 
 /** A retry that cannot happen; the message is safe to show to the user. */
@@ -402,5 +552,14 @@ async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
     }
     return processJobNow(jobId, { kind: "text", text: job.sourceText, url: job.sourceUrl }, deps);
   }
-  return guarded(deps, jobId, () => deliver(job, storedTriage(job), deps));
+
+  // Channels that already sent, were skipped, or wait for the user keep their result; each channel
+  // re-checks its own dedup, cap and fact-check limits when it runs.
+  const memos = parsePendingData(job.pendingData)?.channels;
+  const again = (memo: ChannelMemo | undefined): "run" | ChannelMemo =>
+    !memo || memo.state === "failed" || memo.state === "ready" || memo.state === "practiced" ? "run" : memo;
+  const plan: ChannelPlan = { email: again(memos?.email), form: again(memos?.form) };
+  // Only a failed job comes from the user's Retry button; the daily sweep handles daily_cap jobs.
+  const formOpts: FormChannelOptions = { allowUnconfirmedRetry: job.state === "failed" };
+  return guarded(deps, jobId, () => runChannels(job, storedTriage(job), deps, plan, formOpts));
 }

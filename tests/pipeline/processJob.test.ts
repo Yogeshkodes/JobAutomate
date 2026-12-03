@@ -11,6 +11,7 @@ import {
   type FormAnswers,
   type Triage,
 } from "../../src/ai/types.js";
+import { Vault } from "../../src/accounts/vault.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
@@ -113,6 +114,10 @@ function setup(opts: { settings?: Partial<Settings>; withResume?: boolean } = {}
   const ai = new FakeAi(baseTriage());
   const sender = new FakeSender();
   const settings: Settings = { ...DEFAULT_SETTINGS, practiceMode: false, ...opts.settings };
+  // The form channel's browser tests live in applyForm.test.ts; here no page can be opened.
+  const openPage = vi.fn<PipelineDeps["openPage"]>(async () => {
+    throw new Error("no browser in these tests");
+  });
   const deps: PipelineDeps = {
     repo,
     ai,
@@ -121,6 +126,10 @@ function setup(opts: { settings?: Partial<Settings>; withResume?: boolean } = {}
     getProfile: (): Profile => loadProfile(paths) ?? emptyProfile(),
     getSettings: () => settings,
     now: () => new Date(),
+    openPage,
+    vault: new Vault(paths),
+    mail: { fetchSince: async () => [] },
+    getSecrets: () => null,
   };
 
   async function submit(text: string = POST) {
@@ -129,7 +138,7 @@ function setup(opts: { settings?: Partial<Settings>; withResume?: boolean } = {}
     return processJob(job.id, input, deps);
   }
 
-  return { repo, ai, sender, paths, deps, settings, resumeId, submit };
+  return { repo, ai, sender, paths, deps, settings, resumeId, submit, openPage };
 }
 
 async function submitImage(t: ReturnType<typeof setup>, note = "") {
@@ -484,13 +493,14 @@ describe("processJob", () => {
     expect(t.sender.sent).toHaveLength(0);
   });
 
-  test("an apply url without a published email leaves the job ready as career_form_pending", async () => {
+  test("an apply url without a published email runs the form channel instead of waiting", async () => {
     const t = setup();
     t.ai.triageResult = baseTriage({ contactEmails: [], applyUrls: ["https://acme.com/careers/1"] });
     const job = await t.submit();
 
-    expect(job.state).toBe("ready");
-    expect(job.reason).toBe("career_form_pending");
+    expect(t.openPage).toHaveBeenCalledTimes(1);
+    expect(job.state).toBe("failed");
+    expect(job.reason).toBe("form: browser_unavailable");
     expect(t.sender.sent).toHaveLength(0);
   });
 

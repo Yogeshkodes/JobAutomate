@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { SetupRequiredError, type Ai, type EmailDraft, type FormAnswers, type Triage } from "../../src/ai/types.js";
+import { Vault } from "../../src/accounts/vault.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
@@ -116,6 +117,12 @@ function setup(opts: Opts = {}) {
     getProfile: (): Profile => loadProfile(paths) ?? emptyProfile(),
     getSettings: () => loadSettings(paths),
     now: () => new Date(),
+    openPage: async () => {
+      throw new Error("no browser in web tests");
+    },
+    vault: new Vault(paths),
+    mail: { fetchSince: async () => [] },
+    getSecrets: () => loadSecrets(paths),
     fetchFn,
     onSecretsChanged: (s) => changed.push(s),
     allowedHosts: [HOST, "localhost:4477"],

@@ -8,7 +8,7 @@ import type { PipelineDeps } from "./pipeline/processJob.js";
 import { emptyProfile } from "./profile/schema.js";
 import { loadProfile } from "./profile/store.js";
 import { createApp, runDailySweep } from "./web/app.js";
-import { createFetchFn, createServices, parsePort } from "./wiring.js";
+import { createFetchFn, createServices, parsePort, unwiredFormChannel } from "./wiring.js";
 
 const HOST = "127.0.0.1";
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -31,6 +31,7 @@ const pipelineDeps: PipelineDeps = {
   getProfile,
   getSettings,
   now: () => new Date(),
+  ...unwiredFormChannel(paths, () => loadSecrets(paths)),
 };
 
 const app = createApp({

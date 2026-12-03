@@ -1,10 +1,14 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { Vault } from "./accounts/vault.js";
+import { MailReadError } from "./accounts/verification.js";
 import { createClaudeAi } from "./ai/claude.js";
 import { SetupRequiredError, type Ai } from "./ai/types.js";
 import { createGmailSender, type EmailSender } from "./apply/emailSender.js";
+import type { Paths } from "./config/paths.js";
 import type { Secrets } from "./config/secrets.js";
 import type { Settings } from "./config/settings.js";
 import type { FetchFn } from "./intake/intake.js";
+import type { PipelineDeps } from "./pipeline/processJob.js";
 import type { Profile } from "./profile/schema.js";
 
 export const DEFAULT_PORT = 4477;
@@ -67,6 +71,29 @@ export function createServices(
     },
     sender: { send: (mail) => sender.send(mail) },
     onSecretsChanged: rebuild,
+  };
+}
+
+/**
+ * Temporary form-channel dependencies until the app browser and the inbox are wired up (Task 12).
+ * The page opener refuses, so a job with an apply link records its form channel as failed with
+ * the reason browser_unavailable; no browser is started and no inbox is read.
+ */
+export function unwiredFormChannel(
+  paths: Paths,
+  getSecrets: () => Secrets | null,
+): Pick<PipelineDeps, "openPage" | "vault" | "mail" | "getSecrets"> {
+  return {
+    openPage: async () => {
+      throw new Error("The browser for career forms is not set up yet.");
+    },
+    vault: new Vault(paths),
+    mail: {
+      fetchSince: async () => {
+        throw new MailReadError("Reading verification mail is not set up yet.");
+      },
+    },
+    getSecrets,
   };
 }
 
