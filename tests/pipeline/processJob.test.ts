@@ -1,0 +1,460 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { AiRefusalError, type Ai, type EmailDraft, type Triage } from "../../src/ai/types.js";
+import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
+import { resolvePaths, type Paths } from "../../src/config/paths.js";
+import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
+import { openDb } from "../../src/db/db.js";
+import { JobRepo } from "../../src/db/jobs.js";
+import type { JobInput } from "../../src/intake/intake.js";
+import {
+  NO_RESUME_QUESTION,
+  answerQuestion,
+  processJob,
+  retryJob,
+  type PipelineDeps,
+} from "../../src/pipeline/processJob.js";
+import { emptyProfile, type Profile } from "../../src/profile/schema.js";
+import { addResume, loadProfile, resumePath } from "../../src/profile/store.js";
+
+const POST = "Acme is hiring a React Developer. Send your CV to hr@acme.com.";
+
+const tmpDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+class FakeAi implements Ai {
+  triageCalls = 0;
+  writeCalls = 0;
+  triageResult: Triage | Error;
+  draftResult: EmailDraft | Error = {
+    subject: "Application for React Developer",
+    body: "Hello, I would like to apply for the React Developer role.",
+    factsUsed: [],
+    unknownQuestion: null,
+  };
+
+  constructor(triage: Triage) {
+    this.triageResult = triage;
+  }
+
+  async triage(): Promise<Triage> {
+    this.triageCalls += 1;
+    if (this.triageResult instanceof Error) throw this.triageResult;
+    return this.triageResult;
+  }
+
+  async writeEmail(): Promise<EmailDraft> {
+    this.writeCalls += 1;
+    if (this.draftResult instanceof Error) throw this.draftResult;
+    return this.draftResult;
+  }
+}
+
+class FakeSender implements EmailSender {
+  sent: OutgoingEmail[] = [];
+  failWith: Error | null = null;
+
+  async send(mail: OutgoingEmail): Promise<{ messageId: string }> {
+    if (this.failWith) throw this.failWith;
+    this.sent.push(mail);
+    return { messageId: `<msg-${this.sent.length}@test>` };
+  }
+}
+
+function baseTriage(overrides: Partial<Triage> = {}): Triage {
+  return {
+    company: "Acme",
+    role: "React Developer",
+    location: "Pune",
+    isRemote: false,
+    contactEmails: ["hr@acme.com"],
+    applyUrls: [],
+    requirements: ["React"],
+    fitScore: 90,
+    fitReason: "Strong match",
+    resumeId: null,
+    postText: POST,
+    ...overrides,
+  };
+}
+
+function setup(opts: { settings?: Partial<Settings>; withResume?: boolean } = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-pipeline-"));
+  tmpDirs.push(dataDir);
+  const paths: Paths = resolvePaths(dataDir);
+  let resumeId = "";
+  if (opts.withResume !== false) {
+    resumeId = addResume(paths, "General", "cv.pdf", new Uint8Array([1, 2, 3])).resumes[0]?.id ?? "";
+  }
+  const repo = new JobRepo(openDb(":memory:"));
+  const ai = new FakeAi(baseTriage());
+  const sender = new FakeSender();
+  const settings: Settings = { ...DEFAULT_SETTINGS, practiceMode: false, ...opts.settings };
+  const deps: PipelineDeps = {
+    repo,
+    ai,
+    sender,
+    paths,
+    getProfile: (): Profile => loadProfile(paths) ?? emptyProfile(),
+    getSettings: () => settings,
+    now: () => new Date(),
+  };
+
+  async function submit(text: string = POST) {
+    const job = repo.insertJob({ sourceKind: "text", sourceText: text, sourceUrl: null });
+    const input: JobInput = { kind: "text", text, url: null };
+    return processJob(job.id, input, deps);
+  }
+
+  return { repo, ai, sender, paths, deps, settings, resumeId, submit };
+}
+
+describe("processJob", () => {
+  test("good fit with a published email is sent and recorded", async () => {
+    const t = setup();
+    const job = await t.submit();
+
+    expect(job.state).toBe("sent");
+    expect(job.reason).toBeNull();
+    expect(t.sender.sent).toHaveLength(1);
+    const mail = t.sender.sent[0];
+    expect(mail?.to).toBe("hr@acme.com");
+    expect(mail?.attachment.filename).toBe("cv.pdf");
+    expect(mail?.attachment.path).toBe(resumePath(t.paths, t.resumeId));
+
+    const apps = t.repo.applicationsFor(job.id);
+    expect(apps).toHaveLength(1);
+    expect(apps[0]?.status).toBe("sent");
+    expect(apps[0]?.target).toBe("hr@acme.com");
+    expect(apps[0]?.error).toBeNull();
+    const payload = JSON.parse(apps[0]?.payloadJson ?? "{}");
+    expect(payload).toMatchObject({
+      to: "hr@acme.com",
+      subject: "Application for React Developer",
+      resumeId: t.resumeId,
+      resumeLabel: "General",
+      factsUsed: [],
+    });
+    expect(payload.body).toContain("React Developer");
+    expect(job.dedupKey).toBe("acme|react developer");
+    expect(JSON.parse(job.triageJson ?? "{}").company).toBe("Acme");
+  });
+
+  test("practice mode records the email but never calls the sender", async () => {
+    const t = setup({ settings: { practiceMode: true } });
+    const job = await t.submit();
+
+    expect(job.state).toBe("practiced");
+    expect(t.sender.sent).toHaveLength(0);
+    const apps = t.repo.applicationsFor(job.id);
+    expect(apps).toHaveLength(1);
+    expect(apps[0]?.status).toBe("practiced");
+    expect(JSON.parse(apps[0]?.payloadJson ?? "{}").subject).toBe("Application for React Developer");
+  });
+
+  test("practice runs ignore the daily cap", async () => {
+    const t = setup({ settings: { practiceMode: true, dailyCaps: { email: 0 } } });
+    const job = await t.submit();
+    expect(job.state).toBe("practiced");
+  });
+
+  test("the same post processed twice sends only one email", async () => {
+    const t = setup();
+    const first = await t.submit();
+    t.ai.triageResult = baseTriage({ company: "  ACME ", role: "react   developer!" });
+    const second = await t.submit(`  ${POST.toUpperCase()}  `);
+
+    expect(first.state).toBe("sent");
+    expect(second.state).toBe("dropped");
+    expect(second.reason).toBe("duplicate");
+    expect(second.dedupKey).toBe(first.dedupKey);
+    expect(t.sender.sent).toHaveLength(1);
+    expect(t.ai.writeCalls).toBe(1);
+    expect(t.repo.applicationsFor(second.id)).toHaveLength(0);
+  });
+
+  test("low fit score is dropped with the reason", async () => {
+    const t = setup();
+    t.ai.triageResult = baseTriage({ fitScore: 30, fitReason: "Needs 10 years of Java" });
+    const job = await t.submit();
+
+    expect(job.state).toBe("dropped");
+    expect(job.reason).toBe("low_fit: Needs 10 years of Java");
+    expect(t.ai.writeCalls).toBe(0);
+    expect(t.sender.sent).toHaveLength(0);
+  });
+
+  test("fit score is clamped to 0..100 before the threshold check", async () => {
+    const t = setup({ settings: { fitThreshold: 0 } });
+    t.ai.triageResult = baseTriage({ fitScore: -5 });
+    const job = await t.submit();
+    expect(job.state).toBe("sent");
+
+    const strict = setup({ settings: { fitThreshold: 100 } });
+    strict.ai.triageResult = baseTriage({ fitScore: 250 });
+    expect((await strict.submit()).state).toBe("sent");
+  });
+
+  test("no email and no url is dropped as no_apply_path", async () => {
+    const t = setup();
+    t.ai.triageResult = baseTriage({ contactEmails: [], applyUrls: [] });
+    const job = await t.submit("Acme is hiring a React Developer. Apply through our network.");
+
+    expect(job.state).toBe("dropped");
+    expect(job.reason).toBe("no_apply_path");
+    expect(t.sender.sent).toHaveLength(0);
+  });
+
+  test("an apply url without a published email leaves the job ready as career_form_pending", async () => {
+    const t = setup();
+    t.ai.triageResult = baseTriage({ contactEmails: [], applyUrls: ["https://acme.com/careers/1"] });
+    const job = await t.submit();
+
+    expect(job.state).toBe("ready");
+    expect(job.reason).toBe("career_form_pending");
+    expect(t.sender.sent).toHaveLength(0);
+  });
+
+  test("hallucinated recipient is not emailed", async () => {
+    const t = setup();
+    t.ai.triageResult = baseTriage({ contactEmails: ["ceo@evil.example", "HR@Acme.com"] });
+    const job = await t.submit();
+
+    expect(job.state).toBe("sent");
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
+
+    const onlyFake = setup();
+    onlyFake.ai.triageResult = baseTriage({ contactEmails: ["ceo@evil.example"], applyUrls: [] });
+    const dropped = await onlyFake.submit();
+    expect(dropped.state).toBe("dropped");
+    expect(dropped.reason).toBe("no_apply_path");
+    expect(onlyFake.sender.sent).toHaveLength(0);
+  });
+
+  test("one email is written and sent to every valid recipient", async () => {
+    const t = setup();
+    const text = `${POST} Or write to jobs@acme.com.`;
+    t.ai.triageResult = baseTriage({ contactEmails: ["hr@acme.com", "jobs@acme.com"], postText: text });
+    const job = await t.submit(text);
+
+    expect(job.state).toBe("sent");
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com", "jobs@acme.com"]);
+    expect(t.ai.writeCalls).toBe(1);
+    expect(t.repo.applicationsFor(job.id)).toHaveLength(2);
+  });
+
+  test("unknown question parks the job and the answer resumes it", async () => {
+    const t = setup();
+    t.ai.draftResult = {
+      subject: "Application",
+      body: "Hello",
+      factsUsed: [],
+      unknownQuestion: "What is your current CTC?",
+    };
+    const parked = await t.submit();
+
+    expect(parked.state).toBe("needs_input");
+    expect(parked.pendingQuestion).toBe("What is your current CTC?");
+    expect(t.sender.sent).toHaveLength(0);
+
+    t.ai.draftResult = {
+      subject: "Application",
+      body: "Hello, my current CTC is as stated in my profile.",
+      factsUsed: [],
+      unknownQuestion: null,
+    };
+    const resumed = await answerQuestion(parked.id, "Confidential", t.deps);
+
+    expect(resumed.state).toBe("sent");
+    expect(resumed.pendingQuestion).toBeNull();
+    expect(t.sender.sent).toHaveLength(1);
+    expect(loadProfile(t.paths)?.answers["what is your current ctc?"]).toBe("Confidential");
+    expect(t.ai.triageCalls).toBe(1);
+  });
+
+  test("answerQuestion only works on a job that is waiting for input", async () => {
+    const t = setup();
+    const sent = await t.submit();
+    await expect(answerQuestion(sent.id, "x", t.deps)).rejects.toThrow();
+    await expect(answerQuestion(9999, "x", t.deps)).rejects.toThrow();
+  });
+
+  test("fact check failure parks the job as needs_input", async () => {
+    const t = setup();
+    t.ai.draftResult = {
+      subject: "Application",
+      body: "I have 7 years of React experience.",
+      factsUsed: [],
+      unknownQuestion: null,
+    };
+    const job = await t.submit();
+
+    expect(job.state).toBe("needs_input");
+    expect(job.pendingQuestion).toBe("Please confirm: 7");
+    expect(t.sender.sent).toHaveLength(0);
+    expect(t.repo.applicationsFor(job.id)).toHaveLength(0);
+  });
+
+  test("daily cap reached leaves the job ready with reason daily_cap, retry sends once there is room", async () => {
+    const t = setup({ settings: { dailyCaps: { email: 1 } } });
+    const first = await t.submit();
+    expect(first.state).toBe("sent");
+
+    const otherText = "Globex needs a Node developer. Mail jobs@globex.com";
+    t.ai.triageResult = baseTriage({
+      company: "Globex",
+      role: "Node Developer",
+      contactEmails: ["jobs@globex.com"],
+      postText: otherText,
+    });
+    const capped = await t.submit(otherText);
+    expect(capped.state).toBe("ready");
+    expect(capped.reason).toBe("daily_cap");
+    expect(t.sender.sent).toHaveLength(1);
+    expect(t.ai.writeCalls).toBe(1);
+
+    const stillCapped = await retryJob(capped.id, t.deps);
+    expect(stillCapped.state).toBe("ready");
+    expect(stillCapped.reason).toBe("daily_cap");
+
+    t.settings.dailyCaps = { email: 5 };
+    const retried = await retryJob(capped.id, t.deps);
+    expect(retried.state).toBe("sent");
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com", "jobs@globex.com"]);
+  });
+
+  test("smtp auth failure marks failed, does not count toward the cap, retryJob sends", async () => {
+    const t = setup({ settings: { dailyCaps: { email: 1 } } });
+    const message = "Gmail rejected the login. Check the Gmail address and app password in settings.";
+    t.sender.failWith = new EmailSendError("auth", message);
+    const failed = await t.submit();
+
+    expect(failed.state).toBe("failed");
+    expect(failed.reason).toBe(message);
+    const apps = t.repo.applicationsFor(failed.id);
+    expect(apps).toHaveLength(1);
+    expect(apps[0]?.status).toBe("failed");
+    expect(apps[0]?.error).toBe(message);
+    expect(t.repo.countSentToday("email", new Date())).toBe(0);
+
+    t.sender.failWith = null;
+    const retried = await retryJob(failed.id, t.deps);
+    expect(retried.state).toBe("sent");
+    expect(retried.reason).toBeNull();
+    expect(t.sender.sent).toHaveLength(1);
+    expect(t.repo.applicationsFor(failed.id).map((a) => a.status)).toEqual(["failed", "sent"]);
+    expect(t.repo.countSentToday("email", new Date())).toBe(1);
+  });
+
+  test("retryJob refuses jobs that are not failed or waiting on the daily cap", async () => {
+    const t = setup();
+    const sent = await t.submit();
+    await expect(retryJob(sent.id, t.deps)).rejects.toThrow();
+
+    t.ai.draftResult = { subject: "S", body: "B", factsUsed: [], unknownQuestion: "Notice period?" };
+    const text = "Initech wants a Vue developer. Mail hr@initech.com";
+    t.ai.triageResult = baseTriage({
+      company: "Initech",
+      role: "Vue Developer",
+      contactEmails: ["hr@initech.com"],
+      postText: text,
+    });
+    const parked = await t.submit(text);
+    expect(parked.state).toBe("needs_input");
+    await expect(retryJob(parked.id, t.deps)).rejects.toThrow();
+  });
+
+  test("an AI refusal fails the job without recording an application", async () => {
+    const t = setup();
+    t.ai.draftResult = new AiRefusalError();
+    const job = await t.submit();
+
+    expect(job.state).toBe("failed");
+    expect(job.reason).toBe("The AI model declined to process this request.");
+    expect(t.repo.applicationsFor(job.id)).toHaveLength(0);
+    expect(t.sender.sent).toHaveLength(0);
+  });
+
+  test("an unexpected error fails the job with a generic reason that never echoes the raw message", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = setup();
+    t.ai.triageResult = new TypeError("boom sk-ant-secret-123 password=hunter2");
+    const job = await t.submit();
+
+    expect(job.state).toBe("failed");
+    expect(job.reason).toBe("Unexpected error (TypeError). Check the server log.");
+    expect(job.reason).not.toContain("secret");
+    expect(JSON.stringify(logged.mock.calls)).not.toContain("secret");
+    logged.mockRestore();
+    expect(t.sender.sent).toHaveLength(0);
+  });
+
+  test("two unknown jobs with no company and no role are not treated as duplicates", async () => {
+    const t = setup();
+    const textA = "We are hiring. Email hr@acme.com";
+    const textB = "Different opening entirely. Email hr@acme.com";
+    t.ai.triageResult = baseTriage({ company: "", role: "", postText: textA });
+    const a = await t.submit(textA);
+    t.ai.triageResult = baseTriage({ company: " ", role: "!!", postText: textB });
+    const b = await t.submit(textB);
+
+    expect(a.dedupKey?.startsWith("post:")).toBe(true);
+    expect(b.dedupKey?.startsWith("post:")).toBe(true);
+    expect(a.dedupKey).not.toBe(b.dedupKey);
+    expect(a.state).toBe("sent");
+    expect(b.state).toBe("sent");
+
+    t.ai.triageResult = baseTriage({ company: "", role: "", postText: `  ${textA.toUpperCase()}\n` });
+    const again = await t.submit(textA);
+    expect(again.dedupKey).toBe(a.dedupKey);
+    expect(again.state).toBe("dropped");
+    expect(again.reason).toBe("duplicate");
+  });
+
+  test("an unknown resume id falls back to the first resume, a known one is honoured", async () => {
+    const t = setup();
+    t.ai.triageResult = baseTriage({ resumeId: "does-not-exist" });
+    const fallback = await t.submit();
+    expect(fallback.state).toBe("sent");
+    expect(t.sender.sent[0]?.attachment.filename).toBe("cv.pdf");
+
+    const secondId =
+      addResume(t.paths, "Backend", "backend cv.pdf", new Uint8Array([9])).resumes[1]?.id ?? "";
+    const text = "Globex needs a Node developer. Mail jobs@globex.com";
+    t.ai.triageResult = baseTriage({
+      company: "Globex",
+      role: "Node Developer",
+      contactEmails: ["jobs@globex.com"],
+      postText: text,
+      resumeId: secondId,
+    });
+    const chosen = await t.submit(text);
+    expect(chosen.state).toBe("sent");
+    expect(t.sender.sent[1]?.attachment.filename).toBe("backend cv.pdf");
+    expect(t.sender.sent[1]?.attachment.path).toBe(resumePath(t.paths, secondId));
+    const payload = JSON.parse(t.repo.applicationsFor(chosen.id)[0]?.payloadJson ?? "{}");
+    expect(payload).toMatchObject({ resumeId: secondId, resumeLabel: "Backend" });
+  });
+
+  test("no resume at all parks the job, uploading one and answering resumes it without saving an answer", async () => {
+    const t = setup({ withResume: false });
+    const parked = await t.submit();
+
+    expect(parked.state).toBe("needs_input");
+    expect(parked.pendingQuestion).toBe(NO_RESUME_QUESTION);
+    expect(NO_RESUME_QUESTION).toBe("Upload at least one resume");
+    expect(t.ai.writeCalls).toBe(0);
+    expect(t.sender.sent).toHaveLength(0);
+
+    addResume(t.paths, "General", "cv.pdf", new Uint8Array([1]));
+    const resumed = await answerQuestion(parked.id, "done", t.deps);
+
+    expect(resumed.state).toBe("sent");
+    expect(resumed.pendingQuestion).toBeNull();
+    expect(loadProfile(t.paths)?.answers).toEqual({});
+  });
+});

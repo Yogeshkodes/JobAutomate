@@ -1,0 +1,231 @@
+import crypto from "node:crypto";
+import { AiRefusalError, TriageSchema, type Ai, type EmailDraft, type Triage } from "../ai/types.js";
+import { EmailSendError, type EmailSender } from "../apply/emailSender.js";
+import type { Paths } from "../config/paths.js";
+import type { Settings } from "../config/settings.js";
+import type { JobRepo, JobRow } from "../db/jobs.js";
+import { makeDedupKey } from "../db/jobs.js";
+import { factCheck, validRecipients } from "../guard/factCheck.js";
+import type { JobInput } from "../intake/intake.js";
+import type { Profile } from "../profile/schema.js";
+import { resumePath, saveAnswer } from "../profile/store.js";
+
+export type PipelineDeps = {
+  repo: JobRepo;
+  ai: Ai;
+  sender: EmailSender;
+  paths: Paths;
+  getProfile(): Profile;
+  getSettings(): Settings;
+  now(): Date;
+};
+
+export const NO_RESUME_QUESTION = "Upload at least one resume";
+
+type Outcome = { state: JobRow["state"]; reason: string | null; pendingQuestion?: string | null };
+
+function normaliseText(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+// Company and role are the identity of a job. When the model could not read either,
+// fall back to the post text so unrelated unknown jobs do not all share the key "|".
+function dedupKeyFor(triage: Triage, sourceText: string): string {
+  const key = makeDedupKey(triage.company, triage.role);
+  if (key !== "|") return key;
+  const text = normaliseText(triage.postText) || normaliseText(sourceText);
+  return `post:${crypto.createHash("sha256").update(text).digest("hex")}`;
+}
+
+function clampScore(score: number): number {
+  if (Number.isNaN(score)) return 0;
+  return Math.min(100, Math.max(0, score));
+}
+
+function chooseResume(profile: Profile, triage: Triage): Profile["resumes"][number] | null {
+  return profile.resumes.find((r) => r.id === triage.resumeId) ?? profile.resumes[0] ?? null;
+}
+
+function storedTriage(job: JobRow): Triage {
+  if (job.triageJson === null) throw new Error(`Job ${job.id} has no stored triage`);
+  return TriageSchema.parse(JSON.parse(job.triageJson));
+}
+
+function finish(deps: PipelineDeps, jobId: number, outcome: Outcome): JobRow {
+  return deps.repo.update(jobId, {
+    state: outcome.state,
+    reason: outcome.reason,
+    pendingQuestion: outcome.pendingQuestion ?? null,
+  });
+}
+
+// Reasons are shown in the UI and stored, so unexpected errors never carry their raw message
+// (it could echo configuration). Known error types already have safe, hand-written messages.
+function failureReason(err: unknown): string {
+  if (err instanceof AiRefusalError || err instanceof EmailSendError) return err.message;
+  const name = err instanceof Error ? err.name : typeof err;
+  console.error(`Pipeline step failed unexpectedly (${name}).`);
+  return `Unexpected error (${name}). Check the server log.`;
+}
+
+async function guarded(deps: PipelineDeps, jobId: number, step: () => Promise<JobRow>): Promise<JobRow> {
+  try {
+    return await step();
+  } catch (err) {
+    return finish(deps, jobId, { state: "failed", reason: failureReason(err) });
+  }
+}
+
+type Prepared = {
+  draft: EmailDraft;
+  resume: Profile["resumes"][number];
+  attachmentPath: string;
+};
+
+/** Steps 3 and 4: pick recipients, then write, check and send (or practise) one email per recipient. */
+async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise<JobRow> {
+  const { repo, ai, sender, paths } = deps;
+  const settings = deps.getSettings();
+  const recipients = validRecipients(triage, job.sourceText);
+
+  if (recipients.length === 0) {
+    return triage.applyUrls.length === 0
+      ? finish(deps, job.id, { state: "dropped", reason: "no_apply_path" })
+      : finish(deps, job.id, { state: "ready", reason: "career_form_pending" });
+  }
+
+  const dedupKey = job.dedupKey ?? dedupKeyFor(triage, job.sourceText);
+  const pending = recipients.filter((to) => !repo.hasApplication(dedupKey, "email", to));
+  if (pending.length === 0) {
+    const own = repo.applicationsFor(job.id);
+    if (own.some((a) => a.status === "sent")) return finish(deps, job.id, { state: "sent", reason: null });
+    if (own.some((a) => a.status === "practiced")) {
+      return finish(deps, job.id, { state: "practiced", reason: null });
+    }
+    return finish(deps, job.id, { state: "dropped", reason: "duplicate" });
+  }
+
+  let prepared: Prepared | { question: string } | null = null;
+  const prepare = async (): Promise<Prepared | { question: string }> => {
+    if (prepared) return prepared;
+    const profile = deps.getProfile();
+    const resume = chooseResume(profile, triage);
+    if (!resume) return (prepared = { question: NO_RESUME_QUESTION });
+    const draft = await ai.writeEmail(triage, profile, resume.label);
+    if (draft.unknownQuestion !== null) return (prepared = { question: draft.unknownQuestion });
+    const check = factCheck(draft, profile, triage);
+    if (!check.ok) return (prepared = { question: `Please confirm: ${check.unsupported.join(", ")}` });
+    return (prepared = { draft, resume, attachmentPath: resumePath(paths, resume.id) });
+  };
+
+  for (const to of pending) {
+    if (!settings.practiceMode && repo.countSentToday("email", deps.now()) >= settings.dailyCaps.email) {
+      return finish(deps, job.id, { state: "ready", reason: "daily_cap" });
+    }
+
+    const ready = await prepare();
+    if ("question" in ready) {
+      return finish(deps, job.id, { state: "needs_input", reason: null, pendingQuestion: ready.question });
+    }
+
+    const { draft, resume, attachmentPath } = ready;
+    const payload = {
+      to,
+      subject: draft.subject,
+      body: draft.body,
+      resumeId: resume.id,
+      resumeLabel: resume.label,
+      resumeFileName: resume.fileName,
+      factsUsed: draft.factsUsed,
+    };
+
+    if (settings.practiceMode) {
+      repo.recordApplication({
+        jobId: job.id,
+        channel: "email",
+        target: to,
+        status: "practiced",
+        payloadJson: JSON.stringify(payload),
+        error: null,
+      });
+      continue;
+    }
+
+    try {
+      const { messageId } = await sender.send({
+        to,
+        subject: draft.subject,
+        body: draft.body,
+        attachment: { filename: resume.fileName, path: attachmentPath },
+      });
+      repo.recordApplication({
+        jobId: job.id,
+        channel: "email",
+        target: to,
+        status: "sent",
+        payloadJson: JSON.stringify({ ...payload, messageId }),
+        error: null,
+      });
+    } catch (err) {
+      if (!(err instanceof EmailSendError)) throw err;
+      repo.recordApplication({
+        jobId: job.id,
+        channel: "email",
+        target: to,
+        status: "failed",
+        payloadJson: JSON.stringify(payload),
+        error: err.message,
+      });
+      return finish(deps, job.id, { state: "failed", reason: err.message });
+    }
+  }
+
+  return finish(deps, job.id, { state: settings.practiceMode ? "practiced" : "sent", reason: null });
+}
+
+function mustGetJob(jobId: number, deps: PipelineDeps): JobRow {
+  const job = deps.repo.get(jobId);
+  if (!job) throw new Error(`Job ${jobId} not found`);
+  return job;
+}
+
+export async function processJob(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
+  const initial = mustGetJob(jobId, deps);
+  return guarded(deps, jobId, async () => {
+    const triage = await deps.ai.triage(input, deps.getProfile());
+
+    // The key must be stored before any application lookup: hasApplication joins through it.
+    const dedupKey = dedupKeyFor(triage, initial.sourceText);
+    const job = deps.repo.update(jobId, { triageJson: JSON.stringify(triage), dedupKey });
+
+    const twin = deps.repo.findByDedupKey(dedupKey, jobId);
+    if (twin && deps.repo.applicationsFor(twin.id).some((a) => a.status === "sent" || a.status === "practiced")) {
+      return finish(deps, jobId, { state: "dropped", reason: "duplicate" });
+    }
+
+    if (clampScore(triage.fitScore) < deps.getSettings().fitThreshold) {
+      return finish(deps, jobId, { state: "dropped", reason: `low_fit: ${triage.fitReason}` });
+    }
+
+    return deliver(job, triage, deps);
+  });
+}
+
+export async function answerQuestion(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
+  const job = mustGetJob(jobId, deps);
+  if (job.state !== "needs_input" || job.pendingQuestion === null) {
+    throw new Error(`Job ${jobId} is not waiting for an answer`);
+  }
+  if (job.pendingQuestion !== NO_RESUME_QUESTION) {
+    saveAnswer(deps.paths, job.pendingQuestion, answer);
+  }
+  const cleared = deps.repo.update(jobId, { pendingQuestion: null });
+  return guarded(deps, jobId, () => deliver(cleared, storedTriage(cleared), deps));
+}
+
+export async function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+  const job = mustGetJob(jobId, deps);
+  const retryable = job.state === "failed" || (job.state === "ready" && job.reason === "daily_cap");
+  if (!retryable) throw new Error(`Job ${jobId} cannot be retried from state ${job.state}`);
+  return guarded(deps, jobId, () => deliver(job, storedTriage(job), deps));
+}
