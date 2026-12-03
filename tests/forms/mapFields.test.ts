@@ -257,26 +257,93 @@ describe("planFields AI", () => {
     expect(plan.fills).toEqual([]);
   });
 
-  test("a listed option is accepted and filled with the option's exact text", async () => {
+  const city = field({
+    id: "city",
+    label: "Preferred office",
+    kind: "radio",
+    required: true,
+    options: ["Pune", "Mumbai"],
+    optionTokens: ["pune", "mumbai"],
+  });
+
+  test("a listed option the model grounds in the profile is filled with the option's exact text", async () => {
     const ai = new FakeAi();
-    ai.result = { answers: [{ id: "remote", value: "yes", source: "generated" }] };
+    ai.result = { answers: [{ id: "city", value: "pune", source: "profile" }] };
+    const plan = await planFields([city], job, profile, ai);
+    expect(plan.fills).toEqual([{ id: "city", value: "Pune" }]);
+    expect(plan.question).toBeNull();
+  });
+
+  test("a choice the model marks 'generated' is unknown: a required radio asks its label", async () => {
+    const ai = new FakeAi();
+    ai.result = { answers: [{ id: "city", value: "Pune", source: "generated" }] };
+    const plan = await planFields([city], job, profile, ai);
+    expect(plan.fills).toEqual([]);
+    expect(plan.question).toBe("Preferred office");
+  });
+
+  test("a 'generated' choice for an optional select is left empty and asks nothing", async () => {
+    const ai = new FakeAi();
+    ai.result = { answers: [{ id: "city", value: "Pune", source: "generated" }] };
+    const plan = await planFields([{ ...city, kind: "select", required: false }], job, profile, ai);
+    expect(plan).toEqual({ fills: [], resumeFieldIds: [], question: null, unsupported: [] });
+  });
+
+  test("a grounded choice whose digits are not in the profile is unsupported", async () => {
+    const ai = new FakeAi();
+    ai.result = { answers: [{ id: "exp", value: "3-5 years", source: "profile" }] };
     const plan = await planFields(
       [
         field({
-          id: "remote",
-          label: "Open to remote?",
-          kind: "radio",
+          id: "exp",
+          label: "Experience band",
+          kind: "select",
           required: true,
-          options: ["Yes", "No"],
-          optionTokens: ["yes", "no"],
+          options: ["0-2 years", "3-5 years", "6+ years"],
         }),
       ],
       job,
       profile,
       ai,
     );
-    expect(plan.fills).toEqual([{ id: "remote", value: "Yes" }]);
-    expect(plan.question).toBeNull();
+    expect(plan.fills).toEqual([]);
+    expect(plan.unsupported.length).toBeGreaterThan(0);
+    expect(plan.question?.startsWith(FACT_CHECK_QUESTION_PREFIX)).toBe(true);
+  });
+
+  test("an invented email or link in a free-text answer is unsupported", async () => {
+    const ai = new FakeAi();
+    ai.result = {
+      answers: [
+        { id: "a", value: "Write to me at someone@else.com", source: "generated" },
+        { id: "b", value: "See https://evil.example/me", source: "generated" },
+      ],
+    };
+    const plan = await planFields(
+      [field({ id: "a", label: "Best way to reach you" }), field({ id: "b", label: "Anything to share?" })],
+      job,
+      profile,
+      ai,
+    );
+    expect(plan.fills).toEqual([]);
+    expect(plan.unsupported).toEqual(expect.arrayContaining(["someone@else.com", "https://evil.example/me"]));
+  });
+
+  test("the fact-check question wins over an earlier required-label question", async () => {
+    const ai = new FakeAi();
+    ai.result = {
+      answers: [
+        { id: "a", value: "", source: "unknown" },
+        { id: "b", value: "I bring 7 years of experience.", source: "generated" },
+      ],
+    };
+    const plan = await planFields(
+      [field({ id: "a", label: "Current salary", required: true }), field({ id: "b", label: "Why us?", required: true })],
+      job,
+      profile,
+      ai,
+    );
+    expect(plan.question?.startsWith(FACT_CHECK_QUESTION_PREFIX)).toBe(true);
   });
 
   test("a required field the model cannot answer asks for its label, the first one only", async () => {
@@ -325,25 +392,166 @@ describe("planFields AI", () => {
     expect(plan.fills).toEqual([{ id: "a", value: "Asha" }]);
   });
 
-  test("a model 'true' ticks an ordinary checkbox and 'false' leaves it alone", async () => {
+  test("optional checkboxes never reach the AI: unticked unless a saved answer says yes", async () => {
     const ai = new FakeAi();
-    ai.result = {
-      answers: [
-        { id: "relocate", value: "true", source: "generated" },
-        { id: "news", value: "false", source: "generated" },
-      ],
-    };
+    ai.result = { answers: [{ id: "relocate", value: "true", source: "profile" }] };
+    const saved: Profile = { ...profile, answers: { "send me job alerts": "Yes", "willing to relocate": "No" } };
     const plan = await planFields(
       [
         field({ id: "relocate", label: "Willing to relocate", kind: "checkbox" }),
         field({ id: "news", label: "Send me job alerts", kind: "checkbox" }),
+        field({ id: "other", label: "Contact me about similar roles", kind: "checkbox" }),
       ],
+      job,
+      saved,
+      ai,
+    );
+    expect(plan.fills).toEqual([{ id: "news", value: "true" }]);
+    expect(plan.question).toBeNull();
+    expect(ai.calls).toHaveLength(0);
+  });
+});
+
+describe("planFields every required checkbox", () => {
+  test.each([
+    "I authorize Acme to contact my references",
+    "I confirm the information above is accurate",
+    "By submitting, I understand this is a legal application",
+    "Subscribe to the newsletter",
+  ])("%s becomes a question and skips the AI", async (label) => {
+    const ai = new FakeAi();
+    ai.result = { answers: [{ id: "box", value: "true", source: "profile" }] };
+    const plan = await planFields([field({ id: "box", label, kind: "checkbox", required: true })], job, profile, ai);
+    expect(plan.question).toBe(`Do you agree to: ${label}?`);
+    expect(plan.fills).toEqual([]);
+    expect(ai.calls).toHaveLength(0);
+  });
+
+  test("a saved yes under the plain label also ticks a required checkbox", async () => {
+    const ai = new FakeAi();
+    const saved: Profile = { ...profile, answers: { "i authorize acme to contact my references": "yes" } };
+    const plan = await planFields(
+      [field({ id: "box", label: "I authorize Acme to contact my references", kind: "checkbox", required: true })],
+      job,
+      saved,
+      ai,
+    );
+    expect(plan.fills).toEqual([{ id: "box", value: "true" }]);
+    expect(plan.question).toBeNull();
+  });
+});
+
+describe("planFields yes/no choices", () => {
+  const consent = field({
+    id: "consent",
+    label: "Do you consent to a background check?",
+    kind: "radio",
+    required: true,
+    options: ["Yes", "No"],
+    optionTokens: ["yes", "no"],
+  });
+
+  test.each([
+    ["yes/no", ["Yes", "No"]],
+    ["agree/disagree", ["Agree", "Disagree"]],
+    ["accept/decline", [" I Accept ", "Decline"]],
+    ["i agree / i do not agree", ["I agree", "I do not agree"]],
+    ["true/false with a placeholder", ["Select...", "TRUE", "false"]],
+  ])("a %s select never takes an AI value: a required one asks its label", async (_name, options) => {
+    const ai = new FakeAi();
+    ai.result = { answers: [{ id: "consent", value: options[1] ?? "", source: "profile" }] };
+    const plan = await planFields([{ ...consent, kind: "select", options }], job, profile, ai);
+    expect(plan.fills).toEqual([]);
+    expect(plan.question).toBe("Do you consent to a background check?");
+    expect(ai.calls).toHaveLength(0);
+  });
+
+  test("an optional yes/no radio is left empty without an AI call", async () => {
+    const ai = new FakeAi();
+    const plan = await planFields([{ ...consent, required: false }], job, profile, ai);
+    expect(plan).toEqual({ fills: [], resumeFieldIds: [], question: null, unsupported: [] });
+    expect(ai.calls).toHaveLength(0);
+  });
+
+  test("a saved answer still fills a yes/no radio", async () => {
+    const ai = new FakeAi();
+    const saved: Profile = { ...profile, answers: { "do you consent to a background check?": "yes" } };
+    const plan = await planFields([consent], job, saved, ai);
+    expect(plan.fills).toEqual([{ id: "consent", value: "Yes" }]);
+    expect(plan.question).toBeNull();
+  });
+
+  test("a choice with a real option beside yes/no still goes to the AI", async () => {
+    const ai = new FakeAi();
+    ai.result = { answers: [{ id: "consent", value: "Yes, with notice", source: "profile" }] };
+    const plan = await planFields(
+      [{ ...consent, options: ["Yes", "No", "Yes, with notice"] }],
       job,
       profile,
       ai,
     );
-    expect(plan.fills).toEqual([{ id: "relocate", value: "true" }]);
-    expect(plan.question).toBeNull();
+    expect(ai.calls).toHaveLength(1);
+    expect(plan.fills).toEqual([{ id: "consent", value: "Yes, with notice" }]);
+  });
+});
+
+describe("planFields label hygiene", () => {
+  test.each(["constructor", "__proto__", "toString", "hasOwnProperty"])(
+    "a page label %j cannot crash planning or match a prototype key",
+    async (label) => {
+      const ai = new FakeAi();
+      const plan = await planFields([field({ id: "x", label, required: true })], job, profile, ai);
+      expect(plan.question).toBe(label);
+      expect(plan.fills).toEqual([]);
+      expect(ai.calls).toHaveLength(1);
+    },
+  );
+
+  test("prototype-named checkbox and agreement labels do not crash either", async () => {
+    const ai = new FakeAi();
+    const plan = await planFields(
+      [field({ id: "x", label: "__proto__", kind: "checkbox", required: true })],
+      job,
+      profile,
+      ai,
+    );
+    expect(plan.question).toBe("Do you agree to: __proto__?");
+  });
+
+  test.each([
+    ["Referrer email", "email"],
+    ["Referee's email", "text"],
+    ["Emergency contact email", "email"],
+  ] as const)("%s is not filled with the candidate's own email", async (label, kind) => {
+    const ai = new FakeAi();
+    const plan = await planFields([field({ id: "x", label, kind, required: true })], job, profile, ai);
+    expect(plan.fills).toEqual([]);
+    expect(plan.question).toBe(label);
+    expect(ai.calls).toHaveLength(1);
+  });
+
+  test.each([
+    ["Emergency contact phone", "tel"],
+    ["Emergency contact number", "text"],
+    ["Referee's mobile", "tel"],
+  ] as const)("%s is not filled with the candidate's own phone", async (label, kind) => {
+    const ai = new FakeAi();
+    const plan = await planFields([field({ id: "x", label, kind, required: true })], job, profile, ai);
+    expect(plan.fills).toEqual([]);
+    expect(plan.question).toBe(label);
+  });
+
+  test.each([
+    ["E-mail address", "email", "asha@example.com"],
+    ["Your email", "text", "asha@example.com"],
+    ["Mobile number", "text", "+91 98765 43210"],
+    ["Contact number", "text", "+91 98765 43210"],
+    ["Phone *", "tel", "+91 98765 43210"],
+  ] as const)("%s is still filled from the profile", async (label, kind, value) => {
+    const ai = new FakeAi();
+    const plan = await planFields([field({ id: "x", label, kind, required: true })], job, profile, ai);
+    expect(plan.fills).toEqual([{ id: "x", value }]);
+    expect(ai.calls).toHaveLength(0);
   });
 });
 

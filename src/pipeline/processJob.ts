@@ -23,6 +23,7 @@ import {
   validRecipients,
 } from "../guard/factCheck.js";
 import type { JobInput } from "../intake/intake.js";
+import { isAffirmative } from "../profile/answers.js";
 import type { Profile } from "../profile/schema.js";
 import { resumePath, saveAnswer } from "../profile/store.js";
 
@@ -79,13 +80,6 @@ export function retryKind(job: JobRow, practiceMode: boolean): "retry" | "send_f
     (job.state === "failed" && job.reason !== FACT_CHECK_UNRESOLVED) ||
     (job.state === "ready" && job.reason === "daily_cap");
   return retryable ? "retry" : null;
-}
-
-// Whole first word only, so "yo" and "yesterday" are not a yes.
-const AFFIRMATIVE_RE = /^\s*(?:yes|y|haan|ha|confirm|confirmed|correct|true)\b/i;
-
-function isAffirmative(answer: string): boolean {
-  return AFFIRMATIVE_RE.test(answer);
 }
 
 type Outcome = {

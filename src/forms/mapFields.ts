@@ -1,5 +1,6 @@
 import type { Ai, Triage } from "../ai/types.js";
 import { checkClaims, describeUnsupported } from "../guard/factCheck.js";
+import { isAffirmative } from "../profile/answers.js";
 import type { Profile } from "../profile/schema.js";
 import { normaliseLabel } from "../profile/store.js";
 import type { FieldDescriptor } from "./fields.js";
@@ -18,14 +19,42 @@ export type FieldPlan = {
   unsupported: string[];
 };
 
-// Same rule as the pipeline's reply check: whole first word only, so "yesterday" is not a yes.
-const AFFIRMATIVE_RE = /^\s*(?:yes|y|haan|ha|confirm|confirmed|correct|true)\b/i;
 const RESUME_LABEL_RE = /resume|cv/i;
-// A checkbox that asks the candidate to consent to something. The tool never ticks one on its own.
-const AGREE_LABEL_RE = /\b(?:agree|accept|consent|acknowledge|certify|declare|terms|privacy|policy|i have read)\b/i;
+
+// Options that answer a consent-style question. A select or radio whose options are all of these
+// never takes an AI value (empty options and "Select..." placeholders are ignored).
+const YES_NO_OPTIONS = new Set([
+  "yes",
+  "no",
+  "true",
+  "false",
+  "agree",
+  "disagree",
+  "i agree",
+  "accept",
+  "decline",
+  "i accept",
+  "i do not agree",
+]);
+const PLACEHOLDER_OPTION_RE = /^(?:-+.*|(?:please )?(?:select|choose)\b.*)$/i;
 
 export function agreeQuestion(label: string): string {
   return `Do you agree to: ${label}?`;
+}
+
+function squash(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function isYesNoChoice(field: FieldDescriptor): boolean {
+  const real = field.options.map(squash).filter((o) => o !== "" && !PLACEHOLDER_OPTION_RE.test(o));
+  return real.length > 0 && real.every((o) => YES_NO_OPTIONS.has(o));
+}
+
+// Labels come from untrusted pages, so a label like "constructor" must not hit Object.prototype.
+function savedAnswer(profile: Profile, label: string): string | undefined {
+  const key = normaliseLabel(label);
+  return Object.hasOwn(profile.answers, key) ? profile.answers[key] : undefined;
 }
 
 function nameParts(fullName: string): { full: string; first: string; last: string } {
@@ -43,7 +72,19 @@ const isTextLike = (f: FieldDescriptor): boolean => f.kind === "text" || f.kind 
 const labelIs =
   (re: RegExp) =>
   (f: FieldDescriptor): boolean =>
-    re.test(f.label.trim());
+    re.test(f.label.trim().replace(/[\s*:]+$/, ""));
+
+const OWN_PREFIX = "(?:(?:your|work|personal|primary|candidate|applicant|preferred|current|official) )*";
+// Anchored on purpose: "Referrer email" or "Emergency contact phone" are about someone else, so they
+// must not get the candidate's own details (they fall through to the AI or a question).
+const EMAIL_LABEL_RE = new RegExp(
+  `^(?:(?:confirm|verify|re-?enter) (?:your )?)?${OWN_PREFIX}e-?mail(?: (?:address|id))?$`,
+  "i",
+);
+const PHONE_LABEL_RE = new RegExp(
+  `^${OWN_PREFIX}(?:(?:mobile|cell|contact) )?(?:(?:phone|mobile|telephone|cell ?phone)(?: (?:number|no\\.?|#))?|(?:contact|mobile|phone) (?:number|no\\.?))(?:\\s*\\(.*\\))?$`,
+  "i",
+);
 
 // Deterministic fills, tried in order. A rule whose profile value is empty does not fill anything,
 // so the field moves on to saved answers and the AI.
@@ -61,11 +102,11 @@ const RULES: Rule[] = [
     value: (p) => nameParts(p.fullName).full,
   },
   {
-    applies: (f) => f.kind === "email" || (f.kind === "text" && /e-?mail/i.test(f.label)),
+    applies: (f) => (f.kind === "email" || f.kind === "text") && labelIs(EMAIL_LABEL_RE)(f),
     value: (p) => p.email,
   },
   {
-    applies: (f) => f.kind === "tel" || (f.kind === "text" && /phone|mobile|contact number/i.test(f.label)),
+    applies: (f) => (f.kind === "tel" || f.kind === "text") && labelIs(PHONE_LABEL_RE)(f),
     value: (p) => p.phone,
   },
   {
@@ -83,12 +124,8 @@ const RULES: Rule[] = [
   },
 ];
 
-function squash(text: string): string {
-  return text.toLowerCase().replace(/\s+/g, " ").trim();
-}
-
 /**
- * Turns a candidate value into what the filler should type or pick, or null when it is not
+ * Turns a saved or AI value into what the filler should type or pick, or null when it is not
  * usable. A select or radio takes only a listed option (matched ignoring case, returned exactly as
  * listed). A checkbox gives "true" for a yes and "" for anything else ("answered, leave unticked").
  */
@@ -99,7 +136,7 @@ function usableValue(field: FieldDescriptor, raw: string): string | null {
     const wanted = squash(value);
     return field.options.find((option) => squash(option) === wanted) ?? null;
   }
-  if (field.kind === "checkbox") return AFFIRMATIVE_RE.test(value) ? "true" : "";
+  if (field.kind === "checkbox") return isAffirmative(value) ? "true" : "";
   return value;
 }
 
@@ -108,8 +145,9 @@ type Pending = { index: number; field: FieldDescriptor };
 /**
  * Decides every value for a form: rules first (name parts, contact details, links, resume input),
  * saved answers by label second, then one AI call for the rest. A required field nobody can fill
- * becomes a question; optional ones stay empty. Text the AI wrote is checked against the profile
- * before it may be used.
+ * becomes a question; optional ones stay empty. Checkboxes and yes/no-style choices never go to the
+ * AI. Choices the AI picks must be grounded in the profile, and every AI value is checked against
+ * the profile before it may be used.
  */
 export async function planFields(
   fields: FieldDescriptor[],
@@ -131,9 +169,12 @@ export async function planFields(
       return;
     }
 
-    if (field.kind === "checkbox" && AGREE_LABEL_RE.test(field.label)) {
+    // A checkbox is ticked only from a saved yes (stored under the agree question or the plain
+    // label). A required one with no saved answer is a question whatever its wording, because it may
+    // be a consent. An optional one stays unticked.
+    if (field.kind === "checkbox") {
       const question = agreeQuestion(field.label);
-      const saved = profile.answers[normaliseLabel(question)];
+      const saved = savedAnswer(profile, question) ?? savedAnswer(profile, field.label);
       if (saved !== undefined) {
         if (usableValue(field, saved) === "true") values.set(index, "true");
       } else if (field.required) {
@@ -149,10 +190,16 @@ export async function planFields(
       return;
     }
 
-    const saved = profile.answers[normaliseLabel(field.label)];
+    const saved = savedAnswer(profile, field.label);
     const usable = saved === undefined ? null : usableValue(field, saved);
     if (usable !== null) {
       if (usable !== "") values.set(index, usable);
+      return;
+    }
+
+    // Consent-style yes/no choices are the user's to answer, never the model's.
+    if ((field.kind === "select" || field.kind === "radio") && isYesNoChoice(field)) {
+      if (field.required) questions.set(index, field.label);
       return;
     }
 
@@ -171,7 +218,13 @@ export async function planFields(
 
     for (const { index, field } of pending) {
       const answer = byId.get(field.id);
-      const usable = !answer || answer.source === "unknown" ? null : usableValue(field, answer.value);
+      const isChoice = field.kind === "select" || field.kind === "radio";
+      // A choice must be grounded in the profile or a saved answer; "generated" is only for free text.
+      const trusted =
+        answer !== undefined &&
+        answer.source !== "unknown" &&
+        (!isChoice || answer.source === "profile" || answer.source === "answer");
+      const usable = trusted ? usableValue(field, answer.value) : null;
       if (usable === null) {
         if (field.required) questions.set(index, field.label);
       } else if (usable !== "") {
@@ -181,8 +234,8 @@ export async function planFields(
     }
   }
 
-  // The model's own label for where a value came from is not trusted: every value it supplied is
-  // checked, whether it says "profile", "answer" or "generated".
+  // Beyond the choice gate above, the model's own label for where a value came from is not
+  // trusted: every value it supplied is checked, whether it says "profile", "answer" or "generated".
   const unsupported = new Set<string>();
   const rejectedValues: string[] = [];
   for (const index of generatedIndexes) {
