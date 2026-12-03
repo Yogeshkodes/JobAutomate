@@ -1,0 +1,127 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { resolvePaths, type Paths } from "../../src/config/paths.js";
+import { loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
+import { loadSettings, saveSettings } from "../../src/config/settings.js";
+
+let tmp: string;
+let p: Paths;
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-config-"));
+  p = resolvePaths(tmp);
+});
+afterEach(() => {
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const valid: Secrets = {
+  anthropicApiKey: "sk-ant-test",
+  gmailAddress: "me@gmail.com",
+  gmailAppPassword: "abcd efgh ijkl mnop",
+};
+
+function errorMessage(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (e) {
+    return (e as Error).message;
+  }
+  return "";
+}
+
+describe("resolvePaths", () => {
+  test("creates the data dir and resumes dir and names the files", () => {
+    const dir = path.join(tmp, "nested", "data");
+    const paths = resolvePaths(dir);
+    expect(fs.statSync(paths.dataDir).isDirectory()).toBe(true);
+    expect(fs.statSync(paths.resumesDir).isDirectory()).toBe(true);
+    expect(paths.dbFile).toBe(path.join(dir, "jobautomate.sqlite"));
+    expect(paths.secretsFile).toBe(path.join(dir, "secrets.json"));
+    expect(paths.settingsFile).toBe(path.join(dir, "settings.json"));
+    expect(paths.profileFile).toBe(path.join(dir, "profile.json"));
+    expect(paths.resumesDir).toBe(path.join(dir, "resumes"));
+  });
+});
+
+describe("settings", () => {
+  test("loadSettings returns defaults when file missing", () => {
+    expect(loadSettings(resolvePaths(tmp))).toEqual({
+      practiceMode: true,
+      fitThreshold: 60,
+      dailyCaps: { email: 20 },
+      models: { triage: "claude-haiku-5-5", writing: "claude-opus-5-5" },
+    });
+  });
+
+  test("loadSettings merges a partial file over defaults", () => {
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ practiceMode: false }));
+    expect(loadSettings(p).practiceMode).toBe(false);
+    expect(loadSettings(p).dailyCaps.email).toBe(20);
+  });
+
+  test("a partial nested file keeps the other nested defaults", () => {
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ models: { triage: "other-model" } }));
+    expect(loadSettings(p).models).toEqual({ triage: "other-model", writing: "claude-opus-5-5" });
+  });
+
+  test("saveSettings then loadSettings round-trips", () => {
+    const s = { ...loadSettings(p), fitThreshold: 75 };
+    saveSettings(p, s);
+    expect(loadSettings(p)).toEqual(s);
+  });
+
+  test("a corrupt settings file throws an error naming the file but not its contents", () => {
+    fs.writeFileSync(p.settingsFile, "{ not json PRIVATE-CONTENT");
+    const message = errorMessage(() => loadSettings(p));
+    expect(message).toMatch(/settings\.json/);
+    expect(message).not.toContain("PRIVATE-CONTENT");
+  });
+
+  test("a settings file that fails the schema throws naming the file", () => {
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ fitThreshold: 500 }));
+    expect(() => loadSettings(p)).toThrow(/settings\.json/);
+  });
+});
+
+describe("secrets", () => {
+  test("loadSecrets is null when missing", () => {
+    expect(loadSecrets(p)).toBeNull();
+  });
+
+  test("secrets round-trip", () => {
+    saveSecrets(p, valid);
+    expect(loadSecrets(p)).toEqual(valid);
+  });
+
+  test("saveSecrets rejects an invalid gmail address and writes nothing", () => {
+    expect(() => saveSecrets(p, { ...valid, gmailAddress: "not-an-email" })).toThrow();
+    expect(fs.existsSync(p.secretsFile)).toBe(false);
+  });
+
+  test("saveSecrets rejects an empty api key", () => {
+    expect(() => saveSecrets(p, { ...valid, anthropicApiKey: "" })).toThrow();
+  });
+
+  test("a corrupt secrets file throws without leaking its contents", () => {
+    fs.writeFileSync(p.secretsFile, "sk-ant-LEAKME not json");
+    const message = errorMessage(() => loadSecrets(p));
+    expect(message).toMatch(/secrets\.json/);
+    expect(message).not.toContain("sk-ant-LEAKME");
+  });
+
+  test("a schema-invalid secrets file does not leak values in the error", () => {
+    fs.writeFileSync(p.secretsFile, JSON.stringify({ ...valid, gmailAddress: "bad-address-LEAKME" }));
+    const message = errorMessage(() => loadSecrets(p));
+    expect(message).toMatch(/secrets\.json/);
+    expect(message).not.toContain("LEAKME");
+    expect(message).not.toContain("sk-ant-test");
+  });
+
+  test.skipIf(process.platform === "win32")("secrets file is written with mode 0600", () => {
+    saveSecrets(p, valid);
+    expect(fs.statSync(p.secretsFile).mode & 0o777).toBe(0o600);
+  });
+});
