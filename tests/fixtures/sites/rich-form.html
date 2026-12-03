@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Rich application form</title>
+  <style>.sr-only { visibility: hidden; }</style>
+</head>
+<body>
+  <h1>Apply for Platform Engineer</h1>
+  <form method="post" action="/rich-form.html" enctype="multipart/form-data" data-success="thanks.html">
+    <label for="fullname">Full name *</label>
+    <input id="fullname" name="full_name" type="text" required>
+
+    <label>Email address <input type="email" name="email" required></label>
+
+    <input type="tel" name="phone" aria-label="Phone number">
+
+    <span id="linkedin-label">LinkedIn profile</span>
+    <input type="url" name="linkedin" aria-labelledby="linkedin-label">
+
+    <input type="text" name="city" placeholder="Current city">
+
+    <input type="text" name="nickname">
+
+    <label for="years">Years of experience *</label>
+    <input id="years" name="years" type="number">
+
+    <label for="start">Earliest start date</label>
+    <input id="start" name="start_date" type="date">
+
+    <label for="why">Why do you want to join?</label>
+    <textarea id="why" name="why" required></textarea>
+
+    <label for="mode">Work mode</label>
+    <select id="mode" name="work_mode">
+      <option value="">Select one</option>
+      <option value="remote">Remote</option>
+      <option value="hybrid">Hybrid</option>
+      <option value="onsite">On site</option>
+    </select>
+
+    <fieldset>
+      <legend>Work authorisation *</legend>
+      <label><input type="radio" name="auth" value="yes" required> Yes</label>
+      <label for="auth-no">No</label>
+      <input type="radio" id="auth-no" name="auth" value="no">
+    </fieldset>
+
+    <label><input type="checkbox" name="agree" value="yes" required> I agree to the privacy policy</label>
+
+    <input type="hidden" name="source" value="careers-page">
+    <input type="text" name="internal_ref" disabled>
+    <input type="text" name="css_hidden" style="display: none">
+    <input type="text" name="invisible" class="sr-only">
+
+    <label for="resume">Resume/CV *</label>
+    <input id="resume" name="resume" type="file" required>
+
+    <label for="cover">Cover letter</label>
+    <input id="cover" name="cover_letter" type="file">
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>
