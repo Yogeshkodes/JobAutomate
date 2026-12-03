@@ -87,6 +87,23 @@ describe("factCheck", () => {
     expect(factCheck({ ...draft, body: "Code: github.com/asharao" }, profile, job).ok).toBe(true);
   });
 
+  test("digits inside the role or company name are not claims, but the same digit elsewhere is", () => {
+    const sdeJob: Triage = { ...job, company: "Web3 Labs", role: "SDE 2" };
+    const ok = factCheck(
+      { ...draft, subject: "Application for SDE 2 at Web3 Labs", body: "I am applying for the SDE 2 role at Web3 Labs." },
+      profile,
+      sdeJob,
+    );
+    expect(ok).toEqual({ ok: true, unsupported: [] });
+
+    const bad = factCheck(
+      { ...draft, subject: "SDE 2", body: "For the SDE 2 role: I have 2 years of Kubernetes." },
+      profile,
+      sdeJob,
+    );
+    expect(bad.unsupported).toContain("2");
+  });
+
   test("flags a CTC figure that is not in the profile", () => {
     const r = factCheck({ ...draft, body: "My expected CTC is 18 LPA." }, profile, job);
     expect(r.ok).toBe(false);

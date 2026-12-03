@@ -142,6 +142,17 @@ function extractUrls(text: string): { asWritten: string; key: string }[] {
   }));
 }
 
+function maskNames(text: string, names: string[]): string {
+  let masked = text;
+  for (const name of names) {
+    const trimmed = name.trim();
+    if (!/\d/.test(trimmed)) continue;
+    const pattern = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+    masked = masked.replace(new RegExp(pattern, "gi"), " ");
+  }
+  return masked;
+}
+
 export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): FactCheckResult {
   // Claims about the candidate (numbers, factsUsed) must come from the profile alone: a post
   // that asks for "5+ years of React" states a requirement, not evidence the candidate has it.
@@ -157,7 +168,11 @@ export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): Fac
     if (!profileText.includes(normalise(fact))) unsupported.add(fact);
   }
 
-  for (const token of `${draft.subject} ${draft.body}`.match(NUMBER_RE) ?? []) {
+  // The email must name the role and company ("SDE 2", "Web3 Labs"), so their digits are not
+  // claims. They are blanked out where they appear, rather than whitelisted, so "SDE 2" in the
+  // role cannot make an unrelated "2 years of Kubernetes" look supported.
+  const claimsText = maskNames(`${draft.subject} ${draft.body}`, [job.role, job.company]);
+  for (const token of claimsText.match(NUMBER_RE) ?? []) {
     if (!profileNumbers.has(normaliseNumber(token))) unsupported.add(normaliseNumber(token));
   }
 
