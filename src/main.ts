@@ -8,7 +8,8 @@ import type { PipelineDeps } from "./pipeline/processJob.js";
 import { emptyProfile } from "./profile/schema.js";
 import { loadProfile } from "./profile/store.js";
 import { createApp, runDailySweep } from "./web/app.js";
-import { createFetchFn, createServices, parsePort, unwiredFormChannel } from "./wiring.js";
+import { Vault } from "./accounts/vault.js";
+import { createAppBrowser, createFetchFn, createServices, parsePort } from "./wiring.js";
 
 const HOST = "127.0.0.1";
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -23,6 +24,9 @@ const getSettings = () => loadSettings(paths);
 
 const services = createServices(loadSecrets(paths), getProfile, getSettings);
 
+// Chromium only starts when the first job with an application form needs it.
+const browser = createAppBrowser(paths, getSettings);
+
 const pipelineDeps: PipelineDeps = {
   repo: new JobRepo(db),
   ai: services.ai,
@@ -31,7 +35,10 @@ const pipelineDeps: PipelineDeps = {
   getProfile,
   getSettings,
   now: () => new Date(),
-  ...unwiredFormChannel(paths, () => loadSecrets(paths)),
+  openPage: browser.openPage,
+  vault: new Vault(paths),
+  mail: services.mail,
+  getSecrets: () => loadSecrets(paths),
 };
 
 const app = createApp({
@@ -72,14 +79,22 @@ server.on("error", (err: NodeJS.ErrnoException) => {
 
 const timer = setInterval(() => void sweep(), SWEEP_INTERVAL_MS);
 
+let shuttingDown = false;
 function shutdown(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
   clearInterval(timer);
+  const browserClosed = browser.close().catch((err: unknown) => {
+    console.error(`The browser did not close cleanly (${err instanceof Error ? err.name : typeof err}).`);
+  });
   server.close(() => {
-    db.close();
-    process.exit(0);
+    void browserClosed.then(() => {
+      db.close();
+      process.exit(0);
+    });
   });
   // Open browser connections can keep close() waiting; do not hang on Ctrl+C.
-  setTimeout(() => process.exit(0), 2000).unref();
+  setTimeout(() => process.exit(0), 5000).unref();
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

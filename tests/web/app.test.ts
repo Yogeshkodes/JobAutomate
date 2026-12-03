@@ -1334,3 +1334,124 @@ describe("security", () => {
     }
   });
 });
+
+describe("logins page", () => {
+  const PASSWORD = `Pa55<b>&"'word`;
+
+  function withLogin() {
+    const ctx = setup();
+    ctx.deps.vault.set("careers.acme.com", "me@gmail.com", PASSWORD);
+    return ctx;
+  }
+
+  test("GET /logins lists host, username and date, and never a password", async () => {
+    const { app, deps, paths } = withLogin();
+    const res = await req(app, "/logins");
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain("careers.acme.com");
+    expect(html).toContain("me@gmail.com");
+    expect(html).toContain(deps.vault.list()[0]?.createdAt ?? "missing");
+    expect(html).toContain(paths.vaultFile);
+    expect(html).not.toContain("Pa55");
+    expect(html).not.toContain("&amp;&quot;&#39;word");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  test("an empty vault says so", async () => {
+    const { app } = setup();
+    const html = await (await req(app, "/logins")).text();
+    expect(html).toContain("No logins saved yet");
+  });
+
+  test("each row reveals through a POST form that keeps the host out of the URL", async () => {
+    const { app } = withLogin();
+    const html = await (await req(app, "/logins")).text();
+
+    expect(html).toMatch(/<form method="post" action="\/logins\/reveal">/);
+    expect(html).toContain('name="host" value="careers.acme.com"');
+    expect(html).not.toContain("/logins/reveal?");
+  });
+
+  test("POST /logins/reveal shows the password once, escaped, and is never cached", async () => {
+    const { app } = withLogin();
+    const res = await post(app, "/logins/reveal", { host: "careers.acme.com" });
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain("Pa55&lt;b&gt;&amp;&quot;&#39;word");
+    expect(html).not.toContain("<b>&");
+    expect(html).toContain("careers.acme.com");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
+
+    const after = await (await req(app, "/logins")).text();
+    expect(after).not.toContain("Pa55");
+  });
+
+  test("reveal is POST-only: a GET, or a host in the query string, shows nothing", async () => {
+    const { app } = withLogin();
+
+    const get = await req(app, "/logins/reveal?host=careers.acme.com");
+    expect(get.status).toBe(404);
+    expect(await get.text()).not.toContain("Pa55");
+
+    const queryOnly = await req(app, "/logins/reveal?host=careers.acme.com", { method: "POST" });
+    expect(queryOnly.status).toBe(400);
+    expect(await queryOnly.text()).not.toContain("Pa55");
+  });
+
+  test("reveal refuses a cross-site POST and an unknown Host header", async () => {
+    const { app } = withLogin();
+
+    const crossSite = await post(app, "/logins/reveal", { host: "careers.acme.com" }, { origin: "https://evil.example" });
+    expect(crossSite.status).toBe(403);
+    expect(await crossSite.text()).not.toContain("Pa55");
+
+    const wrongHost = await post(app, "/logins/reveal", { host: "careers.acme.com" }, { host: "evil.example:4477" });
+    expect(wrongHost.status).toBe(403);
+  });
+
+  test("reveal for a host with no saved login, or an invalid host, is a plain error without a password", async () => {
+    const { app } = withLogin();
+
+    const missing = await post(app, "/logins/reveal", { host: "other.example.com" });
+    expect(missing.status).toBe(404);
+
+    const invalid = await post(app, "/logins/reveal", { host: "../../vault.key" });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.text()).not.toContain("Pa55");
+  });
+
+  test("a damaged vault key gives a fixed message, not the library's error text", async () => {
+    const { app, paths } = withLogin();
+    fs.writeFileSync(paths.vaultKeyFile, "not a key\n");
+
+    const res = await post(app, "/logins/reveal", { host: "careers.acme.com" });
+    const html = await res.text();
+
+    expect(res.status).toBe(400);
+    expect(html).toContain("could not be opened");
+    expect(html).not.toContain("Pa55");
+  });
+
+  test("the nav links to the logins page", async () => {
+    const { app } = setup();
+    expect(await (await req(app, "/jobs")).text()).toContain('<a href="/logins">Logins</a>');
+  });
+});
+
+describe("browser help on the job page", () => {
+  test("a job that could not start the browser shows the install command", async () => {
+    const { app, repo } = setup();
+    const job = repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null });
+    repo.update(job.id, { state: "failed", reason: "form: browser_unavailable" });
+
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+
+    expect(html).toContain("npx playwright install chromium");
+    expect(html).toContain("Retry");
+  });
+});

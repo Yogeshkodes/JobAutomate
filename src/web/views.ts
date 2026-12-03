@@ -41,7 +41,7 @@ export function layout(title: string, body: string): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${e(title)} - JobAutomate</title><style>${CSS}</style></head>
-<body><nav><a href="/jobs">Jobs</a><a href="/setup">Setup</a></nav>
+<body><nav><a href="/jobs">Jobs</a><a href="/logins">Logins</a><a href="/setup">Setup</a></nav>
 ${body}
 </body></html>`;
 }
@@ -166,6 +166,45 @@ ${textInput("skills", "Skills (comma separated)", form.skills, errors)}
 <input type="file" id="file" name="file" accept=".pdf,.docx">
 <p><button type="submit">Upload resume</button></p>
 </form>`,
+  );
+}
+
+export type LoginsView = {
+  logins: { host: string; username: string; createdAt: string }[];
+  vaultFile: string;
+  vaultKeyFile: string;
+  error?: string;
+};
+
+export function renderLogins(view: LoginsView): string {
+  const error = view.error ? `<div class="errbox">${e(view.error)}</div>` : "";
+  const rows = view.logins
+    .map(
+      (l) => `<tr><td>${e(l.host)}</td><td>${e(l.username)}</td><td>${e(l.createdAt)}</td>
+<td><form method="post" action="/logins/reveal"><input type="hidden" name="host" value="${e(l.host)}"><button type="submit">Reveal</button></form></td></tr>`,
+    )
+    .join("");
+  return layout(
+    "Logins",
+    `<h1>Logins</h1>${error}
+<p>Accounts the tool created on career sites. Passwords are stored encrypted and are only shown when you press Reveal.</p>
+${
+  view.logins.length
+    ? `<table><tr><th>Site</th><th>Username</th><th>Created</th><th></th></tr>${rows}</table>`
+    : "<p>No logins saved yet.</p>"
+}
+<p class="hint">Stored in <code>${e(view.vaultFile)}</code>. The key that opens it is <code>${e(view.vaultKeyFile)}</code>. Keep both private, and back them up together.</p>`,
+  );
+}
+
+/** Shown once, as the direct answer to the Reveal POST. The password is never put in a URL. */
+export function renderReveal(view: { host: string; username: string; password: string }): string {
+  return layout(
+    "Login",
+    `<h1>Login for ${e(view.host)}</h1>
+<table><tr><th>Username</th><td>${e(view.username)}</td></tr>
+<tr><th>Password</th><td><code>${e(view.password)}</code></td></tr></table>
+<p class="hint">This page is not saved by your browser. Go back to <a href="/logins">Logins</a> to hide it again.</p>`,
   );
 }
 
@@ -316,6 +355,8 @@ const FORM_REASON_HELP: Record<string, string> = {
   setup_required: "Creating an account needs your Anthropic key and Gmail app password. Finish Setup first, or apply yourself.",
   linkedin_only: "The only apply link goes to LinkedIn. The tool never opens LinkedIn, so apply there yourself.",
   form_not_found: "The tool could not find an application form on that page. Open the link and apply yourself.",
+  browser_unavailable: "The browser could not start. If Chromium is not installed yet, run `npx playwright install chromium` in the project folder, then press Retry.",
+  browser_not_installed: "Chromium is not installed. Run `npx playwright install chromium` in the project folder, then press Retry.",
   unconfirmed_submit: "The site gave no clear sign that the form went through. It may already have been received. Check the screenshot and the site before doing anything else.",
 };
 

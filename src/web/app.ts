@@ -22,7 +22,7 @@ import {
 } from "../pipeline/processJob.js";
 import { addResume, loadProfile, resumePath, saveProfile } from "../profile/store.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
-import { renderJob, renderJobs, renderSetup, type JobSummary } from "./views.js";
+import { renderJob, renderJobs, renderLogins, renderReveal, renderSetup, type JobSummary } from "./views.js";
 
 export type AppDeps = PipelineDeps & {
   fetchFn: FetchFn;
@@ -184,6 +184,18 @@ export function createApp(deps: AppDeps): Hono {
     );
   }
 
+  function loginsPage(c: Context, opts: { error?: string; status?: 200 | 400 | 404 } = {}) {
+    return c.html(
+      renderLogins({
+        logins: deps.vault.list(),
+        vaultFile: deps.paths.vaultFile,
+        vaultKeyFile: deps.paths.vaultKeyFile,
+        ...(opts.error !== undefined ? { error: opts.error } : {}),
+      }),
+      opts.status ?? 200,
+    );
+  }
+
   function jobsPage(c: Context, opts: { error?: string; text?: string; status?: 200 | 400 } = {}) {
     return c.html(
       renderJobs({
@@ -268,6 +280,35 @@ export function createApp(deps: AppDeps): Hono {
     saveProfile(deps.paths, { ...profile, resumes: profile.resumes.filter((r) => r.id !== id) });
     fs.rmSync(file, { force: true });
     return c.redirect("/setup?saved=1");
+  });
+
+  // Nothing on these pages may be kept by the browser or a proxy: one of them can show a password.
+  const noStore = async (c: Context, next: () => Promise<void>) => {
+    await next();
+    c.header("Cache-Control", "no-store");
+  };
+  app.use("/logins", noStore);
+  app.use("/logins/*", noStore);
+
+  app.get("/logins", (c) => loginsPage(c));
+
+  // POST with the host in the body, so a password page can never be reached by a link or from history.
+  app.post("/logins/reveal", async (c) => {
+    const rawHost = (await c.req.parseBody())["host"];
+    const host = typeof rawHost === "string" ? rawHost.trim() : "";
+    if (host === "") return loginsPage(c, { error: "Choose a site to reveal.", status: 400 });
+    let login: { username: string; password: string } | null;
+    try {
+      login = deps.vault.get(host);
+    } catch {
+      // The vault's own message can name files; show a fixed one.
+      return loginsPage(c, {
+        error: "That login could not be opened. Check the host, and that the key file is still next to the vault file.",
+        status: 400,
+      });
+    }
+    if (login === null) return loginsPage(c, { error: "No login is saved for that site.", status: 404 });
+    return c.html(renderReveal({ host, ...login }));
   });
 
   app.get("/jobs", (c) => jobsPage(c));

@@ -23,7 +23,7 @@ Safety rules built in:
 - **No double applications.** The same post pasted twice (even with different spacing or case) is recognised, and no second email goes out.
 - **LinkedIn links are never opened.** Paste the post text or upload a screenshot instead.
 
-Not in Phase 1: career-page forms, portal logins, browser extension, Telegram questions, automatic job search.
+Phase 2 adds career-page forms (see [Career page forms](#career-page-forms)). Not built yet: browser extension, Telegram questions, automatic job search.
 
 ## Requirements
 
@@ -40,6 +40,14 @@ cd JobAutomate
 pnpm install
 pnpm start
 ```
+
+Career-page forms need a browser that the tool drives. Install it once, from the project folder:
+
+```bash
+npx playwright install chromium
+```
+
+This downloads Chromium (the open-source browser behind Chrome) for [Playwright](https://playwright.dev/docs/browsers), the library the tool uses to control it. Without it everything else still works; a job with an application form stops with a message that shows this command, and you can press **Retry** once it is installed.
 
 Then open <http://127.0.0.1:4477>. The server only listens on your own computer (`127.0.0.1`), so nobody else on your network can reach it. To use another port, set the `JOBAUTOMATE_PORT` environment variable.
 
@@ -82,6 +90,29 @@ Paste the post text, a link to a public job page, or upload a screenshot.
 - For a screenshot, the tool reads the email address from the image. Before the first real send it shows the address and asks you to confirm it matches the screenshot. Practice mode skips this question.
 - If the email mentions a number, link or fact that is not in your profile, the job waits and shows the sentence it came from. Answer **yes** to confirm the claim is true, or type what is true instead.
 
+## Career page forms
+
+When a post has an apply link to a career page (not LinkedIn), the tool opens it in its own Chromium window and tries to apply there. It runs next to the email channel, so a post with both an email and a link can use both.
+
+What it does:
+
+1. Opens the page and finds the application form, following a "Apply" link or button and stepping through multi-page forms.
+2. Fills each field from your profile and your saved answers. For anything else it asks Claude, which may only use facts from your profile and the post. If a required field cannot be answered, the job waits and asks you the question; your answer is saved and reused next time.
+3. Attaches the best-matching resume.
+4. Submits the form and looks for a clear success sign (a "thank you" text or page).
+
+Things to know:
+
+- **Practice mode fills the form and takes a full-page screenshot, but never submits and never registers an account.** It records the job as practised. You can see the filled answers and the screenshot on the job's page.
+- **Watch it work.** The browser window is visible by default. To run it hidden, tick **Run the browser hidden** on the setup page (it applies the next time the browser starts, so restart the tool after changing it).
+- **Daily cap** on forms (default 15), separate from the email cap. The same application page is never sent twice for the same job.
+- **CAPTCHAs are never solved or bypassed.** If a page shows one, the job ends as `needs_user`.
+- **`needs_user` is a hand-off.** The tool stops and the job page shows the apply link, the answers it prepared (copy them into the form), and the screenshot. Apply yourself, then press **Mark as done** so the job is recorded as sent and is not tried again. The reason shown on the page says why it stopped (CAPTCHA, login wall, form not found, and so on).
+- **`unconfirmed_submit` means the tool pressed submit but saw no clear success sign within 15 seconds.** The application may have gone through. The tool never retries it by itself. Check the screenshot and the site. Then press **Mark as done**, or **Retry form once** if you are sure it did not go through.
+- **Sites that need a login.** The tool never creates accounts unless you allow it: **Allow creating accounts on career sites** on the setup page is off by default. If it is on and a site asks for an account, the tool registers with your Gmail address and a generated 20-character password, then reads your Gmail inbox for the confirmation code or link. It opens your inbox read-only over IMAP (`imap.gmail.com`) with the same app password, looks for new mail from that site's domain for up to 3 minutes, and takes only the code or link. Mail content is not stored, logged, or sent to Claude. It still never registers in practice mode.
+- **Your site logins** are stored encrypted in `data/vault.json` (key in `data/vault.key`). Open the **Logins** page to see the sites and usernames, and press **Reveal** to show one password. The page is only reachable from your own computer.
+- **Not tested on real sites yet.** The forms are tested against local imitation pages only. How it behaves on Workday, Greenhouse or any other real site is unknown until you try it, so start in practice mode and check the screenshots.
+
 ## Turn practice mode off
 
 On the setup page, untick **Practice mode** and save. From then on, jobs that pass every check are really sent. The jobs page shows a banner while practice mode is on.
@@ -96,6 +127,9 @@ Everything is stored in the `data/` folder inside the project (or in the folder 
 - `profile.json`, `settings.json` – your profile and settings
 - `resumes/` – your uploaded resumes
 - `jobautomate.sqlite` – the job records
+- `vault.json` and `vault.key` – site logins the tool created (passwords encrypted) and the key that opens them. Whoever has both files can read the passwords, so keep them together and private
+- `browser-profile/` – the Chromium profile the tool uses (cookies and site sessions)
+- `screenshots/` – screenshots of filled forms
 
 `data/` is in `.gitignore` and is never committed. Back it up yourself if you want to keep it, and do not share it.
 
@@ -103,12 +137,13 @@ Everything is stored in the `data/` folder inside the project (or in the folder 
 
 - Your profile facts (name, contact details, education, experience, skills, saved answers) and the labels and file names of your resumes.
 - The job text, or the screenshot, you pasted.
+- For career forms: the questions and answer options of the form fields the tool could not fill by rule, with the job details.
 
-Your Claude API key and Gmail app password are never put in a prompt, a log, or an error message. Resume files are not sent to Claude; they are only attached to the email.
+Your Claude API key, Gmail app password, site passwords and inbox mail are never put in a prompt, a log, or an error message. Resume files are not sent to Claude; they are only attached to the email or uploaded to the form.
 
 ## Disclaimer
 
-You are responsible for how you use this tool. Many job portals forbid automated applications or scraping in their terms of service. Phase 1 only reads text you paste or a public page you link, and only emails addresses printed in the post. Check the terms of any site you use, and keep the volume low and the emails honest. Review what the tool writes before you turn practice mode off.
+You are responsible for how you use this tool. Many job portals forbid automated applications or scraping in their terms of service. The tool only emails addresses printed in the post. The career form channel drives a real browser on real sites, which many terms of service forbid for automated use, and creating accounts is a real action on your behalf. Check the terms of any site you use, and keep the volume low and the emails honest. Review what the tool writes before you turn practice mode off.
 
 ## Development
 

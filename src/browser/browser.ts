@@ -6,6 +6,8 @@ import type { Paths } from "../config/paths.js";
 export async function launchAppBrowser(paths: Paths, settings: Settings): Promise<BrowserContext> {
   return chromium.launchPersistentContext(paths.browserProfileDir, {
     headless: settings.browserHeadless,
+    // A site's service worker could keep running and answer requests after the page is closed.
+    serviceWorkers: "block",
   });
 }
 
