@@ -5,7 +5,7 @@
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": {
-    "dev": "tsx watch --node-options=--disable-warning=ExperimentalWarning src/main.ts",
+    "dev": "node --disable-warning=ExperimentalWarning --import tsx --watch src/main.ts",
     "start": "node --disable-warning=ExperimentalWarning --import tsx src/main.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
