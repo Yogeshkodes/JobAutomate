@@ -7,7 +7,7 @@ import { generateExtensionToken, loadSecrets, saveSecrets, type Secrets } from "
 import { saveSettings } from "../config/settings.js";
 import type { JobRow } from "../db/jobs.js";
 import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../intake/intake.js";
-import { formTarget, pickApplyUrl } from "../pipeline/applyForm.js";
+import { pickApplyUrl } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
   PipelineClosedError,
@@ -457,10 +457,9 @@ export function createApp(deps: AppDeps): Hono {
     if (!canMarkDone(job, deps.repo.applicationsFor(job.id))) {
       return jobPage(c, job, { error: "This job is not waiting for you.", status: 400 });
     }
-    const link = applyUrlOf(readTriage(job));
     try {
       // Checked again inside the pipeline queue: a run may have finished the job meanwhile.
-      await markFormDone(job.id, deps, link ? formTarget(link) : "manual");
+      await markFormDone(job.id, deps);
     } catch (err) {
       if (!(err instanceof RetryError)) throw err;
       return jobPage(c, deps.repo.get(job.id) ?? job, { error: err.message, status: 400 });

@@ -34,6 +34,8 @@ import {
   UNCONFIRMED_SUBMIT,
   applyViaForm,
   formRetriesAfterUnconfirmed,
+  formTarget,
+  pickApplyUrl,
   type ChannelResult,
   type FormChannelOptions,
 } from "./applyForm.js";
@@ -55,6 +57,12 @@ export type PipelineDeps = {
   getSecrets(): Secrets | null;
   /** Shorter waits for tests; the defaults (D4, D10) apply when left out. */
   formTimings?: { settleTimeoutMs?: number; verification?: WaitOptions };
+  /**
+   * Told about the stored row after every finished run (process, answer, retry, mark done), once
+   * the pipeline queue has moved on, so it may start pipeline work itself. Errors are logged and
+   * never change the run's result. The app passes the Telegram notifier here.
+   */
+  onStateChange?: (job: JobRow) => void | Promise<void>;
 };
 
 export const NO_RESUME_QUESTION = "Upload at least one resume";
@@ -104,6 +112,11 @@ function parsePendingData(json: string | null): PendingData | null {
   } catch {
     return null;
   }
+}
+
+/** What each channel's last run of the job ended with; empty for rows without a channel memo. */
+export function channelMemosOf(job: JobRow): { email?: ChannelMemo; form?: ChannelMemo } {
+  return parsePendingData(job.pendingData)?.channels ?? {};
 }
 
 /** Which kind of confirmation question a needs_input job is parked on, or null for a plain question. */
@@ -498,6 +511,25 @@ function exclusive<T>(run: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * Runs one pipeline step in the queue, then tells deps.onStateChange about the row it stored. The
+ * hook is called after the queue has released this run, never inside it: a hook that starts
+ * pipeline work (a Telegram button) would otherwise wait on itself. A run that throws (refused,
+ * shutting down) changed nothing, so the hook is not called.
+ */
+async function exclusiveRun(deps: PipelineDeps, run: () => Promise<JobRow>): Promise<JobRow> {
+  const job = await exclusive(run);
+  if (deps.onStateChange) {
+    try {
+      await deps.onStateChange(job);
+    } catch (err) {
+      // The class only: a message could quote a token, a URL or the user's text.
+      console.error(`The job state-change hook failed (${err instanceof Error ? err.name : typeof err}).`);
+    }
+  }
+  return job;
+}
+
+/**
  * For shutdown: refuses new pipeline work from now on and waits for the runs already queued.
  * True when they all finished within `timeoutMs`, false when time ran out first.
  */
@@ -561,7 +593,7 @@ function mustGetJob(jobId: number, deps: PipelineDeps): JobRow {
 }
 
 export function processJob(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
-  return exclusive(() => processJobNow(jobId, input, deps));
+  return exclusiveRun(deps, () => processJobNow(jobId, input, deps));
 }
 
 async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
@@ -593,7 +625,7 @@ async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps)
 }
 
 export function answerQuestion(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
-  return exclusive(() => answerQuestionNow(jobId, answer, deps));
+  return exclusiveRun(deps, () => answerQuestionNow(jobId, answer, deps));
 }
 
 /** After an answer: the asking channel runs again, and so does any other channel that was waiting. */
@@ -657,7 +689,7 @@ export function canRetryFormOnce(job: JobRow, applications: ApplicationRow[], pr
 
 /** The "Retry form once" button: runs the form channel again and leaves the email channel as it was. */
 export function retryFormOnce(jobId: number, deps: PipelineDeps): Promise<JobRow> {
-  return exclusive(() => retryFormOnceNow(jobId, deps));
+  return exclusiveRun(deps, () => retryFormOnceNow(jobId, deps));
 }
 
 async function retryFormOnceNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
@@ -685,15 +717,36 @@ export function canMarkDone(job: JobRow, applications: ApplicationRow[]): boolea
 }
 
 /**
- * "Mark as done": records the form as sent by the user and sets only the form channel to
- * sent/done_by_user. What the email channel recorded stays, so a capped or failed email still
- * waits for the sweep or the Retry button. Runs in the pipeline queue, so it never interleaves
- * with a run of the same job. Throws RetryError when the job is not waiting for the user.
+ * The form target "Mark as done" records: the job's apply link as the form channel stores it
+ * (D5), or "manual" when the job has no link the form channel could open.
  */
-export function markFormDone(jobId: number, deps: PipelineDeps, target: string): Promise<JobRow> {
-  return exclusive(async () => {
+function markDoneTarget(job: JobRow): string {
+  const parsed = TriageSchema.safeParse(parseJsonOrNull(job.triageJson));
+  const link = parsed.success ? pickApplyUrl(parsed.data.applyUrls) : null;
+  return link ? formTarget(link) : "manual";
+}
+
+function parseJsonOrNull(json: string | null): unknown {
+  if (json === null) return null;
+  try {
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * "Mark as done" (the job page and the Telegram button): records the form as sent by the user
+ * and sets only the form channel to sent/done_by_user. What the email channel recorded stays, so a
+ * capped or failed email still waits for the sweep or the Retry button. Runs in the pipeline
+ * queue, so it never interleaves with a run of the same job. Throws RetryError when the job is not
+ * waiting for the user.
+ */
+export function markFormDone(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+  return exclusiveRun(deps, async () => {
     const job = mustGetJob(jobId, deps);
     if (!canMarkDone(job, deps.repo.applicationsFor(jobId))) throw new RetryError("This job is not waiting for you.");
+    const target = markDoneTarget(job);
     // Recorded as sent so dedup sees it; countSentToday leaves it out of the daily cap because of markedByUser.
     deps.repo.recordApplication({
       jobId,
@@ -713,7 +766,7 @@ export function markFormDone(jobId: number, deps: PipelineDeps, target: string):
 }
 
 export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
-  return exclusive(() => retryJobNow(jobId, deps));
+  return exclusiveRun(deps, () => retryJobNow(jobId, deps));
 }
 
 async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {

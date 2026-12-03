@@ -10,7 +10,8 @@ import { getPairingCode, rotatePairingCode } from "./pairing.js";
  *     "offset": 150,                                  // next getUpdates offset (0 = none yet)
  *     "pairingCode": "K7M2QX9R",                      // owned by pairing.ts, carried over untouched
  *     "messageToJob": { "10": { "jobId": 3, "kind": "question" } },
- *     "pendingDeliveries": [7, 9]                     // jobs whose question/hand-off failed to send
+ *     "pendingDeliveries": [7, 9],                    // jobs whose question/hand-off failed to send
+ *     "notified": { "3": "q:9f2c..." }                // what the notifier last told the chat about a job
  *   }
  *
  * Every call reads the file, and every change is a read-modify-write that goes through
@@ -19,19 +20,34 @@ import { getPairingCode, rotatePairingCode } from "./pairing.js";
  */
 
 export const MAX_REMEMBERED_MESSAGES = 500;
+/** How many jobs the notifier remembers its last message for. */
+export const MAX_NOTIFIED_JOBS = 500;
 
 export type MessageKind = "question" | "handoff" | "summary";
-export type MessageRef = { jobId: number; kind: MessageKind };
+export type MessageRef = {
+  jobId: number;
+  kind: MessageKind;
+  /** Short hash of the question a "question" message asked, so a late reply can be matched to it. */
+  questionHash?: string;
+  /** Random per message; inline buttons carry it, so a button from another message cannot act. */
+  nonce?: string;
+};
 
 const StateSchema = z.looseObject({
   offset: z.number().int().min(0).optional(),
   messageToJob: z
     .record(
       z.string(),
-      z.object({ jobId: z.number().int(), kind: z.enum(["question", "handoff", "summary"]) }),
+      z.object({
+        jobId: z.number().int(),
+        kind: z.enum(["question", "handoff", "summary"]),
+        questionHash: z.string().optional(),
+        nonce: z.string().optional(),
+      }),
     )
     .optional(),
   pendingDeliveries: z.array(z.number().int()).optional(),
+  notified: z.record(z.string(), z.string()).optional(),
 });
 
 type StateFile = z.infer<typeof StateSchema>;
@@ -42,16 +58,22 @@ export type TelegramState = {
   /** Remembers that a Telegram message belongs to a job; keeps only the newest 500 messages. */
   rememberMessage(messageId: number, ref: MessageRef): void;
   lookupMessage(messageId: number): MessageRef | undefined;
+  /** True when any remembered message belongs to the job (Telegram has heard of it). */
+  jobHasMessages(jobId: number): boolean;
   /** Drops every remembered message of one job. */
   forgetJobMessages(jobId: number): void;
   /**
-   * Forgets every message link and pending delivery. Used when the chat is unpaired or a new chat is
-   * bound: those links point at messages in the old chat. The offset and pairing code stay.
+   * Forgets every message link, pending delivery and notified key. Used when the chat is unpaired or
+   * a new chat is bound: those point at messages in the old chat. The offset and pairing code stay.
    */
   clearChatLinks(): void;
   addPendingDelivery(jobId: number): void;
   removePendingDelivery(jobId: number): void;
   listPendingDeliveries(): number[];
+  /** The key of what the notifier last sent about a job (question, hand-off or outcome), if any. */
+  getNotified(jobId: number): string | undefined;
+  /** Stores that key (null forgets it); keeps only the newest 500 jobs. */
+  setNotified(jobId: number, key: string | null): void;
   getPairingCode(): string;
   rotatePairingCode(): string;
 };
@@ -83,6 +105,8 @@ export function createTelegramState(p: Paths): TelegramState {
 
     lookupMessage: (messageId) => read().messageToJob?.[String(messageId)],
 
+    jobHasMessages: (jobId) => Object.values(read().messageToJob ?? {}).some((ref) => ref.jobId === jobId),
+
     forgetJobMessages(jobId) {
       const state = read();
       if (state.messageToJob === undefined) return;
@@ -92,8 +116,8 @@ export function createTelegramState(p: Paths): TelegramState {
 
     clearChatLinks() {
       const state = read();
-      if (state.messageToJob === undefined && state.pendingDeliveries === undefined) return;
-      const { messageToJob: _links, pendingDeliveries: _pending, ...rest } = state;
+      if (state.messageToJob === undefined && state.pendingDeliveries === undefined && state.notified === undefined) return;
+      const { messageToJob: _links, pendingDeliveries: _pending, notified: _notified, ...rest } = state;
       write(rest);
     },
 
@@ -112,6 +136,28 @@ export function createTelegramState(p: Paths): TelegramState {
     },
 
     listPendingDeliveries: () => read().pendingDeliveries ?? [],
+
+    getNotified: (jobId) => read().notified?.[String(jobId)],
+
+    setNotified(jobId, key) {
+      const state = read();
+      const current = state.notified ?? {};
+      if (key === null) {
+        if (!Object.hasOwn(current, String(jobId))) return;
+        const { [String(jobId)]: _gone, ...rest } = current;
+        write({ ...state, notified: rest });
+        return;
+      }
+      const map = { ...current, [String(jobId)]: key };
+      // Job ids only grow, so the lowest ids are the oldest jobs.
+      const keep = Object.keys(map)
+        .map(Number)
+        .sort((a, b) => b - a)
+        .slice(0, MAX_NOTIFIED_JOBS);
+      const pruned: Record<string, string> = {};
+      for (const id of keep.sort((a, b) => a - b)) pruned[String(id)] = map[String(id)] as string;
+      write({ ...state, notified: pruned });
+    },
 
     getPairingCode: () => getPairingCode(p),
     rotatePairingCode: () => rotatePairingCode(p),

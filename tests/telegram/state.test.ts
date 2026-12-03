@@ -160,3 +160,51 @@ describe("sharing the file with the pairing code", () => {
     expect(createTelegramState(p).getPairingCode()).toBe(code);
   });
 });
+
+describe("TelegramState additions for the notifier", () => {
+  test("a message ref keeps its button nonce and question hash", () => {
+    const a = createTelegramState(p);
+    a.rememberMessage(20, { jobId: 3, kind: "question", questionHash: "abc123", nonce: "n0nce" });
+    a.rememberMessage(21, { jobId: 4, kind: "handoff", nonce: "other" });
+    const b = createTelegramState(p);
+    expect(b.lookupMessage(20)).toEqual({ jobId: 3, kind: "question", questionHash: "abc123", nonce: "n0nce" });
+    expect(b.lookupMessage(21)).toEqual({ jobId: 4, kind: "handoff", nonce: "other" });
+  });
+
+  test("jobHasMessages says whether any remembered message belongs to a job", () => {
+    const s = createTelegramState(p);
+    expect(s.jobHasMessages(3)).toBe(false);
+    s.rememberMessage(10, { jobId: 3, kind: "summary" });
+    expect(s.jobHasMessages(3)).toBe(true);
+    expect(s.jobHasMessages(4)).toBe(false);
+  });
+
+  test("the last-notified key per job can be set, replaced and cleared", () => {
+    const a = createTelegramState(p);
+    expect(a.getNotified(5)).toBeUndefined();
+    a.setNotified(5, "q:1");
+    a.setNotified(6, "h:captcha");
+    a.setNotified(5, "q:2");
+    const b = createTelegramState(p);
+    expect(b.getNotified(5)).toBe("q:2");
+    expect(b.getNotified(6)).toBe("h:captcha");
+    b.setNotified(5, null);
+    expect(b.getNotified(5)).toBeUndefined();
+    expect(onDisk()["notified"]).toEqual({ "6": "h:captcha" });
+  });
+
+  test("the notified map keeps only the newest 500 jobs", () => {
+    const s = createTelegramState(p);
+    for (let id = 1; id <= 505; id++) s.setNotified(id, `k${id}`);
+    expect(s.getNotified(5)).toBeUndefined();
+    expect(s.getNotified(6)).toBe("k6");
+    expect(s.getNotified(505)).toBe("k505");
+  });
+
+  test("clearChatLinks also forgets what was notified, so a newly paired chat is asked again", () => {
+    const s = createTelegramState(p);
+    s.setNotified(5, "q:1");
+    s.clearChatLinks();
+    expect(s.getNotified(5)).toBeUndefined();
+  });
+});
