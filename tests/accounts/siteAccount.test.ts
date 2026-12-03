@@ -387,6 +387,144 @@ describe("ensureSignedIn", () => {
     });
   });
 
+  describe("passwords stay on their own site", () => {
+    // 127.0.0.1 and localhost are two origins on the one fixture server port.
+    const OTHER_ORIGIN = /^http:\/\/localhost:/;
+    let requests: { url: string; body: string }[];
+
+    beforeEach(() => {
+      requests = [];
+      page.on("request", (request) => {
+        requests.push({ url: request.url(), body: request.postData() ?? "" });
+      });
+    });
+
+    const expectNoPasswordSent = (password: string) => {
+      expect(JSON.stringify(requests)).not.toContain(password);
+      expect(server.submissions.map((s) => JSON.stringify(s.fields)).join()).not.toContain(password);
+    };
+
+    it("never types the saved password into a cross-origin iframe", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      await page.goto(server.url("/account-iframe-login.html"));
+      await page.locator("iframe#embedded").waitFor();
+      await page.frameLocator("iframe#embedded").locator("#password").waitFor();
+      const blocker: Blocker = { kind: "login", url: page.url(), detail: "x" };
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "login_failed" });
+      const embedded = page.frameLocator("iframe#embedded");
+      expect(await embedded.locator("#password").inputValue()).toBe("");
+      expect(await embedded.locator("#email").inputValue()).toBe("");
+      expect(server.submissions).toHaveLength(0);
+      expectNoPasswordSent(SAVED_PASSWORD);
+      expectNoLeak(SAVED_PASSWORD, result);
+    });
+
+    it("does not follow a Create account link to another origin", async () => {
+      const blocker = await blockerAt("/account-login-offsite-link.html");
+      expect(blocker.kind).toBe("login");
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "login_failed" });
+      expect(requests.filter((r) => OTHER_ORIGIN.test(r.url))).toEqual([]);
+      expect(page.url()).toBe(server.url("/account-login-offsite-link.html"));
+      expect(server.submissions).toHaveLength(0);
+      expect(vault.list()).toEqual([]);
+      expect(mail.sinceArgs).toHaveLength(0);
+    });
+
+    it("does not follow a Sign in link to another origin and keeps the saved password home", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      const blocker = await blockerAt("/account-register-offsite-link.html");
+      expect(blocker.kind).toBe("register");
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "login_failed" });
+      expect(requests.filter((r) => OTHER_ORIGIN.test(r.url))).toEqual([]);
+      expect(server.submissions).toHaveLength(0);
+      expectNoPasswordSent(SAVED_PASSWORD);
+    });
+
+    it("stops with cross_site_redirect when a submit lands on another origin", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      const blocker = await blockerAt("/account-login-redirect.html");
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "cross_site_redirect" });
+      // One login went to the site; the sign-in form on the other origin was never touched.
+      expect(server.submissions.map((s) => s.path)).toEqual(["/account-login-redirect.html"]);
+      expect(page.url()).toMatch(OTHER_ORIGIN);
+      expect(await page.locator("#password").inputValue()).toBe("");
+      expect(await page.locator("#email").inputValue()).toBe("");
+      expect(mail.sinceArgs).toHaveLength(0);
+      expectNoLeak(SAVED_PASSWORD, result);
+    });
+
+    it("stops with cross_site_redirect after a registration that lands on another origin", async () => {
+      const otherLogin = `http://localhost:${new URL(server.url("/")).port}/account-login.html`;
+      await page.route("**/account-register.html", (route, request) =>
+        request.method() === "POST"
+          ? route.fulfill({ status: 302, headers: { location: otherLogin } })
+          : route.fallback(),
+      );
+      const blocker = await blockerAt("/account-register.html");
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "cross_site_redirect" });
+      const password = vault.get(HOST)?.password ?? "";
+      expect(password).toHaveLength(20);
+      expect(page.url()).toMatch(OTHER_ORIGIN);
+      expect(await page.locator("#password").inputValue()).toBe("");
+      expect(postsTo("/account-login.html")).toHaveLength(0);
+      expect(mail.sinceArgs).toHaveLength(0);
+      expectNoLeak(password, result);
+    });
+  });
+
+  describe("verification step", () => {
+    it("does not wait for mail on a form with postal and country code fields (after login)", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      const blocker = await blockerAt("/account-login-codes.html");
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: true });
+      expect(mail.sinceArgs).toHaveLength(0);
+      expect(await page.locator("h1").innerText()).toMatch(/Apply for/);
+      expect(postsTo("/account-form-codes.html")).toHaveLength(0);
+    });
+
+    it("does not wait for mail on a form with postal and country code fields (after registering)", async () => {
+      const blocker = await blockerAt("/account-register-codes.html");
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: true });
+      expect(mail.sinceArgs).toHaveLength(0);
+      expect(postsTo("/account-form-codes.html")).toHaveLength(0);
+      expect(vault.get(HOST)?.username).toBe(GMAIL);
+    });
+
+    it("never clicks Submit application as the verify button", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      mail.mails = [codeMail()];
+      const blocker = await blockerAt("/account-login-apply.html");
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "verification_failed" });
+      expect(postsTo("/account-verify-apply.html")).toHaveLength(0);
+      expect(server.submissions.map((s) => s.path)).toEqual(["/account-login-apply.html"]);
+      expect(await page.locator("#code").inputValue()).toBe("");
+    });
+  });
+
   describe("CAPTCHA", () => {
     it("stops on a captcha blocker", async () => {
       const blocker = await blockerAt("/account-register-captcha.html");

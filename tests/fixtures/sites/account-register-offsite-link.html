@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Create account</title></head>
+<body>
+  <h1>Create your talent account</h1>
+  <form method="post" action="/account-register-offsite-link.html" data-success="account-verify.html">
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email">
+
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password">
+
+    <label for="confirm">Confirm password</label>
+    <input id="confirm" name="confirm" type="password">
+
+    <button type="submit">Create account</button>
+  </form>
+  <p>Already registered? <a id="signin" href="#">Sign in</a></p>
+  <script>
+    document.getElementById("signin").href = "http://localhost:" + location.port + "/account-login.html";
+  </script>
+</body>
+</html>

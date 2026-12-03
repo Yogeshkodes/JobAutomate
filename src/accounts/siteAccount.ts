@@ -11,6 +11,7 @@ import type { Profile } from "../profile/schema.js";
 import { generatePassword, type Login, type Vault } from "./vault.js";
 import {
   MailReadError,
+  registrableDomain,
   waitForVerification,
   type MailSource,
   type WaitOptions,
@@ -31,7 +32,7 @@ export type SignInDeps = {
 /**
  * `reason` is always one of a fixed set of codes: `practice_mode`, `account_creation_disabled`,
  * `captcha`, `login_failed`, `registration_failed`, `registration_incomplete`,
- * `verification_timeout`, `verification_failed`.
+ * `verification_timeout`, `verification_failed`, `cross_site_redirect`.
  */
 export type SignInResult = { ok: true } | { ok: false; reason: string };
 
@@ -53,11 +54,20 @@ const SIGN_IN_LINK = /sign\s*in|log\s*in/i;
 const SOCIAL_LOGIN = /google|linkedin|apple|facebook|microsoft|github|twitter|\bsso\b|single sign/i;
 const LOGIN_BUTTON = /sign\s*in|log\s*in|continue|submit|next/i;
 const REGISTER_BUTTON = /create|sign\s*up|register|join|continue|submit|next/i;
-const VERIFY_BUTTON = /verify|confirm|activate|continue|submit|next/i;
+// The verify step only ever clicks one of these, never a button that applies for the job.
+const VERIFY_BUTTON = /verify|confirm|continue|submit code/i;
+const APPLICATION_WORDS = /apply|application/i;
 const IDENTITY_FIELD = /e-?mail|user\s*name|user\s*id|login/i;
-const CODE_FIELD = /code|otp|verification/i;
+// A field is a verification-code field only when its label, name or placeholder says so; a bare
+// "code" also names postal, country, promo and referral fields on ordinary application forms.
+const CODE_FIELD = /verification\s*code|security\s*code|one[ -]?time\s*(code|password)|\botp|passcode/i;
+const NOT_CODE_FIELD = /postal|zip|pin\s*code|country|area|promo|referral/i;
+// Only a page that says a mail has been sent. "You will get a confirmation email" is a promise
+// about later, and "Confirm your email" is a label on a re-type-your-address field.
 const CHECK_MAIL =
-  /check your (e-?mail|inbox)|(verification|confirmation) (e-?mail|link|code)|verify your (e-?mail|account)|confirm your e-?mail|(sent|e-?mailed) (you |us |a |an )?(verification|confirmation|link|code)/i;
+  /check your (e-?mail|inbox)|(verification|confirmation|activation) (e-?mail|link|code) (has been|was|is being) sent|\b(we|i)(?:'ve| have)? (?:just )?(?:sent|e-?mailed)\b[^.\n]{0,40}\b(verification|confirmation|activation|link|code)/i;
+// Most a verification page holds besides its code box; more means an application form.
+const MAX_VERIFICATION_FIELDS = 3;
 const CONTEXT_DESTROYED = /execution context was destroyed|frame was detached/i;
 const CAPTCHA_FRAME_URLS: ReadonlyArray<[name: string, pattern: RegExp]> = [
   ["reCAPTCHA", /recaptcha/i],
@@ -67,6 +77,20 @@ const CAPTCHA_FRAME_URLS: ReadonlyArray<[name: string, pattern: RegExp]> = [
 
 const TEXT_SCRIPT = `(() => (document.body ? document.body.innerText.slice(0, 20000) : ""))()`;
 const LABEL_SCRIPT = new Function("el", 'return el.value || el.textContent || "";') as (el: unknown) => string;
+// Every piece of text that names an input: aria-label, placeholder, name, id, autocomplete, labels.
+const FIELD_TEXT_SCRIPT = new Function(
+  "el",
+  `
+  const parts = [
+    el.getAttribute("aria-label"), el.getAttribute("placeholder"), el.getAttribute("name"),
+    el.getAttribute("id"), el.getAttribute("autocomplete"),
+  ];
+  if (el.labels) for (const l of el.labels) parts.push(l.textContent);
+  const by = el.getAttribute("aria-labelledby");
+  if (by) for (const id of by.split(/\\s+/)) { const n = document.getElementById(id); if (n) parts.push(n.textContent); }
+  return parts.filter(Boolean).join(" ");
+`,
+) as (el: unknown) => string;
 const INPUT_TYPE_SCRIPT = new Function(
   "el",
   'return el.tagName === "INPUT" ? (el.getAttribute("type") || "text").toLowerCase() : "";',
@@ -136,7 +160,8 @@ async function run(page: Page, blocker: Blocker, ctx: Ctx): Promise<SignInResult
     ctx.failure = "login_failed";
     // A registration page, but this site already has an account: go to its sign-in page.
     if (scan.confirmPassword || blocker.kind === "register") {
-      if (!(await followLink(page, SIGN_IN_LINK))) return fail("login_failed");
+      if (!(await followLink(page, SIGN_IN_LINK, ctx))) return fail("login_failed");
+      if (!onSite(page.url(), ctx)) return fail("cross_site_redirect");
       scan = await scanAuthPage(page);
       if (scan.captcha) return fail("captcha");
     }
@@ -148,7 +173,8 @@ async function run(page: Page, blocker: Blocker, ctx: Ctx): Promise<SignInResult
 
   ctx.failure = "registration_failed";
   if (blocker.kind === "login") {
-    if (!(await followLink(page, REGISTER_LINK))) return fail("login_failed");
+    if (!(await followLink(page, REGISTER_LINK, ctx))) return fail("login_failed");
+    if (!onSite(page.url(), ctx)) return fail("cross_site_redirect");
     scan = await scanAuthPage(page);
     if (scan.captcha) return fail("captcha");
   }
@@ -156,7 +182,7 @@ async function run(page: Page, blocker: Blocker, ctx: Ctx): Promise<SignInResult
 }
 
 async function register(page: Page, ctx: Ctx): Promise<SignInResult> {
-  const handle = await findAuthForm(page);
+  const handle = await findAuthForm(page, ctx);
   if (!handle) return fail("registration_failed");
 
   const fields = await extractFields(handle);
@@ -173,7 +199,7 @@ async function register(page: Page, ctx: Ctx): Promise<SignInResult> {
   const email = ctx.deps.secrets.gmailAddress;
   const password = generatePassword();
   for (const field of identity) await fillText(handle, field, email);
-  await fillPasswords(handle, password);
+  await fillPasswords(handle, password, ctx);
   await fillPlanned(handle, others, plan);
 
   // After the fill so a failed fill leaves no entry behind, and before the click so a crash
@@ -191,7 +217,7 @@ async function register(page: Page, ctx: Ctx): Promise<SignInResult> {
 async function attemptLogin(page: Page, ctx: Ctx): Promise<boolean> {
   const creds = ctx.creds;
   if (!creds) return false;
-  const handle = await findAuthForm(page);
+  const handle = await findAuthForm(page, ctx);
   if (!handle) return false;
 
   const fields = await extractFields(handle);
@@ -203,7 +229,7 @@ async function attemptLogin(page: Page, ctx: Ctx): Promise<boolean> {
   ctx.failure = "login_failed";
   ctx.loginsDone += 1;
   await fillText(handle, identity, creds.username);
-  await fillPasswords(handle, creds.password);
+  await fillPasswords(handle, creds.password, ctx);
   await actAndWait(page, async () => {
     ctx.since = sinceNow();
     await submit.click({ timeout: ACTION_TIMEOUT_MS });
@@ -218,16 +244,21 @@ async function attemptLogin(page: Page, ctx: Ctx): Promise<boolean> {
 async function finishSignIn(page: Page, ctx: Ctx): Promise<SignInResult> {
   let verified = false;
   for (let step = 0; step < MAX_STEPS; step++) {
+    // A submit that sent the browser to another site ends the attempt: that site gets nothing.
+    if (!onSite(page.url(), ctx)) return fail("cross_site_redirect");
     const scan = await scanAuthPage(page);
     if (scan.captcha) return fail("captcha");
 
     if (scan.passwordCount === 0) {
-      if (!(await asksForVerification(page, scan.text))) return { ok: true };
+      if (!(await asksForVerification(page, scan))) return { ok: true };
       // A second request means the first code or link did not work.
       if (verified) return fail("verification_failed");
       verified = true;
       const done = await completeVerification(page, ctx);
       if (!done.ok) return done;
+      // The mailed link may land on the site's ATS (a sender the mail check already vouched for).
+      // Nothing is typed there; the caller looks for the application form on that page.
+      if ("viaLink" in done && !onSite(page.url(), ctx)) return { ok: true };
       continue;
     }
 
@@ -241,7 +272,10 @@ async function finishSignIn(page: Page, ctx: Ctx): Promise<SignInResult> {
 // ---------------------------------------------------------------------------------------------
 // Verification
 
-async function completeVerification(page: Page, ctx: Ctx): Promise<SignInResult> {
+async function completeVerification(
+  page: Page,
+  ctx: Ctx,
+): Promise<SignInResult | { ok: true; viaLink: true }> {
   let found;
   try {
     found = await waitForVerification(ctx.deps.mail, ctx.host, ctx.since, ctx.deps.verification);
@@ -257,60 +291,83 @@ async function completeVerification(page: Page, ctx: Ctx): Promise<SignInResult>
     if (!target || isLinkedIn(target)) return fail("verification_failed");
     await page.goto(target.href, { timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "load" });
     await settle(page);
-    return { ok: true };
+    return { ok: true, viaLink: true };
   }
 
   const code = await findCodeInput(page);
   if (!code) return fail("verification_failed");
-  const form = code.input.locator("xpath=ancestor::form[1]");
-  const scope = { frame: code.frame, form: (await form.count()) > 0 ? form.first() : code.frame.locator("body") };
+  // Decided before anything is typed: a page whose only button is "Submit application" is not
+  // a verification page, and pressing Enter there would send the form with its default button.
+  const submit = await findSubmit(code.scope, VERIFY_BUTTON, { exclude: APPLICATION_WORDS, formOnly: true });
+  if (!submit && (await hasVisibleButton(code.scope))) return fail("verification_failed");
   await actAndWait(page, async () => {
     await code.input.fill(found.code, { timeout: ACTION_TIMEOUT_MS });
-    const submit = await findSubmit(scope, VERIFY_BUTTON);
     if (submit) await submit.click({ timeout: ACTION_TIMEOUT_MS });
     else await code.input.press("Enter", { timeout: ACTION_TIMEOUT_MS });
   });
   return { ok: true };
 }
 
-async function asksForVerification(page: Page, text: string): Promise<boolean> {
-  return CHECK_MAIL.test(text) || (await findCodeInput(page)) !== null;
+async function asksForVerification(page: Page, scan: AuthScan): Promise<boolean> {
+  if ((await findCodeInput(page)) !== null) return true;
+  // An application form that mentions mail is not a verification page.
+  return !scan.hasApplicationForm && CHECK_MAIL.test(scan.text);
 }
 
-/** A visible text input whose label, placeholder or name says code, OTP or verification. */
-async function findCodeInput(page: Page): Promise<{ frame: Frame; input: Locator } | null> {
-  for (const frame of usableFrames(page)) {
-    const candidates = [
-      frame.getByLabel(CODE_FIELD),
-      frame.getByPlaceholder(CODE_FIELD),
-      frame.locator(
-        'input[name*="code" i], input[name*="otp" i], input[name*="verif" i], input[autocomplete="one-time-code"]',
-      ),
-    ];
-    for (const candidate of candidates) {
-      for (const input of await candidate.all()) {
-        if (!(await input.isVisible()) || !(await input.isEnabled())) continue;
-        const type = await input.evaluate(INPUT_TYPE_SCRIPT);
-        if (type === "text" || type === "tel" || type === "number") return { frame, input };
-      }
-    }
+type Scope = { frame: Frame; form: Locator };
+
+/**
+ * A visible text input that is labelled as a verification code (see CODE_FIELD) on a form with
+ * only a few fields. Only the top-level page is searched.
+ */
+async function findCodeInput(page: Page): Promise<{ frame: Frame; input: Locator; scope: Scope } | null> {
+  const frame = page.mainFrame();
+  for (const input of await frame.locator("input").all()) {
+    if (!(await input.isVisible()) || !(await input.isEnabled())) continue;
+    const type = await input.evaluate(INPUT_TYPE_SCRIPT);
+    if (type !== "text" && type !== "tel" && type !== "number") continue;
+    const text = (await input.evaluate(FIELD_TEXT_SCRIPT)).replace(/[_.\-]+/g, " ");
+    if (!CODE_FIELD.test(text) || NOT_CODE_FIELD.test(text)) continue;
+
+    const form = input.locator("xpath=ancestor::form[1]");
+    const scope: Scope = { frame, form: (await form.count()) > 0 ? form.first() : frame.locator("body") };
+    if ((await countVisibleFields(scope)) > MAX_VERIFICATION_FIELDS) continue;
+    return { frame, input, scope };
   }
   return null;
+}
+
+async function countVisibleFields(scope: Scope): Promise<number> {
+  const fields = scope.form.locator(
+    "input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=image]):not([type=reset]), select, textarea",
+  );
+  let count = 0;
+  for (const field of await fields.all()) if (await field.isVisible()) count += 1;
+  return count;
+}
+
+async function hasVisibleButton(scope: Scope): Promise<boolean> {
+  const buttons = scope.form.locator('button, input[type=submit], input[type=button], [role="button"]');
+  for (const button of await buttons.all()) if (await button.isVisible()) return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------------------------
 // The login or registration form
 
-/** The form around the first visible password input, in the page or one of its frames. */
-async function findAuthForm(page: Page): Promise<FormHandle | null> {
-  for (const frame of usableFrames(page)) {
-    const passwords = frame.locator('input[type="password"]:visible');
-    if ((await passwords.count()) === 0) continue;
-    const forms = frame.locator("form").filter({ has: frame.locator('input[type="password"]') });
-    const form = (await forms.count()) > 0 ? forms.first() : frame.locator("body");
-    return { frame, form, url: page.url() };
-  }
-  return null;
+/**
+ * The form around the first visible password input of the top-level page, and only while that page
+ * is on the site the login belongs to. Frames are never searched: a password input inside an iframe
+ * can belong to anyone, and a login is typed only where the user can see whose page it is.
+ */
+async function findAuthForm(page: Page, ctx: Ctx): Promise<FormHandle | null> {
+  if (!onSite(page.url(), ctx)) return null;
+  const frame = page.mainFrame();
+  const passwords = frame.locator('input[type="password"]:visible');
+  if ((await passwords.count()) === 0) return null;
+  const forms = frame.locator("form").filter({ has: frame.locator('input[type="password"]') });
+  const form = (await forms.count()) > 0 ? forms.first() : frame.locator("body");
+  return { frame, form, url: page.url() };
 }
 
 function isIdentityField(field: FieldDescriptor): boolean {
@@ -329,7 +386,9 @@ async function fillText(handle: FormHandle, field: FieldDescriptor, value: strin
 }
 
 /** Password inputs carry no field id (they are not extracted), so they are found by type. */
-async function fillPasswords(handle: FormHandle, password: string): Promise<void> {
+async function fillPasswords(handle: FormHandle, password: string, ctx: Ctx): Promise<void> {
+  // The page may have moved on since the form was found; check again right before typing.
+  if (!onSite(handle.frame.url(), ctx)) throw new Error("The page left the site before the password was typed.");
   for (const input of await handle.form.locator('input[type="password"]').all()) {
     if (await input.isVisible()) await input.fill(password, { timeout: ACTION_TIMEOUT_MS });
   }
@@ -365,26 +424,39 @@ async function fillPlanned(handle: FormHandle, fields: FieldDescriptor[], plan: 
 
 /** A visible, enabled button that is not a "continue with Google" style button. */
 async function findSubmit(
-  scope: { frame: Frame; form: Locator },
+  scope: Scope,
   name: RegExp,
+  opts: {
+    /** Buttons whose text matches are never returned. */
+    exclude?: RegExp;
+    /** Only buttons that match `name` inside the form; no "any submit button" fallback. */
+    formOnly?: boolean;
+  } = {},
 ): Promise<Locator | null> {
-  const groups = [
-    scope.form.getByRole("button", { name }),
-    scope.form.locator("button[type=submit], input[type=submit]"),
-    scope.frame.getByRole("button", { name }),
-  ];
+  const groups = opts.formOnly
+    ? [scope.form.getByRole("button", { name })]
+    : [
+        scope.form.getByRole("button", { name }),
+        scope.form.locator("button[type=submit], input[type=submit]"),
+        scope.frame.getByRole("button", { name }),
+      ];
   for (const group of groups) {
     for (const candidate of await group.all()) {
       if (!(await candidate.isVisible()) || !(await candidate.isEnabled())) continue;
-      if (SOCIAL_LOGIN.test(await candidate.evaluate(LABEL_SCRIPT))) continue;
+      const label = await candidate.evaluate(LABEL_SCRIPT);
+      if (SOCIAL_LOGIN.test(label) || opts.exclude?.test(label)) continue;
       return candidate;
     }
   }
   return null;
 }
 
-/** Follows the first link or non-submit button whose text matches; false when there is none. */
-async function followLink(page: Page, pattern: RegExp): Promise<boolean> {
+/**
+ * Follows the first link or non-submit button whose text matches; false when there is none. A link
+ * to another site is never followed. A button can navigate anywhere, so the caller checks where
+ * the page ended up.
+ */
+async function followLink(page: Page, pattern: RegExp, ctx: Ctx): Promise<boolean> {
   const candidates = page
     .locator('a[href], button:not([type=submit]), [role="button"]')
     .filter({ hasText: pattern });
@@ -394,7 +466,11 @@ async function followLink(page: Page, pattern: RegExp): Promise<boolean> {
     if (text.length > MAX_LINK_TEXT_LENGTH || SOCIAL_LOGIN.test(text)) continue;
     const href = await candidate.getAttribute("href");
     const target = href ? resolveUrl(href, page.url()) : null;
+    if (href && !target) continue;
     if (target && isLinkedIn(target)) continue;
+    if (target && (target.protocol === "http:" || target.protocol === "https:") && !sameSite(target.hostname, ctx.host)) {
+      continue;
+    }
     await actAndWait(page, () => candidate.click({ timeout: ACTION_TIMEOUT_MS }));
     return true;
   }
@@ -408,6 +484,8 @@ type AuthScan = {
   captcha: string | null;
   passwordCount: number;
   confirmPassword: boolean;
+  /** Some frame holds an application-style form (several fields or a file upload). */
+  hasApplicationForm: boolean;
   text: string;
 };
 
@@ -426,6 +504,7 @@ async function scanOnce(page: Page): Promise<AuthScan> {
   const captchas = new Set<string>();
   let passwordCount = 0;
   let confirmPassword = false;
+  let hasApplicationForm = false;
 
   for (const frame of usableFrames(page)) {
     for (const [name, pattern] of CAPTCHA_FRAME_URLS) {
@@ -442,6 +521,7 @@ async function scanOnce(page: Page): Promise<AuthScan> {
     for (const name of scan.captcha) captchas.add(name);
     passwordCount += scan.passwordCount;
     confirmPassword ||= scan.confirmPassword;
+    hasApplicationForm ||= scan.formRank !== null;
   }
 
   const text = (await page.mainFrame().evaluate(TEXT_SCRIPT)) as string;
@@ -449,6 +529,7 @@ async function scanOnce(page: Page): Promise<AuthScan> {
     captcha: captchas.size > 0 ? [...captchas].join(" and ") : null,
     passwordCount,
     confirmPassword,
+    hasApplicationForm,
     text,
   };
 }
@@ -512,6 +593,27 @@ async function installLinkedInGuard(page: Page): Promise<() => Promise<void>> {
 
 /** Routing calls fail once the page is gone; there is nothing left to guard then. */
 function ignoreClosedPage(): void {}
+
+const IP_LITERAL = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+/**
+ * Whether two host names belong to the same site: equal, or the same registrable domain. IP
+ * addresses have no registrable domain, so they only match themselves.
+ */
+function sameSite(a: string, b: string): boolean {
+  const x = a.toLowerCase().replace(/\.$/, "");
+  const y = b.toLowerCase().replace(/\.$/, "");
+  if (x === y) return true;
+  const isIp = (h: string): boolean => IP_LITERAL.test(h) || h.includes(":") || h.startsWith("[");
+  if (isIp(x) || isIp(y)) return false;
+  return registrableDomain(x) === registrableDomain(y);
+}
+
+/** Whether the address is an http(s) page on the site this sign-in is for. */
+function onSite(url: string, ctx: Ctx): boolean {
+  const parsed = parseHttpUrl(url);
+  return parsed !== null && sameSite(parsed.hostname, ctx.host);
+}
 
 function sinceNow(): Date {
   return new Date(Date.now() - SINCE_SLACK_MS);

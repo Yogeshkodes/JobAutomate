@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Careers</title></head>
+<body>
+  <h1>Sign in to continue</h1>
+  <p>The sign-in form below is served by another site.</p>
+  <iframe id="embedded" title="Sign in" width="420" height="320"></iframe>
+  <script>
+    // Same port, different host name: a second origin on the one fixture server.
+    document.getElementById("embedded").src = "http://localhost:" + location.port + "/account-login.html";
+  </script>
+</body>
+</html>

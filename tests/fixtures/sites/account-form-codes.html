@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Application form</title></head>
+<body>
+  <h1>Apply for Software Engineer</h1>
+  <p>When you submit, you will get a confirmation email.</p>
+  <form method="post" action="/account-form-codes.html" enctype="multipart/form-data" data-success="thanks.html">
+    <label for="full_name">Full name</label>
+    <input id="full_name" name="full_name" type="text" required>
+
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" required>
+
+    <label for="postal">Postal code</label>
+    <input id="postal" name="postal" type="text">
+
+    <label for="country_code">Country code</label>
+    <input id="country_code" name="country_code" type="text">
+
+    <label for="promo">Promo code</label>
+    <input id="promo" name="promo" type="text">
+
+    <label for="resume">Resume</label>
+    <input id="resume" name="resume" type="file">
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>
