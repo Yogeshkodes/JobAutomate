@@ -15,12 +15,22 @@ export async function launchTestBrowser(): Promise<{
   close(): Promise<void>;
 }> {
   const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext();
+  let context: BrowserContext;
+  try {
+    context = await browser.newContext();
+  } catch (err) {
+    await browser.close();
+    throw err;
+  }
   return {
     context,
     close: async () => {
-      await context.close();
-      await browser.close();
+      // Always close the browser process, even if closing the context fails.
+      try {
+        await context.close();
+      } finally {
+        await browser.close();
+      }
     },
   };
 }

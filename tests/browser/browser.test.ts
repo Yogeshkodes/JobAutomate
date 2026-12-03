@@ -17,9 +17,9 @@ describe("browser launcher and fixture server", () => {
   });
 
   afterAll(async () => {
-    await browser.close();
-    await server.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await browser?.close();
+    await server?.close();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it("serves the fixture form and reads its title", async () => {
@@ -69,7 +69,13 @@ describe("browser launcher and fixture server", () => {
   });
 
   it("rejects paths outside the fixture folder", async () => {
-    const res = await fetch(server.url("/..%2f..%2fpackage.json"));
-    expect(res.status).toBe(404);
+    // tests/fixtures/sites -> three levels up is the repo root, where package.json really exists.
+    expect(fs.existsSync(path.resolve("tests/fixtures/sites", "../../../package.json"))).toBe(true);
+    expect((await fetch(server.url("/simple-form.html"))).status).toBe(200);
+    for (const vector of ["/..%2f..%2f..%2fpackage.json", "/..%5c..%5c..%5cpackage.json", "/%2e%2e/%2e%2e/%2e%2e/package.json"]) {
+      const res = await fetch(server.url(vector));
+      expect(res.status, vector).toBe(404);
+      expect(await res.text(), vector).not.toContain('"name": "jobautomate"');
+    }
   });
 });
