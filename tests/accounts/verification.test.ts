@@ -5,6 +5,7 @@ import {
   registrableDomain,
   waitForVerification,
   type ImapClientLike,
+  type MailQuery,
   type MailSource,
 } from "../../src/accounts/verification.js";
 import type { Secrets } from "../../src/config/secrets.js";
@@ -514,8 +515,31 @@ describe("createImapMailSource", () => {
       ].join("\r\n"),
     );
 
-  function fake(opts: { uids?: number[] | false; failAt?: "connect" | "search" | "fetch"; messages?: Buffer[] } = {}) {
+  const rawFrom = (from: string, over: { subject?: string; date?: string; body?: string } = {}) =>
+    Buffer.from(raw(over).toString().replace("From: Acme Jobs <no-reply@acme.com>", `From: ${from}`));
+
+  /** Envelope as the IMAP server would report it, taken from the raw message headers. */
+  function envelopeOf(buf: Buffer) {
+    const text = buf.toString();
+    const from = /^From:.*?<?([^<>\s]+@[^<>\s]+?)>?\s*$/m.exec(text)?.[1];
+    const date = /^Date: (.+?)\s*$/m.exec(text)?.[1];
+    return {
+      from: from ? [{ address: from }] : [],
+      ...(date ? { date: new Date(date) } : {}),
+    };
+  }
+
+  function fake(
+    opts: {
+      uids?: number[] | false;
+      searchUids?: (call: number) => number[];
+      failAt?: "connect" | "search" | "fetch";
+      messages?: Buffer[];
+      byUid?: Record<number, Buffer>;
+    } = {},
+  ) {
     const log: string[] = [];
+    let searches = 0;
     const seen: { options?: unknown; lock?: unknown; search?: unknown; searchOpts?: unknown } = {};
     const client: ImapClientLike = {
       on() {
@@ -535,14 +559,19 @@ describe("createImapMailSource", () => {
         seen.search = query;
         seen.searchOpts = options;
         if (opts.failAt === "search") throw new Error("Command failed: your code is 424242");
+        searches += 1;
+        if (opts.searchUids) return opts.searchUids(searches);
         return opts.uids === undefined ? [11, 12] : opts.uids;
       },
-      async fetchOne(uid) {
-        log.push(`fetch:${uid}`);
+      async fetchOne(uid, query) {
+        const kind = "source" in query ? "source" : "envelope";
+        log.push(`${kind}:${uid}`);
         if (opts.failAt === "fetch") throw new Error("BODY[] 424242");
         const messages = opts.messages ?? [raw()];
-        const buf = messages[Number(uid) - 11];
-        return buf ? { source: buf, internalDate: new Date("2026-12-04T10:05:01Z") } : false;
+        const buf = opts.byUid?.[Number(uid)] ?? messages[Number(uid) - 11];
+        if (!buf) return false;
+        const internalDate = new Date("2026-12-04T10:05:01Z");
+        return "source" in query ? { source: buf } : { envelope: envelopeOf(buf), internalDate };
       },
       async logout() {
         log.push("logout");
@@ -581,7 +610,17 @@ describe("createImapMailSource", () => {
     expect(f.seen.lock).toEqual({ readOnly: true });
     expect(f.seen.search).toEqual({ since });
     expect(f.seen.searchOpts).toEqual({ uid: true });
-    expect(f.log).toEqual(["connect", "lock:INBOX", "search", "fetch:11", "fetch:12", "release", "logout"]);
+    expect(f.log).toEqual([
+      "connect",
+      "lock:INBOX",
+      "search",
+      "envelope:11",
+      "envelope:12",
+      "source:11",
+      "source:12",
+      "release",
+      "logout",
+    ]);
     expect(mails).toHaveLength(2);
     expect(mails[0]).toMatchObject({
       from: "no-reply@acme.com",
@@ -633,22 +672,150 @@ describe("createImapMailSource", () => {
     expect(m?.from).toBe("x@evil.io");
   });
 
-  test("fetches only the 50 newest messages", async () => {
+  test("reads the envelopes of only the 50 newest messages", async () => {
     const uids = Array.from({ length: 80 }, (_, i) => i + 1);
-    const fetched: string[] = [];
     const f = fake({ uids });
-    const base = f.factory(undefined) as ImapClientLike;
-    const wrapped: ImapClientLike = {
-      ...base,
-      async fetchOne(uid, q, o) {
-        fetched.push(uid);
-        return base.fetchOne(uid, q, o);
-      },
-    };
-    await createImapMailSource(secrets, () => wrapped).fetchSince(since);
-    expect(fetched).toHaveLength(50);
-    expect(fetched[0]).toBe("31");
-    expect(fetched.at(-1)).toBe("80");
+    await createImapMailSource(secrets, f.factory).fetchSince(since);
+    const envelopes = f.log.filter((l) => l.startsWith("envelope:"));
+    expect(envelopes).toHaveLength(50);
+    expect(envelopes[0]).toBe("envelope:31");
+    expect(envelopes.at(-1)).toBe("envelope:80");
+  });
+
+  describe("polling cost", () => {
+    const acme = rawFrom("Acme Jobs <no-reply@acme.com>");
+    const sourceFetches = (log: string[]) => log.filter((l) => l.startsWith("source:"));
+    const envelopeFetches = (log: string[]) => log.filter((l) => l.startsWith("envelope:"));
+    const trusted = (from: string) => from.endsWith("@acme.com");
+
+    test("never downloads a message whose sender is not trusted", async () => {
+      const f = fake({ uids: [11, 12], byUid: { 11: rawFrom("x@evil.io"), 12: rawFrom('"careers.acme.com" <x@evil.io>') } });
+      const mails = await createImapMailSource(secrets, f.factory).fetchSince(since, { isTrustedSender: trusted });
+      expect(mails).toEqual([]);
+      expect(envelopeFetches(f.log)).toEqual(["envelope:11", "envelope:12"]);
+      expect(sourceFetches(f.log)).toEqual([]);
+    });
+
+    test("downloads a trusted sender's message and passes the bare address to the sender check", async () => {
+      const f = fake({ uids: [11, 12], byUid: { 11: rawFrom("x@evil.io"), 12: acme } });
+      const asked: string[] = [];
+      const mails = await createImapMailSource(secrets, f.factory).fetchSince(since, {
+        isTrustedSender: (from) => {
+          asked.push(from);
+          return trusted(from);
+        },
+      });
+      expect(asked).toEqual(["x@evil.io", "no-reply@acme.com"]);
+      expect(sourceFetches(f.log)).toEqual(["source:12"]);
+      expect(mails.map((m) => m.from)).toEqual(["no-reply@acme.com"]);
+    });
+
+    test("never downloads a message dated before since", async () => {
+      const old = rawFrom("no-reply@acme.com", { date: "Thu, 03 Dec 2026 10:05:00 +0000" });
+      const f = fake({ uids: [11, 12], byUid: { 11: old, 12: acme } });
+      const mails = await createImapMailSource(secrets, f.factory).fetchSince(since, { isTrustedSender: trusted });
+      expect(sourceFetches(f.log)).toEqual(["source:12"]);
+      expect(mails).toHaveLength(1);
+    });
+
+    test("skips UIDs seen in an earlier poll and records the ones it handled", async () => {
+      const f = fake({ uids: [11, 12], byUid: { 11: acme, 12: rawFrom("x@evil.io") } });
+      const source = createImapMailSource(secrets, f.factory);
+      const seen = new Set<number>();
+      const query = { isTrustedSender: trusted, seen };
+
+      expect(await source.fetchSince(since, query)).toHaveLength(1);
+      expect([...seen].sort()).toEqual([11, 12]);
+      const first = f.log.length;
+
+      expect(await source.fetchSince(since, query)).toEqual([]);
+      expect(f.log.slice(first).filter((l) => /^(envelope|source):/.test(l))).toEqual([]);
+    });
+
+    test("a new UID in a later poll is read, and only that one", async () => {
+      const f = fake({
+        searchUids: (call) => (call === 1 ? [11, 12] : [11, 12, 13]),
+        byUid: { 11: acme, 12: rawFrom("x@evil.io"), 13: acme },
+      });
+      const source = createImapMailSource(secrets, f.factory);
+      const query = { isTrustedSender: trusted, seen: new Set<number>() };
+      await source.fetchSince(since, query);
+      const first = f.log.length;
+      const second = await source.fetchSince(since, query);
+      expect(f.log.slice(first).filter((l) => /^(envelope|source):/.test(l))).toEqual(["envelope:13", "source:13"]);
+      expect(second).toHaveLength(1);
+    });
+
+    test("downloads at most 5 messages per poll, the newest first, and leaves the rest for the next poll", async () => {
+      const uids = Array.from({ length: 8 }, (_, i) => i + 11);
+      const byUid = Object.fromEntries(
+        uids.map((uid) => [uid, rawFrom("no-reply@acme.com", { date: `Fri, 04 Dec 2026 10:${String(uid).padStart(2, "0")}:00 +0000` })]),
+      );
+      const f = fake({ uids, byUid });
+      const source = createImapMailSource(secrets, f.factory);
+      const query = { isTrustedSender: trusted, seen: new Set<number>() };
+
+      await source.fetchSince(since, query);
+      expect(sourceFetches(f.log)).toEqual(["source:14", "source:15", "source:16", "source:17", "source:18"]);
+
+      const first = f.log.length;
+      await source.fetchSince(since, query);
+      expect(sourceFetches(f.log.slice(first))).toEqual(["source:11", "source:12", "source:13"]);
+      expect(envelopeFetches(f.log.slice(first))).toEqual(["envelope:11", "envelope:12", "envelope:13"]);
+    });
+
+    test("waitForVerification keeps one seen set for all polls and trusts the site and ATS senders only", async () => {
+      const f = fake({ uids: [11, 12], byUid: { 11: rawFrom("x@evil.io"), 12: rawFrom("no-reply@acme.com", { body: "Hello there" }) } });
+      const inner = createImapMailSource(secrets, f.factory);
+      const queries: (MailQuery | undefined)[] = [];
+      const source: MailSource = {
+        fetchSince(s, q) {
+          queries.push(q);
+          return inner.fetchSince(s, q);
+        },
+      };
+      let t = 0;
+      const result = await waitForVerification(source, "careers.acme.com", since, {
+        now: () => t,
+        sleep: async (ms) => {
+          t += ms;
+        },
+        timeoutMs: 30_000,
+        pollMs: 10_000,
+      });
+
+      expect(result).toBeNull();
+      expect(queries).toHaveLength(4);
+      expect(new Set(queries.map((q) => q?.seen)).size).toBe(1);
+      const trust = queries[0]?.isTrustedSender;
+      expect(trust?.("no-reply@acme.com")).toBe(true);
+      expect(trust?.("x@wd5.myworkday.com")).toBe(true);
+      expect(trust?.("x@evil.io")).toBe(false);
+      expect(trust?.("x@acme.com.evil.io")).toBe(false);
+
+      // 4 polls, yet each message was read once: one envelope each, one download for the trusted one.
+      expect(envelopeFetches(f.log)).toEqual(["envelope:11", "envelope:12"]);
+      expect(sourceFetches(f.log)).toEqual(["source:12"]);
+    });
+
+    test("a new verification mail arriving in poll 2 is found without re-reading the first poll's mail", async () => {
+      const f = fake({
+        searchUids: (call) => (call === 1 ? [11] : [11, 12]),
+        byUid: {
+          11: rawFrom("no-reply@acme.com", { body: "Welcome aboard" }),
+          12: rawFrom("no-reply@acme.com", { subject: "Code", body: "Your verification code is 135790." }),
+        },
+      });
+      let t = 0;
+      const result = await waitForVerification(createImapMailSource(secrets, f.factory), "acme.com", since, {
+        now: () => t,
+        sleep: async (ms) => {
+          t += ms;
+        },
+      });
+      expect(result).toEqual({ code: "135790" });
+      expect(sourceFetches(f.log)).toEqual(["source:11", "source:12"]);
+    });
   });
 
   test("builds a real source without connecting", () => {

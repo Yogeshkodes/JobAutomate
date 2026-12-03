@@ -10,17 +10,36 @@ export type VerificationMail = {
   date: Date;
 };
 
+export type MailQuery = {
+  /**
+   * Judges the bare sender address from the envelope. Only mail that passes is downloaded in full;
+   * left out, every sender passes.
+   */
+  isTrustedSender?: (from: string) => boolean;
+  /**
+   * UIDs already dealt with in earlier polls of one wait. The source skips them and adds the ones
+   * it handles, so a mail is never read twice. Left out, nothing is skipped.
+   */
+  seen?: Set<number>;
+};
+
 export type MailSource = {
-  /** All INBOX mail received since `since` (newest 50 at most); the caller filters on the parsed sender. */
-  fetchSince(since: Date): Promise<VerificationMail[]>;
+  /**
+   * New INBOX mail received since `since`, downloaded in full only when its envelope sender is
+   * trusted and its date is not before `since` (newest 50 envelopes and 5 full mails per call).
+   * The caller still checks the parsed sender.
+   */
+  fetchSince(since: Date, query?: MailQuery): Promise<VerificationMail[]>;
 };
 
 export type Verification = { code: string } | { link: string };
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_POLL_MS = 10_000;
-// The search is not limited by sender, so this bounds the work per poll.
-const MAX_MESSAGES = 50;
+// The search is not limited by sender, so these bound the work per poll: small envelope
+// fetches for the newest messages, full downloads only for trusted senders.
+const MAX_ENVELOPES = 50;
+const MAX_DOWNLOADS = 5;
 const CODE_DISTANCE = 40;
 
 // Applicant tracking systems send verification mail from their own domains, not the employer's.
@@ -233,11 +252,15 @@ export async function waitForVerification(
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const domain = registrableDomain(siteHost);
   const deadline = now() + timeoutMs;
+  const query: MailQuery = {
+    isTrustedSender: (from) => trustedExtraLinkDomains(from, domain) !== null,
+    seen: new Set<number>(),
+  };
 
   for (;;) {
     let mails: VerificationMail[];
     try {
-      mails = await source.fetchSince(since);
+      mails = await source.fetchSince(since, query);
     } catch (e) {
       // Only our own messages are safe to pass on; anything else might quote mail content.
       if (e instanceof MailReadError) throw e;
@@ -260,6 +283,17 @@ export async function waitForVerification(
   }
 }
 
+export type ImapMessageLike = {
+  source?: Buffer | undefined;
+  internalDate?: Date | string | undefined;
+  envelope?:
+    | {
+        date?: Date | string | undefined;
+        from?: { address?: string | undefined }[] | undefined;
+      }
+    | undefined;
+};
+
 /** The part of ImapFlow this module uses, so tests can inject a fake. */
 export type ImapClientLike = {
   on(event: "error", listener: (err: unknown) => void): unknown;
@@ -268,9 +302,9 @@ export type ImapClientLike = {
   search(query: { since: Date }, options: { uid: true }): Promise<number[] | false | undefined>;
   fetchOne(
     uid: string,
-    query: { source: true; internalDate: true },
+    query: { envelope: true; internalDate: true } | { source: true },
     options: { uid: true },
-  ): Promise<{ source?: Buffer | undefined; internalDate?: Date | string | undefined } | false>;
+  ): Promise<ImapMessageLike | false>;
   logout(): Promise<unknown>;
   close(): void;
 };
@@ -292,9 +326,17 @@ function errorCode(e: unknown): string {
   return typeof code === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(code) ? ` (${code})` : "";
 }
 
+function toDate(value: Date | string | undefined): Date | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 export function createImapMailSource(secrets: Secrets, createClient: ImapClientFactory = defaultFactory): MailSource {
   return {
-    async fetchSince(since) {
+    async fetchSince(since, query = {}) {
+      const isTrustedSender = query.isTrustedSender ?? (() => true);
+      const seen = query.seen ?? new Set<number>();
       const client = createClient({
         host: "imap.gmail.com",
         port: 993,
@@ -312,13 +354,37 @@ export function createImapMailSource(secrets: Secrets, createClient: ImapClientF
           const uids = await client.search({ since }, { uid: true });
           if (!uids || uids.length === 0) return [];
 
-          const mails: VerificationMail[] = [];
-          const newest = [...uids].sort((x, y) => x - y).slice(-MAX_MESSAGES);
+          // Envelopes are small. A mail is checked once: whatever its envelope rules out is marked seen
+          // and never read again, because mail does not change.
+          const newest = [...uids]
+            .sort((x, y) => x - y)
+            .slice(-MAX_ENVELOPES)
+            .filter((uid) => !seen.has(uid));
+          const candidates: { uid: number; date: Date; internal: Date | null }[] = [];
           for (const uid of newest) {
-            const message = await client.fetchOne(String(uid), { source: true, internalDate: true }, { uid: true });
+            const fetched = await client.fetchOne(String(uid), { envelope: true, internalDate: true }, { uid: true });
+            const head = fetched || null;
+            const internal = head ? toDate(head.internalDate) : null;
+            const date = head ? (toDate(head.envelope?.date) ?? internal ?? new Date(0)) : null;
+            const from = head?.envelope?.from?.[0]?.address ?? "";
+            if (!date || date.getTime() < since.getTime() || !isTrustedSender(from)) {
+              seen.add(uid);
+              continue;
+            }
+            candidates.push({ uid, date, internal });
+          }
+
+          // Qualifying mail beyond the download limit stays unseen and is looked at in a later poll.
+          const chosen = candidates
+            .sort((a, b) => b.date.getTime() - a.date.getTime() || b.uid - a.uid)
+            .slice(0, MAX_DOWNLOADS)
+            .sort((a, b) => a.uid - b.uid);
+          const mails: VerificationMail[] = [];
+          for (const { uid, internal } of chosen) {
+            const message = await client.fetchOne(String(uid), { source: true }, { uid: true });
+            seen.add(uid);
             if (!message || !message.source) continue;
             const parsed = await simpleParser(message.source);
-            const internal = message.internalDate ? new Date(message.internalDate) : null;
             mails.push({
               from: parsed.from?.value[0]?.address ?? "",
               subject: parsed.subject ?? "",
