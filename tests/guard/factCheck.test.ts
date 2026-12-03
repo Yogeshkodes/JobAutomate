@@ -49,6 +49,33 @@ describe("factCheck", () => {
     expect(factCheck(draft, profile, job)).toEqual({ ok: true, unsupported: [] });
   });
 
+  test("digits in resume ids and file names do not support invented numbers", () => {
+    const withResume: Profile = {
+      ...profile,
+      resumes: [{ id: "7f3a2b", label: "Backend 2", fileName: "cv-9.pdf" }],
+    };
+    const r = factCheck({ ...draft, body: "I led 7 teams and shipped 9 products." }, withResume, job);
+    expect(r.unsupported).toEqual(expect.arrayContaining(["7", "9"]));
+  });
+
+  test("flags a scheme-less link that is not in profile or post", () => {
+    const r = factCheck({ ...draft, body: "See linkedin.com/in/fake or www.fake.dev for more." }, profile, job);
+    expect(r.unsupported).toEqual(expect.arrayContaining(["linkedin.com/in/fake", "www.fake.dev"]));
+  });
+
+  test("an email or link must match whole, not as part of a longer one", () => {
+    const r = factCheck(
+      { ...draft, body: "Reach me at sha@example.com or github.com/asha." },
+      profile,
+      job,
+    );
+    expect(r.unsupported).toEqual(expect.arrayContaining(["sha@example.com", "github.com/asha"]));
+  });
+
+  test("a profile link written without its scheme is still supported", () => {
+    expect(factCheck({ ...draft, body: "Code: github.com/asharao" }, profile, job).ok).toBe(true);
+  });
+
   test("flags a CTC figure that is not in the profile", () => {
     const r = factCheck({ ...draft, body: "My expected CTC is 18 LPA." }, profile, job);
     expect(r.ok).toBe(false);

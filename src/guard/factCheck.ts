@@ -3,7 +3,8 @@ import type { Profile } from "../profile/schema.js";
 
 const NUMBER_RE = /\d+(?:[.,]\d+)*/g;
 const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/gi;
-const URL_RE = /https?:\/\/[^\s<>"']+/gi;
+// Matches links with or without a scheme ("https://x.io/a", "www.x.io", "github.com/asha").
+const URL_RE = /(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:\/[^\s<>"']*)?/gi;
 
 function normalise(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ").trim();
@@ -40,9 +41,45 @@ export interface FactCheckResult {
   unsupported: string[];
 }
 
+// Resume ids and file names are bookkeeping, not facts about the candidate: their digits
+// (uuids, "cv-2024.pdf") must not make an invented number look supported.
+function profileFacts(profile: Profile): string {
+  const values: string[] = [];
+  const walk = (value: unknown): void => {
+    if (typeof value === "string" || typeof value === "number") values.push(String(value));
+    else if (Array.isArray(value)) value.forEach(walk);
+    else if (value && typeof value === "object") {
+      for (const [key, inner] of Object.entries(value)) {
+        values.push(key);
+        walk(inner);
+      }
+    }
+  };
+  const { resumes: _resumes, ...facts } = profile;
+  walk(facts);
+  return values.join(" | ");
+}
+
+function canonicalUrl(raw: string): string {
+  return stripTrailingPunctuation(raw.toLowerCase())
+    .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .replace(/\/+$/, "");
+}
+
+function extractUrls(text: string): { asWritten: string; key: string }[] {
+  const withoutEmails = text.replace(EMAIL_RE, " ");
+  return (withoutEmails.match(URL_RE) ?? []).map((raw) => ({
+    asWritten: stripTrailingPunctuation(raw),
+    key: canonicalUrl(raw),
+  }));
+}
+
 export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): FactCheckResult {
-  const corpus = normalise(`${JSON.stringify(profile)} ${job.postText}`);
+  const corpus = normalise(`${profileFacts(profile)} ${job.postText}`);
   const corpusNumbers = new Set((corpus.match(NUMBER_RE) ?? []).map(normaliseNumber));
+  const corpusEmails = new Set(corpus.match(EMAIL_RE) ?? []);
+  const corpusUrls = new Set(extractUrls(corpus).map((u) => u.key));
   const unsupported = new Set<string>();
 
   for (const fact of draft.factsUsed) {
@@ -53,13 +90,14 @@ export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): Fac
     if (!corpusNumbers.has(normaliseNumber(token))) unsupported.add(normaliseNumber(token));
   }
 
+  // Whole-address / whole-link matching: "hr@acme.com" must not pass because the
+  // corpus contains "xhr@acme.com", nor "github.com/asha" because of "github.com/asharao".
   const body = draft.body.toLowerCase();
   for (const email of body.match(EMAIL_RE) ?? []) {
-    if (!corpus.includes(email)) unsupported.add(email);
+    if (!corpusEmails.has(email)) unsupported.add(email);
   }
-  for (const rawUrl of body.match(URL_RE) ?? []) {
-    const url = stripTrailingPunctuation(rawUrl);
-    if (!corpus.includes(url)) unsupported.add(url);
+  for (const url of extractUrls(body)) {
+    if (!corpusUrls.has(url.key)) unsupported.add(url.asWritten);
   }
 
   return { ok: unsupported.size === 0, unsupported: [...unsupported] };
