@@ -32,7 +32,7 @@ export type SignInDeps = {
 /**
  * `reason` is always one of a fixed set of codes: `practice_mode`, `account_creation_disabled`,
  * `captcha`, `login_failed`, `registration_failed`, `registration_incomplete`,
- * `verification_timeout`, `verification_failed`, `cross_site_redirect`.
+ * `verification_timeout`, `verification_failed`, `cross_site_redirect`, `combined_application_form`.
  */
 export type SignInResult = { ok: true } | { ok: false; reason: string };
 
@@ -54,9 +54,14 @@ const SIGN_IN_LINK = /sign\s*in|log\s*in/i;
 const SOCIAL_LOGIN = /google|linkedin|apple|facebook|microsoft|github|twitter|\bsso\b|single sign/i;
 const LOGIN_BUTTON = /sign\s*in|log\s*in|continue|submit|next/i;
 const REGISTER_BUTTON = /create|sign\s*up|register|join|continue|submit|next/i;
-// The verify step only ever clicks one of these, never a button that applies for the job.
+// The verify step only ever clicks one of these.
 const VERIFY_BUTTON = /verify|confirm|continue|submit code/i;
+// No click in this module ever goes to a control that says it applies for the job: that is the
+// form channel's job, with its records, dedup and daily cap (I2).
 const APPLICATION_WORDS = /apply|application/i;
+// A sign-in or sign-up form with more fillable fields than this, or any file input, is an
+// application form that happens to ask for a password.
+const MAX_AUTH_FIELDS = 8;
 const IDENTITY_FIELD = /e-?mail|user\s*name|user\s*id|login/i;
 // A field is a verification-code field only when its label, name or placeholder says so; a bare
 // "code" also names postal, country, promo and referral fields on ordinary application forms.
@@ -76,7 +81,40 @@ const CAPTCHA_FRAME_URLS: ReadonlyArray<[name: string, pattern: RegExp]> = [
 ];
 
 const TEXT_SCRIPT = `(() => (document.body ? document.body.innerText.slice(0, 20000) : ""))()`;
-const LABEL_SCRIPT = new Function("el", 'return el.value || el.textContent || "";') as (el: unknown) => string;
+// Everything a control says on it, so a match on any of them counts.
+const LABEL_SCRIPT = new Function(
+  "el",
+  'return [el.getAttribute("aria-label"), el.value, el.textContent].filter(Boolean).join(" ");',
+) as (el: unknown) => string;
+// Fillable controls of a form as the user sees them; a radio group counts once.
+const FILLABLE_COUNT_SCRIPT = new Function(
+  "form",
+  `
+  const visible = (el) => (typeof el.checkVisibility === "function" ? el.checkVisibility({ visibilityProperty: true }) : true);
+  const skip = new Set(["hidden", "submit", "button", "image", "reset"]);
+  const radios = new Set();
+  let count = 0;
+  for (const el of form.querySelectorAll("input, select, textarea")) {
+    const type = el.tagName === "INPUT" ? (el.getAttribute("type") || "text").toLowerCase() : "";
+    if (skip.has(type) || !visible(el)) continue;
+    if (type === "radio") {
+      const name = el.getAttribute("name") || "";
+      if (name !== "" && radios.has(name)) continue;
+      radios.add(name);
+    }
+    count += 1;
+  }
+  return count;
+`,
+) as (form: unknown) => number;
+
+/** The auth form is really an application form; the sign-in code never fills or sends it. */
+class CombinedApplicationForm extends Error {
+  constructor() {
+    super("The sign-in form is an application form");
+    this.name = "CombinedApplicationForm";
+  }
+}
 // Every piece of text that names an input: aria-label, placeholder, name, id, autocomplete, labels.
 const FIELD_TEXT_SCRIPT = new Function(
   "el",
@@ -143,7 +181,8 @@ export async function ensureSignedIn(
   const removeGuard = await installLinkedInGuard(page);
   try {
     return await run(page, blocker, ctx);
-  } catch {
+  } catch (err) {
+    if (err instanceof CombinedApplicationForm) return fail("combined_application_form");
     // Playwright's messages can include the text that was typed (the password among it).
     return fail(ctx.failure);
   } finally {
@@ -154,6 +193,9 @@ export async function ensureSignedIn(
 async function run(page: Page, blocker: Blocker, ctx: Ctx): Promise<SignInResult> {
   let scan = await scanAuthPage(page);
   if (scan.captcha) return fail("captcha");
+  // Checked before following any link: such a page needs the form channel, not a sign-in.
+  const first = await findAuthForm(page, ctx);
+  if (first) await assertAuthOnly(first);
 
   ctx.creds = ctx.deps.vault.get(ctx.host);
   if (ctx.creds) {
@@ -184,6 +226,7 @@ async function run(page: Page, blocker: Blocker, ctx: Ctx): Promise<SignInResult
 async function register(page: Page, ctx: Ctx): Promise<SignInResult> {
   const handle = await findAuthForm(page, ctx);
   if (!handle) return fail("registration_failed");
+  await assertAuthOnly(handle);
 
   const fields = await extractFields(handle);
   const identity = fields.filter(isIdentityField);
@@ -193,7 +236,7 @@ async function register(page: Page, ctx: Ctx): Promise<SignInResult> {
 
   const plan = await planFields(others, ctx.deps.job, ctx.deps.profile, ctx.deps.ai);
   if (plan.question !== null) return fail("registration_incomplete");
-  const submit = await findSubmit(handle, REGISTER_BUTTON);
+  const submit = await findSubmit(handle, REGISTER_BUTTON, { exclude: APPLICATION_WORDS });
   if (!submit) return fail("registration_failed");
 
   const email = ctx.deps.secrets.gmailAddress;
@@ -219,11 +262,12 @@ async function attemptLogin(page: Page, ctx: Ctx): Promise<boolean> {
   if (!creds) return false;
   const handle = await findAuthForm(page, ctx);
   if (!handle) return false;
+  await assertAuthOnly(handle);
 
   const fields = await extractFields(handle);
   const identity = fields.find(isIdentityField) ?? onlyTextField(fields);
   if (!identity) return false;
-  const submit = await findSubmit(handle, LOGIN_BUTTON);
+  const submit = await findSubmit(handle, LOGIN_BUTTON, { exclude: APPLICATION_WORDS });
   if (!submit) return false;
 
   ctx.failure = "login_failed";
@@ -370,6 +414,12 @@ async function findAuthForm(page: Page, ctx: Ctx): Promise<FormHandle | null> {
   return { frame, form, url: page.url() };
 }
 
+/** Throws CombinedApplicationForm when the form has a file input or too many fields for a sign-in. */
+async function assertAuthOnly(handle: FormHandle): Promise<void> {
+  if ((await handle.form.locator('input[type="file"]').count()) > 0) throw new CombinedApplicationForm();
+  if ((await handle.form.evaluate(FILLABLE_COUNT_SCRIPT)) > MAX_AUTH_FIELDS) throw new CombinedApplicationForm();
+}
+
 function isIdentityField(field: FieldDescriptor): boolean {
   if (field.kind === "email") return true;
   return field.kind === "text" && IDENTITY_FIELD.test(`${field.label} ${field.name ?? ""}`);
@@ -464,6 +514,7 @@ async function followLink(page: Page, pattern: RegExp, ctx: Ctx): Promise<boolea
     if (!(await candidate.isVisible())) continue;
     const text = (await candidate.innerText()).trim();
     if (text.length > MAX_LINK_TEXT_LENGTH || SOCIAL_LOGIN.test(text)) continue;
+    if (APPLICATION_WORDS.test(await candidate.evaluate(LABEL_SCRIPT))) continue;
     const href = await candidate.getAttribute("href");
     const target = href ? resolveUrl(href, page.url()) : null;
     if (href && !target) continue;

@@ -749,6 +749,16 @@ describe("form channel", () => {
       expectNoLeak(t, t.vault.get(HOST)?.password ?? "missing", job.id);
     });
 
+    test("a sign-up form that is really an application form is handed to the user, never sent", async () => {
+      const t = setup();
+      const job = await t.submit(triageFor([server.url("/account-register-upload.html")]));
+
+      expect(job.state).toBe("needs_user");
+      expect(job.reason).toBe("form: combined_application_form");
+      expect(server.submissions).toHaveLength(0);
+      expect(t.vault.list()).toHaveLength(0);
+    });
+
     test("any other sign-in failure code is passed on to the user as it is", async () => {
       const t = setup();
       const job = await t.submit(triageFor([server.url("/gated/register-extra")]));

@@ -561,6 +561,62 @@ describe("ensureSignedIn", () => {
       expect(postsTo("/account-login-then-captcha.html")).toHaveLength(1);
     });
   });
+
+  describe("never applies from the sign-in code (I2)", () => {
+    it("does not click Submit application on a registration form", async () => {
+      const blocker = await blockerAt("/account-register-apply.html");
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result.ok).toBe(false);
+      expect(server.submissions).toHaveLength(0);
+    });
+
+    it("does not click a button whose aria-label names the application", async () => {
+      const blocker = await blockerAt("/account-register-aria-apply.html");
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result.ok).toBe(false);
+      expect(server.submissions).toHaveLength(0);
+    });
+
+    it("does not click a login button whose value says apply", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      const blocker = await blockerAt("/account-login-apply-button.html");
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "login_failed" });
+      expect(server.submissions).toHaveLength(0);
+    });
+
+    it("stops with combined_application_form when the sign-up form has a file input", async () => {
+      const blocker = await blockerAt("/account-register-upload.html");
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "combined_application_form" });
+      expect(server.submissions).toHaveLength(0);
+      expect(vault.list()).toHaveLength(0);
+      expect(ai.fieldCalls).toHaveLength(0);
+    });
+
+    it("stops with combined_application_form when the sign-up form has more than 8 fields", async () => {
+      const blocker = await blockerAt("/account-register-long.html");
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "combined_application_form" });
+      expect(server.submissions).toHaveLength(0);
+      expect(vault.list()).toHaveLength(0);
+    });
+
+    it("stops with combined_application_form before typing a saved login into such a form", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      const blocker = await blockerAt("/account-register-upload.html");
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: false, reason: "combined_application_form" });
+      expect(server.submissions).toHaveLength(0);
+      expect(await page.locator("#password").inputValue()).toBe("");
+    });
+  });
 });
 
 function since0(mail: FakeMail): number {

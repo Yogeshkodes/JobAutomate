@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Create account and apply</title></head>
+<body>
+  <h1>Create a password and apply</h1>
+  <!-- A registration form that carries a resume upload is really an application form. -->
+  <form method="post" action="/account-register-upload.html" enctype="multipart/form-data" data-success="thanks.html">
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email">
+
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password">
+
+    <label for="confirm">Confirm password</label>
+    <input id="confirm" name="confirm" type="password">
+
+    <label for="resume">Resume</label>
+    <input id="resume" name="resume" type="file">
+
+    <button type="submit">Create account</button>
+  </form>
+</body>
+</html>
