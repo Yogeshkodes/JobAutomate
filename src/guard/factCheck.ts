@@ -4,7 +4,9 @@ import type { Profile } from "../profile/schema.js";
 const NUMBER_RE = /\d+(?:[.,]\d+)*/g;
 const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/gi;
 // Matches links with or without a scheme ("https://x.io/a", "www.x.io", "github.com/asha").
-const URL_RE = /(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:\/[^\s<>"']*)?/gi;
+// Any explicit http(s) link is checked whatever its host; scheme-less ones need a dotted host.
+const URL_RE =
+  /https?:\/\/[^\s<>"']+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:[/?#][^\s<>"']*)?/gi;
 
 function normalise(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ").trim();

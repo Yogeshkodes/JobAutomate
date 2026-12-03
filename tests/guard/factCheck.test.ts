@@ -72,6 +72,17 @@ describe("factCheck", () => {
     expect(r.unsupported).toEqual(expect.arrayContaining(["sha@example.com", "github.com/asha"]));
   });
 
+  test("http links with an undotted host or a query string are still checked", () => {
+    const r = factCheck(
+      { ...draft, body: "Try http://localhost/x or https://acme.com/jobs?ref=fake today" },
+      profile,
+      job,
+    );
+    expect(r.unsupported).toEqual(
+      expect.arrayContaining(["http://localhost/x", "https://acme.com/jobs?ref=fake"]),
+    );
+  });
+
   test("a profile link written without its scheme is still supported", () => {
     expect(factCheck({ ...draft, body: "Code: github.com/asharao" }, profile, job).ok).toBe(true);
   });
