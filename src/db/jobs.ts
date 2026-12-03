@@ -225,14 +225,19 @@ export class JobRepo {
     return row !== undefined;
   }
 
-  /** Counts real sends (not practice runs or failures) inside the local calendar day of `now`. */
+  /**
+   * Counts real sends (not practice runs or failures) inside the local calendar day of `now`.
+   * A row the user marked as done by hand ({ "markedByUser": true }) is not a send by the tool, so
+   * it stays out of the daily cap; dedup (hasApplication, appliedElsewhere) still counts it.
+   */
   countSentToday(channel: Channel, now: Date): number {
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM applications
-         WHERE channel = ? AND status = 'sent' AND created_at >= ? AND created_at < ?`,
+         WHERE channel = ? AND status = 'sent' AND created_at >= ? AND created_at < ?
+         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.markedByUser') IS NOT 1 ELSE 1 END`,
       )
       .get(channel, start.toISOString(), end.toISOString()) as { n: number } | undefined;
     return row?.n ?? 0;

@@ -34,6 +34,7 @@ pre{white-space:pre-wrap;background:#f6f6f6;padding:.6rem;border:1px solid #ddd}
 .hint{color:#555;font-size:.9em}
 .state{font-weight:700}
 .question{white-space:pre-wrap}
+.shot{max-width:100%;border:1px solid #bbb}
 `;
 
 export function layout(title: string, body: string): string {
@@ -232,8 +233,60 @@ function parsePayload(json: string): Record<string, unknown> {
   }
 }
 
+/** An outside link that opens in a new tab. Anything that is not http(s) is shown as plain text. */
+function blankLink(url: string): string {
+  return /^https?:\/\//i.test(url) ? `<a href="${e(url)}" rel="noopener noreferrer" target="_blank">${e(url)}</a>` : e(url);
+}
+
+type Fill = { label: string; value: string };
+
+function readFills(payload: Record<string, unknown>): Fill[] {
+  const raw = payload["fills"];
+  if (!Array.isArray(raw)) return [];
+  const fills: Fill[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const { label, value } = item as Record<string, unknown>;
+    if (typeof label === "string" && typeof value === "string") fills.push({ label, value });
+  }
+  return fills;
+}
+
+// Passwords are never stored with the answers; this only keeps one off the page if it ever were.
+const SECRET_LABEL = /password|passcode|passphrase/i;
+
+function screenshotName(payload: Record<string, unknown>): string | null {
+  const name = textField(payload, "screenshotPath").split(/[\\/]/).pop() ?? "";
+  return /^\d+-\d+(-after)?\.png$/.test(name) ? name : null;
+}
+
+function renderFormApplication(a: ApplicationRow, p: Record<string, unknown>): string {
+  const legend = `${e(a.channel)} - ${e(a.status)} - ${e(a.createdAt)}`;
+  const error = a.error ? `<p class="error"><strong>Error:</strong> ${e(a.error)}</p>` : "";
+  if (p["markedByUser"] === true) {
+    return `<fieldset><legend>${legend}</legend>
+<p>You marked this application as done yourself.<br><strong>Form:</strong> ${blankLink(a.target)}</p>${error}</fieldset>`;
+  }
+  const fills = readFills(p);
+  const rows = fills
+    .map((f) => `<tr><td>${e(f.label)}</td>\n<td>${SECRET_LABEL.test(f.label) ? "(hidden)" : e(f.value)}</td></tr>`)
+    .join("");
+  const shot = screenshotName(p);
+  const outcome = textField(p, "outcome");
+  const detail = textField(p, "detail");
+  const resume = textField(p, "resumeLabel");
+  return `<fieldset><legend>${legend}</legend>
+<p><strong>Form:</strong> ${blankLink(textField(p, "url") || a.target)}<br>
+<strong>Resume:</strong> ${e(resume)}<br>
+<strong>Outcome:</strong> ${e(outcome)}${detail ? ` - ${e(detail)}` : ""}</p>
+${rows ? `<table><tr><th>Question</th><th>Answer</th></tr>${rows}</table>` : "<p>No answers were filled in.</p>"}
+${shot ? `<p><a href="/screenshots/${shot}" target="_blank" rel="noopener noreferrer"><img src="/screenshots/${shot}" class="shot" alt="Screenshot of the application form"></a></p>` : ""}
+${error}</fieldset>`;
+}
+
 function renderApplication(a: ApplicationRow): string {
   const p = parsePayload(a.payloadJson);
+  if (a.channel === "form") return renderFormApplication(a, p);
   const resume = [textField(p, "resumeLabel"), textField(p, "resumeFileName")].filter((s) => s !== "").join(" / ");
   return `<fieldset><legend>${e(a.channel)} - ${e(a.status)} - ${e(a.createdAt)}</legend>
 <p><strong>To:</strong> ${e(a.target)}<br>
@@ -253,6 +306,49 @@ function answerLabel(kind: "fact_check" | "recipient_confirm" | null): string {
   return "Your answer (saved to your profile for next time)";
 }
 
+// Plain-language meaning of the reason codes the form channel leaves on a job.
+const FORM_REASON_HELP: Record<string, string> = {
+  captcha: "The site shows a CAPTCHA (a test that checks you are a person). The tool never solves it, so finish this application yourself.",
+  validation_error: "The site reported a problem with the answers after sending (a missing or invalid field). Check the screenshot, then finish the form yourself.",
+  login_required: "The site wants you to log in first, and no saved login got through. Log in yourself and apply.",
+  account_creation_disabled: "The site needs an account, and creating accounts is switched off in Setup. Make an account yourself, or switch it on in Setup.",
+  login_failed: "The tool signed in but the site still showed a login or sign-up page.",
+  setup_required: "Creating an account needs your Anthropic key and Gmail app password. Finish Setup first, or apply yourself.",
+  linkedin_only: "The only apply link goes to LinkedIn. The tool never opens LinkedIn, so apply there yourself.",
+  form_not_found: "The tool could not find an application form on that page. Open the link and apply yourself.",
+  unconfirmed_submit: "The site gave no clear sign that the form went through. It may already have been received. Check the screenshot and the site before doing anything else.",
+};
+
+function reasonHelp(reason: string | null): string {
+  if (!reason) return "";
+  const codes = reason.split(";").map((part) => part.trim().replace(/^(?:email|form):\s*/, ""));
+  return codes
+    .map((code) => FORM_REASON_HELP[code])
+    .filter((text): text is string => text !== undefined)
+    .map((text) => `<p>${e(text)}</p>`)
+    .join("");
+}
+
+/** The answers the tool prepared, from the newest form application, as copyable lines. */
+function preparedAnswers(applications: ApplicationRow[]): string {
+  const latest = applications.filter((a) => a.channel === "form").at(-1);
+  if (!latest) return "";
+  return readFills(parsePayload(latest.payloadJson))
+    .filter((f) => !SECRET_LABEL.test(f.label))
+    .map((f) => `${f.label}: ${f.value}`)
+    .join("\n");
+}
+
+function renderHandoff(id: number, view: { job: JobRow; applications: ApplicationRow[]; applyLink: string | null }): string {
+  const answers = preparedAnswers(view.applications);
+  return `<div class="warn"><strong>This application needs you.</strong>
+${reasonHelp(view.job.reason)}
+${view.applyLink ? `<p>Application page: ${blankLink(view.applyLink)}</p>` : ""}
+${answers ? `<p>Prepared answers (select and copy them into the form):</p><pre class="answers">${e(answers)}</pre>` : ""}
+<form method="post" action="/jobs/${id}/done"><button type="submit">Mark as done</button></form>
+<p class="hint">Press this after you sent the application yourself. It is saved as sent and the job will not be tried again.</p></div>`;
+}
+
 export function renderJob(view: {
   job: JobRow;
   triage: Triage | null;
@@ -262,6 +358,12 @@ export function renderJob(view: {
   pendingKind: "fact_check" | "recipient_confirm" | null;
   /** Which button the page offers for a stuck job, if any. */
   retryAction: "retry" | "send_for_real" | null;
+  /** The apply page to open by hand (first usable link of the post), if any. */
+  applyLink: string | null;
+  /** True while the one manual retry of an unconfirmed form is still unused. */
+  canRetryForm: boolean;
+  /** True when the user may record the application as done by hand. */
+  canMarkDone: boolean;
   error?: string;
 }): string {
   const { job, triage } = view;
@@ -290,10 +392,23 @@ export function renderJob(view: {
 <label for="answer">${answerLabel(view.pendingKind)}</label>
 <input type="text" id="answer" name="answer" required>
 <p><button type="submit">Save answer and continue</button></p></form></div>`;
-  } else if (view.retryAction !== null) {
-    const label = view.retryAction === "send_for_real" ? "Send for real" : "Retry";
-    action = `<form method="post" action="/jobs/${id}/retry"><button type="submit">${label}</button></form>`;
+  } else {
+    const parts: string[] = [];
+    if (job.state === "needs_user") parts.push(renderHandoff(id, view));
+    if (view.retryAction !== null) {
+      const label = view.retryAction === "send_for_real" ? "Send for real" : "Retry";
+      parts.push(`<form method="post" action="/jobs/${id}/retry"><button type="submit">${label}</button></form>`);
+    }
+    if (job.state !== "needs_user" && view.canMarkDone) {
+      parts.push(`<form method="post" action="/jobs/${id}/done"><button type="submit">Mark as done</button></form>`);
+    }
+    if (view.canRetryForm) {
+      parts.push(`<form method="post" action="/jobs/${id}/retry-form"><button type="submit">Retry form once</button></form>
+<p class="hint">The first try may have gone through. Check the screenshot and the site before you retry. This button works once.</p>`);
+    }
+    action = parts.join("\n");
   }
+  const unconfirmedNote = job.state === "failed" ? reasonHelp(job.reason) : "";
 
   const apps = view.applications.length
     ? view.applications.map(renderApplication).join("")
@@ -305,7 +420,7 @@ export function renderJob(view: {
     `<h1>Job ${id}</h1>${error}
 <p>State: <span class="state">${e(job.state)}</span>${job.reason ? ` - ${e(job.reason)}` : ""}<br>
 Created: ${e(job.createdAt)}${job.sourceUrl ? `<br>Source: ${safeLink(job.sourceUrl)}` : ""}</p>
-${action}${t}
+${unconfirmedNote}${action}${t}
 <h2>Applications</h2>${apps}
 <h2>Source text</h2><pre>${e(job.sourceText)}</pre>`,
   );

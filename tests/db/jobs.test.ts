@@ -169,6 +169,25 @@ describe("JobRepo", () => {
     expect(repo.countSentToday("email", now)).toBe(1);
   });
 
+  test("countSentToday skips applications the user marked as done by hand, but dedup still sees them", () => {
+    const { repo } = newRepo();
+    const job = repo.insertJob({ sourceKind: "url", sourceText: "x", sourceUrl: "https://acme.com/jobs/1" });
+    repo.update(job.id, { dedupKey: "acme|dev" });
+    const other = newJob(repo, "another");
+    const rec = (payloadJson: string, target = "https://acme.com/jobs/1") =>
+      repo.recordApplication({ jobId: job.id, channel: "form", target, status: "sent", payloadJson, error: null });
+    rec(JSON.stringify({ markedByUser: true }));
+    expect(repo.countSentToday("form", new Date())).toBe(0);
+
+    rec(JSON.stringify({ markedByUser: false }), "https://acme.com/jobs/2");
+    rec("not json at all", "https://acme.com/jobs/3");
+    rec("{}", "https://acme.com/jobs/4");
+    expect(repo.countSentToday("form", new Date())).toBe(3);
+
+    expect(repo.hasApplication("acme|dev", "form", "https://acme.com/jobs/1", false)).toBe(true);
+    expect(repo.appliedElsewhere("acme|dev", other.id, false)).toBe(true);
+  });
+
   test("hasApplication, and appliedElsewhere, work for the form channel", () => {
     const { repo } = newRepo();
     const job = repo.insertJob({ sourceKind: "url", sourceText: "x", sourceUrl: "https://acme.com/jobs/1" });

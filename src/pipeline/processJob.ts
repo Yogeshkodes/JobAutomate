@@ -15,7 +15,7 @@ import { EmailSendError, type EmailSender } from "../apply/emailSender.js";
 import type { Paths } from "../config/paths.js";
 import type { Secrets } from "../config/secrets.js";
 import type { Settings } from "../config/settings.js";
-import type { JobRepo, JobRow } from "../db/jobs.js";
+import type { ApplicationRow, JobRepo, JobRow } from "../db/jobs.js";
 import { makeDedupKey } from "../db/jobs.js";
 import {
   CONFIRMED_ANSWER_PREFIX,
@@ -533,6 +533,32 @@ export class RetryError extends Error {
     super(message);
     this.name = "RetryError";
   }
+}
+
+/**
+ * True when the user may retry the career form by hand: the job failed and its form submit was
+ * unconfirmed with no manual attempt since. Read from the applications table, the same source
+ * applyViaForm enforces the limit from, so a lost pending memo cannot hand out a second retry.
+ */
+export function canRetryFormOnce(job: JobRow, applications: ApplicationRow[]): boolean {
+  return job.state === "failed" && formRetriesAfterUnconfirmed(applications) === 0;
+}
+
+/** The "Retry form once" button: runs the form channel again and leaves the email channel as it was. */
+export function retryFormOnce(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+  return exclusive(() => retryFormOnceNow(jobId, deps));
+}
+
+async function retryFormOnceNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+  const job = mustGetJob(jobId, deps);
+  if (!canRetryFormOnce(job, deps.repo.applicationsFor(jobId))) {
+    throw new RetryError("The form can't be retried: it did not end unconfirmed, or its one retry is used.");
+  }
+  const email = parsePendingData(job.pendingData)?.channels?.email ?? { state: "skipped" as const, reason: null };
+  const plan: ChannelPlan = { email, form: "run" };
+  return guarded(deps, jobId, () =>
+    runChannels(job, storedTriage(job), deps, plan, { allowUnconfirmedRetry: true }),
+  );
 }
 
 export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {

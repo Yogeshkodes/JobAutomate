@@ -9,7 +9,7 @@ import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type Settings } from "../../src/config/settings.js";
 import { openDb } from "../../src/db/db.js";
-import { JobRepo } from "../../src/db/jobs.js";
+import { JobRepo, makeDedupKey, type JobRow } from "../../src/db/jobs.js";
 import type { FetchFn } from "../../src/intake/intake.js";
 import { NO_RESUME_QUESTION, processJob, type PipelineDeps } from "../../src/pipeline/processJob.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
@@ -773,6 +773,473 @@ describe("failed jobs", () => {
   });
 });
 
+const FORM_URL = "https://jobs.example.com/apply/1?utm=x";
+const FORM_TARGET = "https://jobs.example.com/apply/1";
+const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+
+type FormAppSeed = { status: "sent" | "practiced" | "failed"; payload: Record<string, unknown>; error?: string };
+
+/** A job that already went through the pipeline, written straight to the database (no browser in web tests). */
+function formJob(
+  repo: JobRepo,
+  opts: {
+    state: JobRow["state"];
+    reason?: string | null;
+    applyUrls?: string[];
+    apps?: FormAppSeed[];
+    pendingData?: unknown;
+  },
+): JobRow {
+  const triage = baseTriage({ applyUrls: opts.applyUrls ?? [FORM_URL] });
+  const job = repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null });
+  repo.update(job.id, {
+    state: opts.state,
+    reason: opts.reason ?? null,
+    triageJson: JSON.stringify(triage),
+    dedupKey: makeDedupKey(triage.company, triage.role),
+    ...(opts.pendingData !== undefined ? { pendingData: JSON.stringify(opts.pendingData) } : {}),
+  });
+  for (const a of opts.apps ?? []) {
+    repo.recordApplication({
+      jobId: job.id,
+      channel: "form",
+      target: FORM_TARGET,
+      status: a.status,
+      payloadJson: JSON.stringify(a.payload),
+      error: a.error ?? null,
+    });
+  }
+  return repo.get(job.id) ?? job;
+}
+
+function writeShot(paths: Paths, name: string): void {
+  fs.writeFileSync(path.join(paths.screenshotsDir, name), PNG_BYTES);
+}
+
+describe("form channel: screenshots", () => {
+  test("serves a job screenshot as image/png, including the after-submit one", async () => {
+    const { app, paths } = setup();
+    writeShot(paths, "12-3.png");
+    writeShot(paths, "12-3-after.png");
+    for (const name of ["12-3.png", "12-3-after.png"]) {
+      const res = await req(app, `/screenshots/${name}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("image/png");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(PNG_BYTES);
+    }
+  });
+
+  test("rejects traversal, odd names and missing files with 404", async () => {
+    const { app, paths } = setup();
+    fs.writeFileSync(path.join(paths.dataDir, "secret.png"), PNG_BYTES);
+    fs.writeFileSync(path.join(paths.screenshotsDir, "notes.txt"), "hello");
+    fs.writeFileSync(path.join(paths.screenshotsDir, "1-1.png.txt"), "hello");
+    fs.writeFileSync(path.join(paths.screenshotsDir, "1.png"), PNG_BYTES);
+    fs.writeFileSync(path.join(paths.screenshotsDir, "1-1-before.png"), PNG_BYTES);
+    fs.writeFileSync(path.join(paths.screenshotsDir, "1-1-after-after.png"), PNG_BYTES);
+    writeShot(paths, "1-1.PNG");
+    const names = [
+      "..%2Fsecret.png",
+      "..%5Csecret.png",
+      "%2e%2e%2fsecret.png",
+      "../secret.png",
+      "1-1.png%00.txt",
+      "notes.txt",
+      "1-1.png.txt",
+      "1.png",
+      "1-1-before.png",
+      "1-1-after-after.png",
+      "1-1.PNG",
+      "a-1.png",
+      "9-9.png",
+      "",
+    ];
+    for (const name of names) {
+      const res = await req(app, `/screenshots/${name}`);
+      expect(res.status, name).toBe(404);
+      expect(res.headers.get("content-type") ?? "").not.toContain("image/png");
+    }
+  });
+
+  test("does not follow a link that leads outside the screenshots folder", async () => {
+    const { app, paths } = setup();
+    const outside = path.join(paths.dataDir, "outside.png");
+    fs.writeFileSync(outside, PNG_BYTES);
+    try {
+      fs.symlinkSync(outside, path.join(paths.screenshotsDir, "5-5.png"), "file");
+    } catch (err) {
+      // Windows only lets some accounts create symlinks; the name filter tests above still run.
+      if ((err as NodeJS.ErrnoException).code === "EPERM") return;
+      throw err;
+    }
+    const res = await req(app, "/screenshots/5-5.png");
+    expect(res.status).toBe(404);
+  });
+
+  test("refuses a file whose real location is outside the folder, even where links cannot be created", async () => {
+    const { app, paths } = setup();
+    const outside = path.join(paths.dataDir, "7-7.png");
+    fs.writeFileSync(outside, PNG_BYTES);
+    writeShot(paths, "6-6.png");
+    const real = fs.realpathSync;
+    // Stands in for a link: the name inside the folder resolves to the file outside it.
+    const spy = vi.spyOn(fs, "realpathSync").mockImplementation(((p: fs.PathLike) =>
+      String(p).endsWith("6-6.png") ? path.join(paths.dataDir, "..", path.basename(paths.dataDir), "7-7.png") : real(p)) as typeof fs.realpathSync);
+    try {
+      expect((await req(app, "/screenshots/6-6.png")).status).toBe(404);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await req(app, "/screenshots/6-6.png")).status).toBe(200);
+  });
+
+  test("a screenshot name that is a folder is a 404, not an error", async () => {
+    const { app, paths } = setup();
+    fs.mkdirSync(path.join(paths.screenshotsDir, "4-4.png"));
+    expect((await req(app, "/screenshots/4-4.png")).status).toBe(404);
+  });
+});
+
+describe("form channel: job page", () => {
+  test("shows each form application with its link, answers, resume, outcome and screenshot", async () => {
+    const { app, repo, paths } = setup();
+    writeShot(paths, "1-1.png");
+    const job = formJob(repo, {
+      state: "practiced",
+      apps: [
+        {
+          status: "practiced",
+          payload: {
+            url: FORM_URL,
+            fills: [
+              { label: "Full name", value: "Test User" },
+              { label: "Email", value: "me@gmail.com" },
+            ],
+            resumeLabel: "General",
+            screenshotPath: path.join(paths.screenshotsDir, `${1}-1.png`),
+            outcome: "practiced",
+          },
+        },
+      ],
+    });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain("form - practiced");
+    expect(html).toContain(`<a href="${FORM_URL}" rel="noopener noreferrer" target="_blank">`);
+    expect(html).toMatch(/<td>Full name<\/td>\s*<td>Test User<\/td>/);
+    expect(html).toMatch(/<td>Email<\/td>\s*<td>me@gmail\.com<\/td>/);
+    expect(html).toContain("General");
+    expect(html).toContain("practiced");
+    expect(html).toContain('<img src="/screenshots/1-1.png"');
+  });
+
+  test("escapes hostile labels, values, urls and outcomes, and ignores a hostile screenshot path", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "practiced",
+      apps: [
+        {
+          status: "practiced",
+          payload: {
+            url: "javascript:alert(1)",
+            fills: [{ label: '<script>alert("l")</script>', value: '"><img src=x onerror=alert(2)>' }],
+            resumeLabel: "<b>cv</b>",
+            screenshotPath: '..\\..\\x"><script>alert(3)</script>.png',
+            outcome: "<i>done</i>",
+            detail: "<u>detail</u>",
+          },
+          error: "<s>err</s>",
+        },
+      ],
+    });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).not.toContain("<script>alert");
+    expect(html).not.toContain("<img src=x");
+    expect(html).not.toContain("<b>cv</b>");
+    expect(html).not.toContain("<i>done</i>");
+    expect(html).not.toContain("<u>detail</u>");
+    expect(html).not.toContain("<s>err</s>");
+    expect(html).not.toContain('href="javascript:');
+    expect(html).toContain("&lt;script&gt;alert(&quot;l&quot;)&lt;/script&gt;");
+    expect(html).not.toContain("<img src=\"/screenshots/");
+  });
+
+  test("a job with a payload that is not JSON still renders", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, { state: "practiced" });
+    repo.recordApplication({ jobId: job.id, channel: "form", target: FORM_TARGET, status: "practiced", payloadJson: "oops", error: null });
+    expect((await req(app, `/jobs/${job.id}`)).status).toBe(200);
+  });
+});
+
+describe("form channel: hand-off (needs_user)", () => {
+  const filled = {
+    status: "failed" as const,
+    payload: {
+      url: FORM_URL,
+      fills: [
+        { label: "Full name", value: "Test User" },
+        { label: "Phone", value: "123" },
+      ],
+      resumeLabel: "General",
+      screenshotPath: "C:\\data\\screenshots\\1-1.png",
+      outcome: "validation_error",
+    },
+  };
+
+  test("shows why, the link, the prepared answers in a pre, and the Mark as done button", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "needs_user",
+      reason: "form: validation_error",
+      apps: [filled],
+    });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain("needs_user");
+    expect(html).toContain("validation_error");
+    // Plain-language explanation next to the code.
+    expect(html).toMatch(/site (showed|reported|rejected)[^<]*(error|problem)/i);
+    expect(html).toContain(`<a href="${FORM_URL}" rel="noopener noreferrer" target="_blank">`);
+    expect(html).toMatch(/<pre[^>]*>[^<]*Full name: Test User\nPhone: 123[^<]*<\/pre>/);
+    expect(html).toContain(`<form method="post" action="/jobs/${job.id}/done">`);
+    expect(html).toContain("Mark as done");
+  });
+
+  test("explains a blocker that left no application row, and still offers the link and Mark as done", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, { state: "needs_user", reason: "form: captcha" });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toMatch(/captcha/i);
+    expect(html).toMatch(/never solves|does not solve|can't solve|cannot solve/i);
+    expect(html).toContain(`href="${FORM_URL}"`);
+    expect(html).toContain(`/jobs/${job.id}/done`);
+  });
+
+  test("prepared answers come from the latest form application, and hostile labels are escaped", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "needs_user",
+      reason: "form: validation_error",
+      apps: [
+        { status: "failed", payload: { url: FORM_URL, fills: [{ label: "Old label", value: "old value" }], outcome: "validation_error" } },
+        {
+          status: "failed",
+          payload: {
+            url: FORM_URL,
+            fills: [{ label: '<img src=x onerror=alert(1)>', value: '</pre><script>alert(2)</script>' }],
+            outcome: "validation_error",
+          },
+        },
+      ],
+    });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    const pre = /<pre class="answers">([\s\S]*?)<\/pre>/.exec(html)?.[1] ?? "";
+    expect(pre).toContain("&lt;img src=x onerror=alert(1)&gt;: &lt;/pre&gt;&lt;script&gt;alert(2)&lt;/script&gt;");
+    expect(pre).not.toContain("Old label");
+    expect(html).not.toContain("<script>alert(2)");
+    expect(html).not.toContain("<img src=x onerror");
+  });
+
+  test("never shows a password, even when one is in the stored answers", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "needs_user",
+      reason: "form: validation_error",
+      apps: [
+        {
+          status: "failed",
+          payload: {
+            url: FORM_URL,
+            fills: [
+              { label: "Full name", value: "Test User" },
+              { label: "Password", value: "hunter2-secret" },
+              { label: "Confirm password", value: "hunter2-secret" },
+            ],
+            outcome: "validation_error",
+          },
+        },
+      ],
+    });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain("Full name: Test User");
+    expect(html).not.toContain("hunter2-secret");
+  });
+
+  test("an apply link that is not http(s) is shown as text, not a link", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, { state: "needs_user", reason: "form: captcha", applyUrls: ["javascript:alert(1)"] });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).not.toContain('href="javascript:');
+  });
+
+  test("a job that is not needs_user shows no Mark as done button", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, { state: "practiced" });
+    expect(await (await req(app, `/jobs/${job.id}`)).text()).not.toContain("/done");
+  });
+});
+
+describe("form channel: mark as done", () => {
+  test("POST /jobs/:id/done sends the job to sent/done_by_user and records a form application", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, { state: "needs_user", reason: "form: captcha" });
+    const res = await post(app, `/jobs/${job.id}/done`, {});
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(`/jobs/${job.id}`);
+
+    expect(repo.get(job.id)).toMatchObject({
+      state: "sent",
+      reason: "done_by_user",
+      pendingQuestion: null,
+      pendingData: null,
+    });
+    const rows = repo.applicationsFor(job.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ channel: "form", status: "sent", target: FORM_TARGET, error: null });
+    expect(JSON.parse(rows[0]?.payloadJson ?? "")).toEqual({ markedByUser: true });
+
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain("done_by_user");
+    expect(html).not.toContain(`/jobs/${job.id}/done`);
+  });
+
+  test("a hand-marked application does not use up the daily form cap, but later duplicates are still caught", async () => {
+    const { app, deps, repo } = setup({ settings: { practiceMode: false } });
+    const job = formJob(repo, { state: "needs_user", reason: "form: captcha" });
+    await post(app, `/jobs/${job.id}/done`, {});
+    expect(repo.countSentToday("form", new Date())).toBe(0);
+    expect(repo.hasApplication(makeDedupKey("Acme", "React Developer"), "form", FORM_TARGET, false)).toBe(true);
+
+    // Same company and role pasted again: dropped as a duplicate, without opening a browser.
+    const opened = vi.fn(async () => {
+      throw new Error("no browser in web tests");
+    });
+    const created = await post(createApp({ ...deps, openPage: opened }), "/jobs", { text: `${POST} (again)` });
+    const id = Number((created.headers.get("location") ?? "").split("/").pop());
+    expect(repo.get(id)).toMatchObject({ state: "dropped", reason: "duplicate" });
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  test("marking done twice, or on a job that is not needs_user, is a 400 and changes nothing", async () => {
+    const { app, repo } = setup();
+    const practised = formJob(repo, { state: "practiced" });
+    const res = await post(app, `/jobs/${practised.id}/done`, {});
+    expect(res.status).toBe(400);
+    expect(repo.get(practised.id)?.state).toBe("practiced");
+    expect(repo.applicationsFor(practised.id)).toHaveLength(0);
+
+    const waiting = formJob(repo, { state: "needs_user", reason: "form: captcha" });
+    expect((await post(app, `/jobs/${waiting.id}/done`, {})).status).toBe(302);
+    expect((await post(app, `/jobs/${waiting.id}/done`, {})).status).toBe(400);
+    expect(repo.applicationsFor(waiting.id)).toHaveLength(1);
+  });
+
+  test("an unknown job is 404, and a foreign Origin is refused", async () => {
+    const { app, repo } = setup();
+    expect((await post(app, "/jobs/999/done", {})).status).toBe(404);
+    expect((await post(app, "/jobs/abc/done", {})).status).toBe(404);
+    const job = formJob(repo, { state: "needs_user", reason: "form: captcha" });
+    const res = await post(app, `/jobs/${job.id}/done`, {}, { origin: "http://evil.example.com" });
+    expect(res.status).toBe(403);
+    expect(repo.get(job.id)?.state).toBe("needs_user");
+  });
+});
+
+describe("form channel: retry the form once", () => {
+  const unconfirmed: FormAppSeed = {
+    status: "failed",
+    payload: { url: FORM_URL, fills: [], outcome: "unconfirmed" },
+    error: "No confirmation",
+  };
+  const memo = {
+    kind: "channels",
+    channels: { form: { state: "failed", reason: "unconfirmed_submit" } },
+    formRetries: 0,
+  };
+
+  function noBrowser() {
+    return vi.fn(async () => {
+      throw new Error("no browser in web tests");
+    });
+  }
+
+  test("an unconfirmed submit offers Retry form once, which runs only the form channel", async () => {
+    const { deps, repo, sender } = setup({ settings: { practiceMode: false } });
+    const opened = noBrowser();
+    const app = createApp({ ...deps, openPage: opened });
+    const job = formJob(repo, { state: "failed", reason: "form: unconfirmed_submit", apps: [unconfirmed], pendingData: memo });
+
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain(`<form method="post" action="/jobs/${job.id}/retry-form">`);
+    expect(html).toContain("Retry form once");
+
+    const res = await post(app, `/jobs/${job.id}/retry-form`, {});
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(`/jobs/${job.id}`);
+    expect(opened).toHaveBeenCalledTimes(1);
+    // The email channel is not touched, although the post has a contact address.
+    expect(sender.sent).toHaveLength(0);
+    expect(repo.applicationsFor(job.id).filter((a) => a.channel === "email")).toHaveLength(0);
+    expect(repo.get(job.id)).toMatchObject({ state: "failed", reason: "form: browser_unavailable" });
+  });
+
+  test("the button is gone, and the route refuses, after the one retry was used", async () => {
+    const { deps, repo } = setup({ settings: { practiceMode: false } });
+    const opened = noBrowser();
+    const app = createApp({ ...deps, openPage: opened });
+    const job = formJob(repo, {
+      state: "failed",
+      reason: "form: unconfirmed_submit",
+      apps: [unconfirmed, unconfirmed],
+      pendingData: { ...memo, formRetries: 1 },
+    });
+
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).not.toContain("retry-form");
+    expect(html).not.toContain("Retry form once");
+
+    const res = await post(app, `/jobs/${job.id}/retry-form`, {});
+    expect(res.status).toBe(400);
+    expect(opened).not.toHaveBeenCalled();
+    expect(repo.applicationsFor(job.id)).toHaveLength(2);
+  });
+
+  test("the limit comes from the applications table, so a lost pending memo does not reset it", async () => {
+    const { deps, repo } = setup({ settings: { practiceMode: false } });
+    const opened = noBrowser();
+    const app = createApp({ ...deps, openPage: opened });
+    const job = formJob(repo, { state: "failed", reason: "Unexpected error (TypeError). Check the server log.", apps: [unconfirmed, unconfirmed] });
+    expect(repo.get(job.id)?.pendingData).toBeNull();
+    expect(await (await req(app, `/jobs/${job.id}`)).text()).not.toContain("retry-form");
+    expect((await post(app, `/jobs/${job.id}/retry-form`, {})).status).toBe(400);
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  test("other failures and other states have no Retry form once", async () => {
+    const { app, repo } = setup();
+    const formError = formJob(repo, {
+      state: "failed",
+      reason: "form: form_error",
+      apps: [{ status: "failed", payload: { url: FORM_URL, fills: [], outcome: "error" } }],
+    });
+    const waiting = formJob(repo, { state: "needs_user", reason: "form: captcha" });
+    const practised = formJob(repo, { state: "practiced", apps: [{ status: "practiced", payload: { url: FORM_URL, fills: [], outcome: "practiced" } }] });
+    for (const job of [formError, waiting, practised]) {
+      expect(await (await req(app, `/jobs/${job.id}`)).text()).not.toContain("retry-form");
+      expect((await post(app, `/jobs/${job.id}/retry-form`, {})).status).toBe(400);
+    }
+    expect((await post(app, "/jobs/999/retry-form", {})).status).toBe(404);
+  });
+
+  test("the general Retry button stays separate from Retry form once", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, { state: "failed", reason: "form: unconfirmed_submit", apps: [unconfirmed], pendingData: memo });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain(`action="/jobs/${job.id}/retry-form"`);
+    expect(html).toContain(`action="/jobs/${job.id}/retry"`);
+  });
+});
+
 describe("runDailySweep", () => {
   test("runDailySweep retries daily_cap jobs", async () => {
     const { deps, repo, sender } = setup({ settings: { practiceMode: false, dailyCaps: { ...DEFAULT_SETTINGS.dailyCaps, email: 0 } } });
@@ -830,7 +1297,7 @@ describe("security", () => {
 
   test("state-changing routes are POST only", async () => {
     const { app } = setup();
-    for (const url of ["/resumes", "/resumes/x/delete", "/jobs/1/answer", "/jobs/1/retry"]) {
+    for (const url of ["/resumes", "/resumes/x/delete", "/jobs/1/answer", "/jobs/1/retry", "/jobs/1/done", "/jobs/1/retry-form"]) {
       const res = await req(app, url);
       expect(res.status).toBe(404);
     }

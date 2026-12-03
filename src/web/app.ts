@@ -5,14 +5,17 @@ import { bodyLimit } from "hono/body-limit";
 import { TriageSchema, type Triage } from "../ai/types.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../config/secrets.js";
 import { saveSettings } from "../config/settings.js";
-import type { JobRow } from "../db/jobs.js";
-import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../intake/intake.js";
+import type { ApplicationRow, JobRow } from "../db/jobs.js";
+import { IntakeError, isLinkedIn, normaliseIntake, type FetchFn, type JobInput } from "../intake/intake.js";
+import { formRetriesAfterUnconfirmed, formTarget } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
   answerQuestion,
+  canRetryFormOnce,
   RetryError,
   pendingKindOf,
   processJob,
+  retryFormOnce,
   retryJob,
   retryKind,
   type PipelineDeps,
@@ -73,6 +76,49 @@ function summarise(job: JobRow): JobSummary {
 
 function parseId(raw: string): number | null {
   return /^\d{1,12}$/.test(raw) ? Number(raw) : null;
+}
+
+/** The apply link the form channel uses: the first http(s) link that is not LinkedIn. */
+function applyUrlOf(triage: Triage | null): URL | null {
+  for (const raw of triage?.applyUrls ?? []) {
+    try {
+      const url = new URL(raw.trim());
+      if ((url.protocol === "http:" || url.protocol === "https:") && !isLinkedIn(url)) return url;
+    } catch {
+      // Not a URL; try the next link.
+    }
+  }
+  return null;
+}
+
+/**
+ * The user may record a form application as done by hand when the tool handed it over, or when a
+ * submit was unconfirmed and they checked the site themselves (D4).
+ */
+function canMarkDone(job: JobRow, applications: ApplicationRow[]): boolean {
+  if (job.state === "needs_user") return true;
+  return job.state === "failed" && formRetriesAfterUnconfirmed(applications) !== null;
+}
+
+// Screenshots are written by the form channel as <jobId>-<n>.png, plus <jobId>-<n>-after.png.
+const SCREENSHOT_NAME = /^\d+-\d+(-after)?\.png$/;
+
+/** The bytes of a screenshot inside `dir`, or null. Links that lead outside `dir` are not followed. */
+function readScreenshot(dir: string, name: string): Buffer | null {
+  if (!SCREENSHOT_NAME.test(name)) return null;
+  try {
+    const root = fs.realpathSync(dir);
+    const real = fs.realpathSync(path.join(root, name));
+    const rel = path.relative(root, real);
+    if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel) || !SCREENSHOT_NAME.test(path.basename(real))) {
+      return null;
+    }
+    if (!fs.statSync(real).isFile()) return null;
+    return fs.readFileSync(real);
+  } catch {
+    // A missing or unreadable file is a plain 404 for the browser.
+    return null;
+  }
 }
 
 /** Re-runs jobs that were parked by the daily cap. The pipeline re-checks the cap itself. */
@@ -159,14 +205,19 @@ export function createApp(deps: AppDeps): Hono {
   }
 
   function jobPage(c: Context, job: JobRow, opts: { error?: string; status?: 200 | 400 } = {}) {
+    const triage = readTriage(job);
+    const applications = deps.repo.applicationsFor(job.id);
     return c.html(
       renderJob({
         job,
-        triage: readTriage(job),
-        applications: deps.repo.applicationsFor(job.id),
+        triage,
+        applications,
         noResumeQuestion: NO_RESUME_QUESTION,
         pendingKind: pendingKindOf(job),
         retryAction: retryKind(job, deps.getSettings().practiceMode),
+        applyLink: applyUrlOf(triage)?.href ?? null,
+        canRetryForm: canRetryFormOnce(job, applications),
+        canMarkDone: canMarkDone(job, applications),
         ...(opts.error !== undefined ? { error: opts.error } : {}),
       }),
       opts.status ?? 200,
@@ -291,6 +342,52 @@ export function createApp(deps: AppDeps): Hono {
     if (retryKind(job, deps.getSettings().practiceMode) === null) return jobPage(c, job, { error: "This job cannot be retried.", status: 400 });
     try {
       await retryJob(job.id, deps);
+    } catch (err) {
+      if (!(err instanceof RetryError)) throw err;
+      return jobPage(c, job, { error: err.message, status: 400 });
+    }
+    return c.redirect(`/jobs/${job.id}`);
+  });
+
+  // Only the job pages link here, and only for files the form channel wrote.
+  app.get("/screenshots/:file", (c) => {
+    const bytes = readScreenshot(deps.paths.screenshotsDir, c.req.param("file"));
+    if (bytes === null) return c.text("Screenshot not found.", 404);
+    c.header("Content-Type", "image/png");
+    c.header("Cache-Control", "no-store");
+    return c.body(new Uint8Array(bytes));
+  });
+
+  app.post("/jobs/:id/done", (c) => {
+    const id = parseId(c.req.param("id"));
+    const job = id === null ? null : deps.repo.get(id);
+    if (!job) return c.text("Job not found.", 404);
+    if (!canMarkDone(job, deps.repo.applicationsFor(job.id))) {
+      return jobPage(c, job, { error: "This job is not waiting for you.", status: 400 });
+    }
+    // Recorded as sent so dedup sees it; countSentToday leaves it out of the daily cap because of markedByUser.
+    const link = applyUrlOf(readTriage(job));
+    deps.repo.recordApplication({
+      jobId: job.id,
+      channel: "form",
+      target: link ? formTarget(link) : "manual",
+      status: "sent",
+      payloadJson: JSON.stringify({ markedByUser: true }),
+      error: null,
+    });
+    deps.repo.update(job.id, { state: "sent", reason: "done_by_user", pendingQuestion: null, pendingData: null });
+    return c.redirect(`/jobs/${job.id}`);
+  });
+
+  app.post("/jobs/:id/retry-form", async (c) => {
+    const id = parseId(c.req.param("id"));
+    const job = id === null ? null : deps.repo.get(id);
+    if (!job) return c.text("Job not found.", 404);
+    if (!canRetryFormOnce(job, deps.repo.applicationsFor(job.id))) {
+      return jobPage(c, job, { error: "The form can't be retried: it did not end unconfirmed, or its one retry is used.", status: 400 });
+    }
+    try {
+      await retryFormOnce(job.id, deps);
     } catch (err) {
       if (!(err instanceof RetryError)) throw err;
       return jobPage(c, job, { error: err.message, status: 400 });
