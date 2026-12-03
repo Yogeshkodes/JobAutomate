@@ -188,6 +188,19 @@ describe("ensureSignedIn", () => {
       expectNoLeak(SAVED_PASSWORD, result);
     });
 
+    it("follows the sign-in link from a one-password sign-up page instead of typing the saved login into it", async () => {
+      vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
+      const blocker = await blockerAt("/account-register-single-password.html");
+      expect(blocker.kind).toBe("register");
+
+      const result = await ensureSignedIn(page, blocker, deps());
+
+      expect(result).toEqual({ ok: true });
+      expect(postsTo("/account-register-single-password.html")).toHaveLength(0);
+      expect(postsTo("/account-login.html")).toHaveLength(1);
+      expectNoLeak(SAVED_PASSWORD, result);
+    });
+
     it("never logs in during practice mode", async () => {
       vault.set(HOST, "saved@example.com", SAVED_PASSWORD);
       const blocker = await blockerAt("/account-login.html");

@@ -204,7 +204,12 @@ async function run(page: Page, blocker: Blocker, ctx: Ctx): Promise<SignInResult
     ctx.failure = "login_failed";
     // A registration page, but this site already has an account: go to its sign-in page, unless
     // a sign-in form sits right next to the sign-up form.
-    const loginHere = (await findAuthForm(page, ctx, "login", { exact: true })) !== null;
+    // Many sign-up forms have a single password box, so on a registration page a one-password form
+    // only counts as a sign-in form when it is a second, separate form next to the sign-up form.
+    const passwordForms = await page.mainFrame().locator("form").filter({ has: page.locator('input[type="password"]:visible') }).count();
+    const loginHere =
+      (blocker.kind !== "register" || passwordForms >= 2) &&
+      (await findAuthForm(page, ctx, "login", { exact: true })) !== null;
     if ((scan.confirmPassword || blocker.kind === "register") && !loginHere) {
       if (!(await followLink(page, SIGN_IN_LINK, ctx))) return fail("login_failed");
       if (!onSite(page.url(), ctx)) return fail("cross_site_redirect");
