@@ -596,17 +596,38 @@ function ignoreClosedPage(): void {}
 
 const IP_LITERAL = /^\d{1,3}(\.\d{1,3}){3}$/;
 
+// Hiring platforms that host many employers as subdomains of one registrable domain. Two
+// employers' tenants must never count as the same site, so these need an exact host match.
+const MULTI_TENANT_DOMAINS = new Set([
+  "myworkdayjobs.com",
+  "myworkday.com",
+  "workday.com",
+  "greenhouse.io",
+  "lever.co",
+  "ashbyhq.com",
+  "smartrecruiters.com",
+  "icims.com",
+  "successfactors.com",
+  "successfactors.eu",
+  "taleo.net",
+  "oraclecloud.com",
+  "peoplestrong.com",
+]);
+
 /**
  * Whether two host names belong to the same site: equal, or the same registrable domain. IP
- * addresses have no registrable domain, so they only match themselves.
+ * addresses have no registrable domain, so they only match themselves, and tenants of a shared
+ * hiring platform only match their own exact host.
  */
-function sameSite(a: string, b: string): boolean {
+export function sameSite(a: string, b: string): boolean {
   const x = a.toLowerCase().replace(/\.$/, "");
   const y = b.toLowerCase().replace(/\.$/, "");
   if (x === y) return true;
   const isIp = (h: string): boolean => IP_LITERAL.test(h) || h.includes(":") || h.startsWith("[");
   if (isIp(x) || isIp(y)) return false;
-  return registrableDomain(x) === registrableDomain(y);
+  const domain = registrableDomain(x);
+  if (MULTI_TENANT_DOMAINS.has(domain)) return false;
+  return domain === registrableDomain(y);
 }
 
 /** Whether the address is an http(s) page on the site this sign-in is for. */
