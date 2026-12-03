@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Verify your email</title></head>
+<body>
+  <h1>Check your email</h1>
+  <p>We sent a verification code to your address. Enter it below.</p>
+  <form method="post" action="/account-verify.html" data-success="account-form.html">
+    <input name="otp_decoy" type="text" style="display:none" aria-label="One-time code backup">
+    <input type="hidden" name="verification_token" value="server-side-token">
+    <label for="code">Verification code</label>
+    <input id="code" name="code" type="text">
+    <button type="submit">Verify</button>
+  </form>
+</body>
+</html>
