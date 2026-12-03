@@ -79,6 +79,90 @@ describe("extractVerification: codes", () => {
     expect(extractVerification({ subject: "", text, html: null }, "acme.com")).toBeNull();
   });
 
+  test("finds a code that comes before the keyword on the same line", () => {
+    expect(extractVerification({ subject: "", text: "482913 is your verification code", html: null }, "acme.com")).toEqual({
+      code: "482913",
+    });
+  });
+
+  test("a code may follow its keyword on the next line, but not precede it across a line break", () => {
+    expect(extractVerification({ subject: "", text: "Enter your code:\n\n77889", html: null }, "acme.com")).toEqual({
+      code: "77889",
+    });
+    expect(extractVerification({ subject: "", text: "55443 shipped\nthe verification step", html: null }, "acme.com")).toBeNull();
+  });
+
+  test("accepts the keywords passcode, PIN and one-time", () => {
+    expect(extractVerification({ subject: "", text: "Your passcode: 9921", html: null }, "acme.com")).toEqual({ code: "9921" });
+    expect(extractVerification({ subject: "", text: "PIN: 4821", html: null }, "acme.com")).toEqual({ code: "4821" });
+    expect(extractVerification({ subject: "", text: "Your one-time 773310", html: null }, "acme.com")).toEqual({ code: "773310" });
+  });
+
+  test("does not take 'shipping' or 'spinning' as the PIN keyword", () => {
+    expect(extractVerification({ subject: "", text: "Free shipping 123456 today", html: null }, "acme.com")).toBeNull();
+  });
+
+  test("returns a 'code is' number", () => {
+    expect(extractVerification({ subject: "", text: "Your code is 482913", html: null }, "acme.com")).toEqual({ code: "482913" });
+  });
+
+  test("a year-like number is still a code when nothing marks it as a date", () => {
+    expect(extractVerification({ subject: "", text: "Your code is 2024", html: null }, "acme.com")).toEqual({ code: "2024" });
+  });
+
+  test("a postal code is not a verification code", () => {
+    expect(extractVerification({ subject: "", text: "postal code 94105", html: null }, "acme.com")).toBeNull();
+    expect(extractVerification({ subject: "", text: "Please verify. ZIP code: 94105", html: null }, "acme.com")).toBeNull();
+    expect(extractVerification({ subject: "", text: "Verify your address. Zip 94105", html: null }, "acme.com")).toBeNull();
+    expect(extractVerification({ subject: "", text: "Verify your address. Postcode 90210", html: null }, "acme.com")).toBeNull();
+  });
+
+  test("an Indian PIN code is a postal code, but a PIN is a code", () => {
+    expect(extractVerification({ subject: "", text: "PIN code 411001", html: null }, "acme.com")).toBeNull();
+    expect(extractVerification({ subject: "", text: "Pune, pincode: 411001. Verify now.", html: null }, "acme.com")).toBeNull();
+    expect(extractVerification({ subject: "", text: "Your PIN code is 411001", html: null }, "acme.com")).toBeNull();
+    expect(extractVerification({ subject: "", text: "PIN: 4821", html: null }, "acme.com")).toEqual({ code: "4821" });
+  });
+
+  test("a postal label does not stop a real code in the same mail", () => {
+    const text = "Ship to postal code 94105.\nYour verification code is 118822.";
+    expect(extractVerification({ subject: "", text, html: null }, "acme.com")).toEqual({ code: "118822" });
+  });
+
+  test("copyright and date years are not codes", () => {
+    for (const text of [
+      "Verify your email.\n© 2026 Acme Inc.",
+      "Verify your email.\n(c) 2026 Acme Inc.",
+      "Verify your email.\nCopyright 2026 Acme",
+      "Please verify by 2026-12-04",
+      "Please verify by 2026/12/04",
+      "Please verify on Dec 4, 2026",
+      "Please verify in December 2026",
+      "Please verify before 4 December 2026",
+      "Verify your email. 2026 Acme Inc. All rights reserved.",
+      "Verify your email. 2025-2026",
+    ]) {
+      expect(extractVerification({ subject: "", text, html: null }, "acme.com")).toBeNull();
+    }
+  });
+
+  test("a copyright year in HTML is not a code either", () => {
+    const html = "<p>Please verify your email.</p><p>&copy; 2026 Acme Inc.</p>";
+    expect(extractVerification({ subject: "", text: "", html }, "acme.com")).toBeNull();
+  });
+
+  test("a link-only mail with a copyright footer returns the link", () => {
+    const text = "Please verify your email: https://careers.acme.com/verify?t=abc\n\n© 2026 Acme Inc. All rights reserved.";
+    expect(extractVerification({ subject: "", text, html: null }, "careers.acme.com")).toEqual({
+      link: "https://careers.acme.com/verify?t=abc",
+    });
+  });
+
+  test("a mail with a keyword-anchored code and a link returns the code", () => {
+    const text = "Your verification code is 482913 or open https://acme.com/verify?t=abc";
+    expect(extractVerification({ subject: "", text, html: null }, "acme.com")).toEqual({ code: "482913" });
+  });
+
   test("returns null for an unrelated mail", () => {
     expect(extractVerification({ subject: "Newsletter", text: "Jobs for you", html: "<p>Jobs</p>" }, "acme.com")).toBeNull();
   });
@@ -148,6 +232,21 @@ describe("extractVerification: links", () => {
     });
   });
 
+  test("accepts extra link domains and their subdomains, but not lookalikes of them", () => {
+    const ats = ["myworkday.com", "workday.com"];
+    const ok = (url: string) => extractVerification({ subject: "", text: text(url), html: null }, "acme.com", ats);
+    expect(ok("https://wd5.myworkday.com/acme/activate?t=1")).toEqual({ link: "https://wd5.myworkday.com/acme/activate?t=1" });
+    expect(ok("https://workday.com/verify")).toEqual({ link: "https://workday.com/verify" });
+    for (const url of [
+      "https://myworkday.com.evil.io/verify",
+      "https://evil-myworkday.com/verify",
+      "https://myworkday.co/verify",
+      "https://greenhouse.io/verify",
+    ]) {
+      expect(ok(url)).toBeNull();
+    }
+  });
+
   test("strips trailing punctuation from a link in prose", () => {
     expect(
       extractVerification({ subject: "", text: "Open https://acme.com/verify/abc123.", html: null }, "acme.com"),
@@ -169,13 +268,13 @@ describe("waitForVerification", () => {
     };
   }
 
-  test("returns as soon as a matching mail appears and passes the registrable domain", async () => {
+  test("returns as soon as a matching mail appears", async () => {
     const c = clock();
-    const calls: { since: Date; domain: string }[] = [];
+    const calls: Date[] = [];
     let n = 0;
     const source: MailSource = {
-      async fetchSince(s, domain) {
-        calls.push({ since: s, domain });
+      async fetchSince(s) {
+        calls.push(s);
         n += 1;
         return n < 3
           ? []
@@ -186,7 +285,7 @@ describe("waitForVerification", () => {
     expect(result).toEqual({ code: "135790" });
     expect(n).toBe(3);
     expect(c.now()).toBe(20_000); // two default 10 s polls
-    expect(calls[0]).toEqual({ since, domain: "acme.com" });
+    expect(calls[0]).toEqual(since);
   });
 
   test("ignores mails dated before since", async () => {
@@ -232,6 +331,116 @@ describe("waitForVerification", () => {
     expect(await waitForVerification(source, "acme.com", since, { now: c.now, sleep: c.sleep })).toEqual({
       code: "222222",
     });
+  });
+
+  const sourceOf = (...mails: Mail[]): MailSource => ({ fetchSince: async () => mails });
+  const run = (siteHost: string, ...mails: Mail[]) =>
+    waitForVerification(sourceOf(...mails), siteHost, since, { now: () => 0, sleep: async () => {}, timeoutMs: 0 });
+  const fresh = new Date("2026-12-04T10:05:00Z");
+
+  test("accepts mail from the site's domain, a subdomain, and with a display name", async () => {
+    for (const from of ["no-reply@acme.com", "no-reply@mail.acme.com", "Acme Jobs <no-reply@ACME.com>", '"Acme, Inc" <x@acme.com>']) {
+      expect(await run("careers.acme.com", mail({ from, text: "Your code is 482913", date: fresh }))).toEqual({ code: "482913" });
+    }
+  });
+
+  test("rejects a lookalike sender domain", async () => {
+    for (const from of [
+      "x@acme.com.evil.io",
+      "x@evil-acme.com",
+      "x@notacme.com",
+      "x@acme.co",
+      "evil@evil.io",
+      "not an address",
+      "",
+    ]) {
+      const result = await run("acme.com", mail({ from, text: "Your code is 482913", date: fresh }));
+      expect(result, from).toBeNull();
+    }
+  });
+
+  test("ignores the display name when judging the sender", async () => {
+    for (const from of ['"careers.acme.com" <x@evil.io>', '"x@acme.com" <x@evil.io>', "Acme <acme.com@evil.io>"]) {
+      expect(await run("careers.acme.com", mail({ from, text: "Your code is 482913", date: fresh })), from).toBeNull();
+    }
+  });
+
+  test("skips an untrusted mail and uses an older trusted one", async () => {
+    const result = await run(
+      "acme.com",
+      mail({ from: "x@evil.io", text: "Your code is 111111", date: new Date("2026-12-04T10:09:00Z") }),
+      mail({ from: "no-reply@acme.com", text: "Your code is 222222", date: new Date("2026-12-04T10:01:00Z") }),
+    );
+    expect(result).toEqual({ code: "222222" });
+  });
+
+  test.each([
+    "no-reply@myworkday.com",
+    "Workday <noreply@wd5.myworkday.com>",
+    "x@workday.com",
+    "x@greenhouse.io",
+    "x@us.greenhouse-mail.io",
+    "x@lever.co",
+    "x@hire.lever.co",
+    "x@ashbyhq.com",
+    "x@smartrecruiters.com",
+    "x@icims.com",
+    "x@successfactors.com",
+    "x@successfactors.eu",
+    "x@sap.com",
+    "x@taleo.net",
+    "x@oraclecloud.com",
+    "x@peoplestrong.com",
+  ])("accepts a code from the ATS sender %s", async (from) => {
+    expect(await run("careers.acme.com", mail({ from, text: "Your verification code is 482913", date: fresh }))).toEqual({
+      code: "482913",
+    });
+  });
+
+  test.each([
+    "x@myworkday.com.evil.io",
+    "x@evil-myworkday.com",
+    "x@myworkday.co",
+    "x@greenhouse.io.evil.io",
+    "x@lever.com",
+    "x@sap.com.evil.io",
+  ])("rejects a code from the ATS lookalike %s", async (from) => {
+    expect(await run("careers.acme.com", mail({ from, text: "Your verification code is 482913", date: fresh }))).toBeNull();
+  });
+
+  test("accepts an ATS-sent link on the ATS domain group, and on the site's own domain", async () => {
+    const onAts = mail({
+      from: "noreply@myworkday.com",
+      text: "Verify: https://wd5.workday.com/acme/activate?t=1",
+      date: fresh,
+    });
+    expect(await run("careers.acme.com", onAts)).toEqual({ link: "https://wd5.workday.com/acme/activate?t=1" });
+    const onSite = mail({ from: "noreply@greenhouse.io", text: "Confirm: https://careers.acme.com/confirm/abc", date: fresh });
+    expect(await run("careers.acme.com", onSite)).toEqual({ link: "https://careers.acme.com/confirm/abc" });
+  });
+
+  test("rejects an ATS-sent link to an unrelated domain or another ATS's domain", async () => {
+    for (const url of [
+      "https://evil.io/verify?t=1",
+      "https://myworkday.com.evil.io/verify",
+      "https://boards.greenhouse.io/verify?t=1",
+    ]) {
+      const m = mail({ from: "noreply@myworkday.com", text: "Verify: " + url, date: fresh });
+      expect(await run("careers.acme.com", m), url).toBeNull();
+    }
+  });
+
+  test("a site-sent mail may not link to an ATS domain", async () => {
+    const m = mail({ from: "no-reply@acme.com", text: "Verify: https://wd5.myworkday.com/verify?t=1", date: fresh });
+    expect(await run("careers.acme.com", m)).toBeNull();
+  });
+
+  test("a link-only mail with a copyright footer returns the link through the whole flow", async () => {
+    const m = mail({
+      text: "Verify your email: https://careers.acme.com/verify?t=abc\n\n© 2026 Acme Inc.",
+      date: fresh,
+    });
+    expect(await run("careers.acme.com", m)).toEqual({ link: "https://careers.acme.com/verify?t=abc" });
   });
 
   test("times out with null after the configured time", async () => {
@@ -353,7 +562,7 @@ describe("createImapMailSource", () => {
 
   test("uses Gmail IMAP over TLS with the app password and no logging", async () => {
     const f = fake();
-    await createImapMailSource(secrets, f.factory).fetchSince(since, "acme.com");
+    await createImapMailSource(secrets, f.factory).fetchSince(since);
     expect(f.seen.options).toEqual({
       host: "imap.gmail.com",
       port: 993,
@@ -363,19 +572,19 @@ describe("createImapMailSource", () => {
     });
   });
 
-  test("opens INBOX read-only, searches by since and from, parses mail, then releases and logs out", async () => {
+  test("opens INBOX read-only, searches by since only, parses mail, then releases and logs out", async () => {
     const f = fake({
       messages: [raw(), raw({ subject: "Second", body: "Hello", date: "Fri, 04 Dec 2026 10:06:00 +0000" })],
     });
-    const mails = await createImapMailSource(secrets, f.factory).fetchSince(since, "acme.com");
+    const mails = await createImapMailSource(secrets, f.factory).fetchSince(since);
 
     expect(f.seen.lock).toEqual({ readOnly: true });
-    expect(f.seen.search).toEqual({ since, from: "acme.com" });
+    expect(f.seen.search).toEqual({ since });
     expect(f.seen.searchOpts).toEqual({ uid: true });
     expect(f.log).toEqual(["connect", "lock:INBOX", "search", "fetch:11", "fetch:12", "release", "logout"]);
     expect(mails).toHaveLength(2);
     expect(mails[0]).toMatchObject({
-      from: expect.stringContaining("no-reply@acme.com"),
+      from: "no-reply@acme.com",
       subject: "Verify your email",
       html: null,
       date: new Date("2026-12-04T10:05:00Z"),
@@ -385,7 +594,7 @@ describe("createImapMailSource", () => {
 
   test("returns an empty list without fetching when nothing matches", async () => {
     const f = fake({ uids: false });
-    expect(await createImapMailSource(secrets, f.factory).fetchSince(since, "acme.com")).toEqual([]);
+    expect(await createImapMailSource(secrets, f.factory).fetchSince(since)).toEqual([]);
     expect(f.log).toEqual(["connect", "lock:INBOX", "search", "release", "logout"]);
   });
 
@@ -394,7 +603,7 @@ describe("createImapMailSource", () => {
       "From: a@acme.com\r\nSubject: x\r\nContent-Type: text/plain\r\n\r\nverification code 1234\r\n",
     );
     const f = fake({ uids: [11], messages: [noDate] });
-    const [m] = await createImapMailSource(secrets, f.factory).fetchSince(since, "acme.com");
+    const [m] = await createImapMailSource(secrets, f.factory).fetchSince(since);
     expect(m?.date).toEqual(new Date("2026-12-04T10:05:01Z"));
   });
 
@@ -403,7 +612,7 @@ describe("createImapMailSource", () => {
     async (failAt) => {
       const f = fake({ failAt });
       const err = await createImapMailSource(secrets, f.factory)
-        .fetchSince(since, "acme.com")
+        .fetchSince(since)
         .catch((e: Error) => e);
       expect(err).toBeInstanceOf(Error);
       const message = (err as Error).message;
@@ -414,6 +623,33 @@ describe("createImapMailSource", () => {
       if (failAt !== "connect") expect(f.log).toContain("release");
     },
   );
+
+  test("reports only the sender's address, not a display name that imitates the site", async () => {
+    const spoof = Buffer.from(
+      'From: "careers.acme.com" <x@evil.io>\r\nSubject: x\r\nDate: Fri, 04 Dec 2026 10:05:00 +0000\r\nContent-Type: text/plain\r\n\r\nhi\r\n',
+    );
+    const f = fake({ uids: [11], messages: [spoof] });
+    const [m] = await createImapMailSource(secrets, f.factory).fetchSince(since);
+    expect(m?.from).toBe("x@evil.io");
+  });
+
+  test("fetches only the 50 newest messages", async () => {
+    const uids = Array.from({ length: 80 }, (_, i) => i + 1);
+    const fetched: string[] = [];
+    const f = fake({ uids });
+    const base = f.factory(undefined) as ImapClientLike;
+    const wrapped: ImapClientLike = {
+      ...base,
+      async fetchOne(uid, q, o) {
+        fetched.push(uid);
+        return base.fetchOne(uid, q, o);
+      },
+    };
+    await createImapMailSource(secrets, () => wrapped).fetchSince(since);
+    expect(fetched).toHaveLength(50);
+    expect(fetched[0]).toBe("31");
+    expect(fetched.at(-1)).toBe("80");
+  });
 
   test("builds a real source without connecting", () => {
     const source = createImapMailSource(secrets);

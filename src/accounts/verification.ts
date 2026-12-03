@@ -11,18 +11,46 @@ export type VerificationMail = {
 };
 
 export type MailSource = {
-  fetchSince(since: Date, fromDomain: string): Promise<VerificationMail[]>;
+  /** All INBOX mail received since `since` (newest 50 at most); the caller filters on the parsed sender. */
+  fetchSince(since: Date): Promise<VerificationMail[]>;
 };
 
 export type Verification = { code: string } | { link: string };
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_POLL_MS = 10_000;
-// Only the newest messages from a site matter; this also bounds the work per poll.
-const MAX_MESSAGES = 20;
+// The search is not limited by sender, so this bounds the work per poll.
+const MAX_MESSAGES = 50;
 const CODE_DISTANCE = 40;
 
-const KEYWORD = /code|otp|verification|verify|one[- ]time/gi;
+// Applicant tracking systems send verification mail from their own domains, not the employer's.
+// Each group is one product; a mail from a group may link to any domain of that same group.
+const ATS_DOMAIN_GROUPS: readonly (readonly string[])[] = [
+  ["myworkday.com", "workday.com"],
+  ["greenhouse.io", "greenhouse-mail.io"],
+  ["lever.co", "hire.lever.co"],
+  ["ashbyhq.com"],
+  ["smartrecruiters.com"],
+  ["icims.com"],
+  ["successfactors.com", "successfactors.eu", "sap.com"],
+  ["taleo.net", "oraclecloud.com"],
+  ["peoplestrong.com"],
+];
+
+const KEYWORD = /\b(?:otp|pin)\b|code|verification|verify|one[- ]time|passcode/gi;
+const MONTH =
+  String.raw`\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\.?`;
+// Numbers right after a postal-code label: "postal code 94105", "ZIP: 94105", "PIN code 411001".
+const POSTAL_LABEL = /(?:\b(?:postal|post|zip|pin)[\s-]*code|\b(?:postal|zip)\b)(?:\s+is)?[\s:#.-]*$/i;
+// Years in a copyright line or a date are not codes.
+const YEAR_BEFORE = new RegExp(
+  String.raw`(?:©|\(c\)|copyright|${MONTH}\s*(?:\d{1,2}(?:st|nd|rd|th)?\s*,?\s*)?|\d{1,2}[-/.]\s*)[\s:]*$`,
+  "i",
+);
+const YEAR_AFTER = new RegExp(
+  String.raw`^(?:[-/.]\d{1,2}\b|\s*[-–]\s*(?:19|20)\d{2}\b|\s+${MONTH}|[^\n]{0,60}?\ball rights reserved)`,
+  "i",
+);
 const DIGITS = /(?<![A-Za-z0-9])\d{4,8}(?![A-Za-z0-9])/g;
 const URL_PATTERN = /https:\/\/[^\s"'<>\\]+/gi;
 const LINK_PATH = /verify|confirm|activate/i;
@@ -48,11 +76,13 @@ export function registrableDomain(host: string): string {
 function decodeEntities(s: string): string {
   return s
     .replace(/&nbsp;/gi, " ")
+    .replace(/&copy;/gi, "©")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&#(\d+);/g, (_, n: string) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n: string) => String.fromCodePoint(parseInt(n, 16)))
     .replace(/&amp;/gi, "&");
 }
 
@@ -61,21 +91,48 @@ function htmlToText(html: string): string {
     html
       .replace(/<(style|script|head)\b[\s\S]*?<\/\1>/gi, " ")
       .replace(/<!--[\s\S]*?-->/g, " ")
+      .replace(/<\/?(?:p|div|br|tr|li|ul|ol|h[1-6]|table)\b[^>]*>/gi, "\n")
       .replace(/<[^>]*>/g, " "),
   );
 }
 
+type Keyword = { start: number; end: number; text: string };
+
+/** "postal code", "zip code", "PIN code" name an address field, not a verification code. */
+function isAddressKeyword(text: string, k: Keyword): boolean {
+  const word = k.text.toLowerCase();
+  if (word === "code") return /(?:postal|post|zip|pin)[\s-]*$/i.test(text.slice(Math.max(0, k.start - 8), k.start));
+  if (word === "pin") return /^[\s-]*code/i.test(text.slice(k.end, k.end + 8));
+  return false;
+}
+
+function isPostalOrYear(text: string, digits: string, start: number, end: number): boolean {
+  if (POSTAL_LABEL.test(text.slice(Math.max(0, start - 30), start))) return true;
+  if (!/^(?:19|20)\d{2}$/.test(digits)) return false;
+  return YEAR_BEFORE.test(text.slice(Math.max(0, start - 40), start)) || YEAR_AFTER.test(text.slice(end, end + 80));
+}
+
 function findCode(text: string): string | null {
   const readable = text.replace(URL_PATTERN, " ");
-  const keywords = [...readable.matchAll(KEYWORD)].map((m) => ({ start: m.index, end: m.index + m[0].length }));
+  const keywords: Keyword[] = [...readable.matchAll(KEYWORD)]
+    .map((m) => ({ start: m.index, end: m.index + m[0].length, text: m[0] }))
+    .filter((k) => !isAddressKeyword(readable, k));
   if (keywords.length === 0) return null;
 
   let best: { code: string; distance: number } | null = null;
   for (const m of readable.matchAll(DIGITS)) {
     const start = m.index;
     const end = start + m[0].length;
+    if (isPostalOrYear(readable, m[0], start, end)) continue;
     for (const k of keywords) {
-      const distance = k.end <= start ? start - k.end : k.start >= end ? k.start - end : 0;
+      let distance: number;
+      if (k.end <= start) {
+        distance = start - k.end; // keyword first: the code may sit on the next line
+      } else if (k.start >= end && !readable.slice(end, k.start).includes("\n")) {
+        distance = k.start - end; // keyword after the digits: same line only
+      } else {
+        continue;
+      }
       if (distance <= CODE_DISTANCE && (best === null || distance < best.distance)) {
         best = { code: m[0], distance };
       }
@@ -88,7 +145,11 @@ function linksIn(source: string): string[] {
   return [...decodeEntities(source).matchAll(URL_PATTERN)].map((m) => m[0].replace(/[.,;:!?)\]]+$/, ""));
 }
 
-function findLink(sources: string[], siteDomain: string): string | null {
+function isOnDomain(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function findLink(sources: string[], domains: string[]): string | null {
   for (const source of sources) {
     for (const candidate of linksIn(source)) {
       let url: URL;
@@ -98,8 +159,8 @@ function findLink(sources: string[], siteDomain: string): string | null {
         continue;
       }
       const host = url.hostname.toLowerCase();
-      const onSite = host === siteDomain || host.endsWith(`.${siteDomain}`);
-      if (url.protocol === "https:" && onSite && LINK_PATH.test(url.pathname + url.search)) {
+      const onAllowedDomain = domains.some((d) => isOnDomain(host, d));
+      if (url.protocol === "https:" && onAllowedDomain && LINK_PATH.test(url.pathname + url.search)) {
         return candidate;
       }
     }
@@ -107,9 +168,40 @@ function findLink(sources: string[], siteDomain: string): string | null {
   return null;
 }
 
+/**
+ * Domain of the address in a From value. Works on the address itself, so a display name such as
+ * "careers.acme.com" <x@evil.io> cannot pass for the site.
+ */
+function senderDomain(from: string): string | null {
+  const angle = /<([^<>]+)>\s*$/.exec(from);
+  const address = (angle?.[1] ?? from).trim();
+  const at = address.lastIndexOf("@");
+  if (at < 1) return null;
+  const domain = address
+    .slice(at + 1)
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, "");
+  return /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(domain) ? domain : null;
+}
+
+/**
+ * Extra link domains a mail from `from` may use besides the site's own: `[]` for the site itself,
+ * the sender's ATS domain group for an ATS, and `null` when the sender is not trusted at all.
+ */
+function trustedExtraLinkDomains(from: string, siteDomain: string): string[] | null {
+  const domain = senderDomain(from);
+  if (!domain) return null;
+  if (isOnDomain(domain, siteDomain)) return [];
+  const group = ATS_DOMAIN_GROUPS.find((g) => g.some((d) => isOnDomain(domain, d)));
+  return group ? [...group] : null;
+}
+
+/** Mail content only: sender trust is checked by `waitForVerification`, which passes the sender's ATS domains. */
 export function extractVerification(
   mail: { subject: string; text: string; html: string | null },
   siteHost: string,
+  extraLinkDomains: readonly string[] = [],
 ): Verification | null {
   const htmlText = mail.html ? htmlToText(mail.html) : "";
 
@@ -118,7 +210,7 @@ export function extractVerification(
     if (code) return { code };
   }
 
-  const link = findLink([mail.text, mail.html ?? ""], registrableDomain(siteHost));
+  const link = findLink([mail.text, mail.html ?? ""], [registrableDomain(siteHost), ...extraLinkDomains]);
   return link ? { link } : null;
 }
 
@@ -145,7 +237,7 @@ export async function waitForVerification(
   for (;;) {
     let mails: VerificationMail[];
     try {
-      mails = await source.fetchSince(since, domain);
+      mails = await source.fetchSince(since);
     } catch (e) {
       // Only our own messages are safe to pass on; anything else might quote mail content.
       if (e instanceof MailReadError) throw e;
@@ -156,7 +248,9 @@ export async function waitForVerification(
       .filter((m) => m.date.getTime() >= since.getTime())
       .sort((a, b) => b.date.getTime() - a.date.getTime());
     for (const m of fresh) {
-      const found = extractVerification(m, siteHost);
+      const extraLinkDomains = trustedExtraLinkDomains(m.from, domain);
+      if (extraLinkDomains === null) continue;
+      const found = extractVerification(m, siteHost, extraLinkDomains);
       if (found) return found;
     }
 
@@ -171,7 +265,7 @@ export type ImapClientLike = {
   on(event: "error", listener: (err: unknown) => void): unknown;
   connect(): Promise<unknown>;
   getMailboxLock(path: string, options: { readOnly: boolean }): Promise<{ release(): void }>;
-  search(query: { since: Date; from: string }, options: { uid: true }): Promise<number[] | false | undefined>;
+  search(query: { since: Date }, options: { uid: true }): Promise<number[] | false | undefined>;
   fetchOne(
     uid: string,
     query: { source: true; internalDate: true },
@@ -200,7 +294,7 @@ function errorCode(e: unknown): string {
 
 export function createImapMailSource(secrets: Secrets, createClient: ImapClientFactory = defaultFactory): MailSource {
   return {
-    async fetchSince(since, fromDomain) {
+    async fetchSince(since) {
       const client = createClient({
         host: "imap.gmail.com",
         port: 993,
@@ -215,17 +309,18 @@ export function createImapMailSource(secrets: Secrets, createClient: ImapClientF
         await client.connect();
         const lock = await client.getMailboxLock("INBOX", { readOnly: true });
         try {
-          const uids = await client.search({ since, from: fromDomain }, { uid: true });
+          const uids = await client.search({ since }, { uid: true });
           if (!uids || uids.length === 0) return [];
 
           const mails: VerificationMail[] = [];
-          for (const uid of uids.slice(-MAX_MESSAGES)) {
+          const newest = [...uids].sort((x, y) => x - y).slice(-MAX_MESSAGES);
+          for (const uid of newest) {
             const message = await client.fetchOne(String(uid), { source: true, internalDate: true }, { uid: true });
             if (!message || !message.source) continue;
             const parsed = await simpleParser(message.source);
             const internal = message.internalDate ? new Date(message.internalDate) : null;
             mails.push({
-              from: parsed.from?.text ?? "",
+              from: parsed.from?.value[0]?.address ?? "",
               subject: parsed.subject ?? "",
               text: parsed.text ?? "",
               html: typeof parsed.html === "string" ? parsed.html : null,
