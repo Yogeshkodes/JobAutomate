@@ -207,7 +207,7 @@ describe("JobRepo", () => {
     expect(repo.appliedElsewhere("acme|dev", other.id, true, "email")).toBe(false);
   });
 
-  test("unconfirmedFormElsewhere sees a possibly sent form of another job with the same key and target", () => {
+  test("unconfirmedFormElsewhere sees a possibly sent form of another job with the same key, at any target", () => {
     const { repo } = newRepo();
     const first = newJob(repo, "first");
     const second = newJob(repo, "second");
@@ -219,15 +219,31 @@ describe("JobRepo", () => {
     rec("failed", JSON.stringify({ outcome: "error" }));
     rec("failed", "not json at all");
     rec("failed", JSON.stringify({ outcome: "unconfirmed" }), "hr@acme.com", "email");
-    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/jobs/1", second.id)).toBe(false);
+    expect(repo.unconfirmedFormElsewhere("acme|dev", second.id)).toBe(false);
 
-    rec("failed", JSON.stringify({ outcome: "unconfirmed" }));
-    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/jobs/1", second.id)).toBe(true);
-    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://ACME.com/jobs/1", second.id)).toBe(true);
-    // Its own job keeps the one manual retry; other targets and keys are not blocked.
-    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/jobs/1", first.id)).toBe(false);
-    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/jobs/2", second.id)).toBe(false);
-    expect(repo.unconfirmedFormElsewhere("acme|qa", "https://acme.com/jobs/1", second.id)).toBe(false);
+    rec("failed", JSON.stringify({ outcome: "unconfirmed" }), "https://acme.com/jobs/1/apply");
+    expect(repo.unconfirmedFormElsewhere("acme|dev", second.id)).toBe(true);
+    // Its own job keeps the one manual retry; other keys are not blocked.
+    expect(repo.unconfirmedFormElsewhere("acme|dev", first.id)).toBe(false);
+    expect(repo.unconfirmedFormElsewhere("acme|qa", second.id)).toBe(false);
+  });
+
+  test("hasFormApplication keys on company and role only, not on the apply address", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo, "first");
+    repo.update(job.id, { dedupKey: "acme|dev" });
+    expect(repo.hasFormApplication("acme|dev", true)).toBe(false);
+    repo.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/jobs/1", status: "practiced", payloadJson: "{}", error: null });
+    expect(repo.hasFormApplication("acme|dev", true)).toBe(true);
+    expect(repo.hasFormApplication("acme|dev", false)).toBe(false);
+    repo.recordApplication({ jobId: job.id, channel: "form", target: "https://boards.example.com/acme/9", status: "sent", payloadJson: "{}", error: null });
+    expect(repo.hasFormApplication("acme|dev", false)).toBe(true);
+    expect(repo.hasFormApplication("acme|qa", true)).toBe(false);
+    // An email application is not a form application.
+    const other = newJob(repo, "other");
+    repo.update(other.id, { dedupKey: "globex|dev" });
+    repo.recordApplication({ jobId: other.id, channel: "email", target: "hr@globex.com", status: "sent", payloadJson: "{}", error: null });
+    expect(repo.hasFormApplication("globex|dev", true)).toBe(false);
   });
 
   test("a job can be moved to the needs_user state and read back", () => {
@@ -335,9 +351,9 @@ describe("write-ahead form rows (submitting)", () => {
     const a = formJob(repo);
     const b = formJob(repo);
     repo.recordApplication({ jobId: a.id, channel: "form", target: "https://acme.com/apply", status: "submitting", payloadJson: "{}", error: null });
-    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/apply", b.id)).toBe(true);
+    expect(repo.unconfirmedFormElsewhere("acme|dev", b.id)).toBe(true);
     // The job's own row is decided by its retry limit, not here.
-    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/apply", a.id)).toBe(false);
+    expect(repo.unconfirmedFormElsewhere("acme|dev", a.id)).toBe(false);
   });
 
   test("submittingApplications lists only rows left in the submitting state", () => {

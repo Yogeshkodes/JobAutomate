@@ -113,14 +113,14 @@ export async function applyViaForm(
   const target = formTarget(url);
   const dedupKey = job.dedupKey ?? dedupKeyFor(triage, job.sourceText);
 
-  // An unconfirmed submit from another job counts like a sent one: it may well have gone through.
+  // Dedup is company + role only (I3): the same role behind another apply link is the same
+  // application. An unconfirmed or unfinished submit from another job counts like a sent one: it
+  // may well have gone through. `target` is still stored, for the job page.
   if (
-    deps.repo.hasApplication(dedupKey, "form", target, settings.practiceMode) ||
-    deps.repo.unconfirmedFormElsewhere(dedupKey, target, job.id)
+    deps.repo.hasFormApplication(dedupKey, settings.practiceMode) ||
+    deps.repo.unconfirmedFormElsewhere(dedupKey, job.id)
   ) {
-    const own = deps.repo
-      .applicationsFor(job.id)
-      .filter((a) => a.channel === "form" && a.target.toLowerCase() === target);
+    const own = deps.repo.applicationsFor(job.id).filter((a) => a.channel === "form");
     if (own.some((a) => a.status === "sent")) return { state: "sent", reason: null };
     if (settings.practiceMode && own.some((a) => a.status === "practiced")) return { state: "practiced", reason: null };
     return { state: "skipped", reason: "duplicate" };

@@ -265,21 +265,37 @@ export class JobRepo {
   }
 
   /**
-   * True when another job with this dedup key has a form submit at this target that ended
-   * unconfirmed (status failed, payload outcome "unconfirmed") or never finished (status
-   * submitting): it may well have gone through, so it blocks the form like a sent one. The job itself is left out; its one manual retry is decided
-   * by the form channel from its own rows.
+   * True when any job with this dedup key has a sent form application, or a practiced one when
+   * `includePracticed` is set. The apply address is not part of the key: the same role posted with
+   * another link (company page vs. hiring platform) is the same application.
    */
-  unconfirmedFormElsewhere(dedupKey: string, target: string, excludeJobId: number): boolean {
+  hasFormApplication(dedupKey: string, includePracticed: boolean): boolean {
     const row = this.db
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
-         WHERE j.dedup_key = ? AND j.id != ? AND a.channel = 'form' AND lower(a.target) = lower(?)
+         WHERE j.dedup_key = ? AND a.channel = 'form' AND a.status IN (${countedStatuses(includePracticed)})
+         LIMIT 1`,
+      )
+      .get(dedupKey);
+    return row !== undefined;
+  }
+
+  /**
+   * True when another job with this dedup key has a form submit, at any apply address, that ended
+   * unconfirmed (status failed, payload outcome "unconfirmed") or never finished (status
+   * submitting): it may well have gone through, so it blocks the form like a sent one. The job
+   * itself is left out; its one manual retry is decided by the form channel from its own rows.
+   */
+  unconfirmedFormElsewhere(dedupKey: string, excludeJobId: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
+         WHERE j.dedup_key = ? AND j.id != ? AND a.channel = 'form'
          AND (a.status = 'submitting' OR (a.status = 'failed'
            AND CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json, '$.outcome') = 'unconfirmed' ELSE 0 END))
          LIMIT 1`,
       )
-      .get(dedupKey, excludeJobId, target);
+      .get(dedupKey, excludeJobId);
     return row !== undefined;
   }
 

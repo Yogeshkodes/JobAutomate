@@ -339,6 +339,20 @@ describe("form channel", () => {
       expect(t.pages.opened).toBe(1);
     });
 
+    test("a job already sent is not sent again through a different apply address (I3)", async () => {
+      const t = setup();
+      const triage = triageFor([server.url("/simple-form.html")]);
+      const job = await t.submit(triage);
+      expect(job.state).toBe("sent");
+
+      const again = await applyViaForm(t.repo.get(job.id) as JobRow, { ...triage, applyUrls: [server.url("/rich-form.html")] }, t.deps);
+      expect(again).toMatchObject({ state: "sent" });
+      expect(postsTo("/rich-form.html")).toHaveLength(0);
+      expect(t.pages.opened).toBe(1);
+      // The stored target is still the address that was used.
+      expect(t.formApps(job.id).map((a) => a.target)).toEqual([server.url("/simple-form.html").toLowerCase()]);
+    });
+
     test("a CAPTCHA page leaves the job to the user and fills nothing", async () => {
       const t = setup();
       const job = await t.submit(triageFor([server.url("/captcha-form.html")]));
@@ -626,6 +640,19 @@ describe("form channel", () => {
       t.settings.practiceMode = false;
       await retryFormOnce(first.id, t.deps);
       expect(postsTo("/no-confirmation.html")).toHaveLength(2);
+    });
+
+    test("an unconfirmed form blocks the same role at a different apply address (I3)", async () => {
+      const t = setup();
+      const first = await t.submit(triageFor([server.url("/no-confirmation.html")]));
+      expect(first.reason).toBe("form: unconfirmed_submit");
+      const opened = t.pages.opened;
+
+      const again = await t.submit(triageFor([server.url("/simple-form.html")]), "Acme is hiring: Software Engineer (new link).");
+      expect(again.state).toBe("dropped");
+      expect(again.reason).toContain("form: duplicate");
+      expect(postsTo("/simple-form.html")).toHaveLength(0);
+      expect(t.pages.opened).toBe(opened);
     });
 
     test("the general Retry after an email failure resends only the email, never the unconfirmed form", async () => {
