@@ -147,7 +147,7 @@ describe("sendToApp", () => {
   });
 
   it("drops a job path that is not a plain local path", async () => {
-    for (const path of ["https://evil.example/x", "//evil.example/x", "jobs/7", 7]) {
+    for (const path of ["https://evil.example/x", "//evil.example/x", "jobs/7", 7, "/logins", "/api/intake", "/jobs/7/done", "/jobs/abc"]) {
       const { fetchImpl } = fakeFetch(() => json(202, { jobId: 7, path }));
       const result = await sendToApp({ port: 4477, token: TOKEN, payload, fetchImpl });
       expect(result.ok).toBe(true);

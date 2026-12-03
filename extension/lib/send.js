@@ -109,7 +109,8 @@ export async function sendToApp({ port, token, payload, fetchImpl, timeoutMs = D
     const body = /** @type {{ jobId?: unknown, path?: unknown }} */ (await response.json());
     /** @type {SendResult} */
     const result = { ok: true };
-    if (typeof body.path === "string" && /^\/(?!\/)\S*$/.test(body.path)) result.jobPath = body.path;
+    // Only a job page may become the "Open job" link, never another local route such as /logins.
+    if (typeof body.path === "string" && /^\/jobs\/\d+$/.test(body.path)) result.jobPath = body.path;
     if (typeof body.jobId === "number" || typeof body.jobId === "string") result.jobId = body.jobId;
     return result;
   } catch {
