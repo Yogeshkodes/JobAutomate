@@ -1,0 +1,278 @@
+import fs from "node:fs";
+import path from "node:path";
+import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { TriageSchema, type Triage } from "../ai/types.js";
+import { loadSecrets, saveSecrets, type Secrets } from "../config/secrets.js";
+import { saveSettings } from "../config/settings.js";
+import type { JobRow } from "../db/jobs.js";
+import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../intake/intake.js";
+import {
+  NO_RESUME_QUESTION,
+  answerQuestion,
+  processJob,
+  retryJob,
+  type PipelineDeps,
+} from "../pipeline/processJob.js";
+import { addResume, loadProfile, resumePath, saveProfile } from "../profile/store.js";
+import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
+import { renderJob, renderJobs, renderSetup, type JobSummary } from "./views.js";
+
+export type AppDeps = PipelineDeps & {
+  fetchFn: FetchFn;
+  onSecretsChanged(s: Secrets): void;
+  /** Host header values the server answers to, e.g. "127.0.0.1:4477" and "localhost:4477". */
+  allowedHosts: string[];
+};
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+// A little above the file cap so multipart framing and the text fields still fit.
+const MAX_REQUEST_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024;
+
+const PDF_MIME = "application/pdf";
+const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+// Some browsers send no type, or a generic one, for a file they do not recognise; the extension still has to match.
+const UNKNOWN_MIMES = new Set(["", "application/octet-stream"]);
+
+const LINKEDIN_MESSAGE =
+  "LinkedIn links can't be opened by the tool. Paste the post text or upload a screenshot.";
+
+function readTriage(job: JobRow): Triage | null {
+  if (job.triageJson === null) return null;
+  try {
+    const parsed = TriageSchema.safeParse(JSON.parse(job.triageJson));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function summarise(job: JobRow): JobSummary {
+  const triage = readTriage(job);
+  return {
+    id: job.id,
+    createdAt: job.createdAt,
+    company: triage?.company ?? "",
+    role: triage?.role ?? "",
+    fit: triage ? String(Math.round(triage.fitScore)) : "",
+    state: job.state,
+    reason: job.reason ?? "",
+  };
+}
+
+function parseId(raw: string): number | null {
+  return /^\d{1,12}$/.test(raw) ? Number(raw) : null;
+}
+
+/** Re-runs jobs that were parked by the daily cap. The pipeline re-checks the cap itself. */
+export async function runDailySweep(deps: PipelineDeps): Promise<number> {
+  const parked = deps.repo
+    .list(1000)
+    .filter((j) => j.state === "ready" && j.reason === "daily_cap")
+    .reverse();
+  for (const job of parked) await retryJob(job.id, deps);
+  return parked.length;
+}
+
+export function createApp(deps: AppDeps): Hono {
+  const app = new Hono();
+  const allowedHosts = new Set(deps.allowedHosts.map((h) => h.toLowerCase()));
+  const allowedOrigins = new Set(deps.allowedHosts.map((h) => `http://${h.toLowerCase()}`));
+
+  // DNS-rebinding guard: a page on another site can point its own name at 127.0.0.1, but cannot fake this header.
+  app.use("*", async (c, next) => {
+    const host = (c.req.header("host") ?? new URL(c.req.url).host).toLowerCase();
+    if (!allowedHosts.has(host)) return c.text("Forbidden: unknown host.", 403);
+    await next();
+  });
+
+  // CSRF guard: a form posted from another site carries that site's Origin.
+  app.use("*", async (c, next) => {
+    if (c.req.method === "POST") {
+      const origin = c.req.header("origin");
+      if (origin !== undefined && !allowedOrigins.has(origin.toLowerCase())) {
+        return c.text("Forbidden: cross-site request.", 403);
+      }
+    }
+    await next();
+  });
+
+  app.onError((err, c) => {
+    // Log the error kind only; messages from lower layers could echo configuration.
+    console.error(`Web request failed (${err.name}).`);
+    return c.text("Something went wrong. Check the server log.", 500);
+  });
+
+  const upload = bodyLimit({
+    maxSize: MAX_REQUEST_BYTES,
+    onError: (c) => c.text("That upload is too large (5 MB limit).", 413),
+  });
+
+  function setupPage(
+    c: Context,
+    opts: { form?: SetupForm; errors?: FieldErrors; notice?: string; resumeError?: string; status?: 200 | 400 } = {},
+  ) {
+    const secrets = loadSecrets(deps.paths);
+    const profile = deps.getProfile();
+    return c.html(
+      renderSetup({
+        form: opts.form ?? formFromStored(secrets, profile, deps.getSettings()),
+        errors: opts.errors ?? {},
+        ...(opts.notice !== undefined ? { notice: opts.notice } : {}),
+        ...(opts.resumeError !== undefined ? { resumeError: opts.resumeError } : {}),
+        hasApiKey: secrets !== null,
+        hasAppPassword: secrets !== null,
+        resumes: profile.resumes,
+      }),
+      opts.status ?? 200,
+    );
+  }
+
+  function jobsPage(c: Context, opts: { error?: string; text?: string; status?: 200 | 400 } = {}) {
+    return c.html(
+      renderJobs({
+        jobs: deps.repo.list().map(summarise),
+        practiceMode: deps.getSettings().practiceMode,
+        ...(opts.error !== undefined ? { error: opts.error } : {}),
+        ...(opts.text !== undefined ? { text: opts.text } : {}),
+      }),
+      opts.status ?? 200,
+    );
+  }
+
+  function jobPage(c: Context, job: JobRow, opts: { error?: string; status?: 200 | 400 } = {}) {
+    return c.html(
+      renderJob({
+        job,
+        triage: readTriage(job),
+        applications: deps.repo.applicationsFor(job.id),
+        noResumeQuestion: NO_RESUME_QUESTION,
+        ...(opts.error !== undefined ? { error: opts.error } : {}),
+      }),
+      opts.status ?? 200,
+    );
+  }
+
+  app.get("/", (c) => {
+    const ready = loadSecrets(deps.paths) !== null && loadProfile(deps.paths) !== null;
+    return c.redirect(ready ? "/jobs" : "/setup");
+  });
+
+  app.get("/setup", (c) => setupPage(c, c.req.query("saved") === "1" ? { notice: "Saved." } : {}));
+
+  app.post("/setup", async (c) => {
+    const submitted = readSetupBody(await c.req.parseBody({ all: true }));
+    const parsed = parseSetup(submitted, {
+      secrets: loadSecrets(deps.paths),
+      profile: deps.getProfile(),
+      settings: deps.getSettings(),
+    });
+    if (!parsed.ok) return setupPage(c, { form: submitted.form, errors: parsed.errors, status: 400 });
+
+    saveSecrets(deps.paths, parsed.secrets);
+    saveProfile(deps.paths, parsed.profile);
+    saveSettings(deps.paths, parsed.settings);
+    deps.onSecretsChanged(parsed.secrets);
+    return c.redirect("/setup?saved=1");
+  });
+
+  app.post("/resumes", upload, async (c) => {
+    const body = await c.req.parseBody();
+    const file = body["file"];
+    const reject = (message: string) => setupPage(c, { resumeError: message, status: 400 });
+
+    if (!(file instanceof File) || file.size === 0) return reject("Choose a PDF or DOCX file to upload.");
+    const ext = path.extname(file.name).toLowerCase();
+    if (ext !== ".pdf" && ext !== ".docx") return reject("Only PDF or DOCX files are accepted.");
+    const type = file.type.toLowerCase();
+    const expected = ext === ".pdf" ? PDF_MIME : DOCX_MIME;
+    if (type !== expected && !UNKNOWN_MIMES.has(type)) {
+      return reject("The file type does not match a PDF or DOCX document.");
+    }
+    if (file.size > MAX_UPLOAD_BYTES) return reject("Resumes can be at most 5 MB.");
+
+    const rawLabel = body["label"];
+    const label = (typeof rawLabel === "string" ? rawLabel.trim() : "") || file.name;
+    addResume(deps.paths, label, file.name, new Uint8Array(await file.arrayBuffer()));
+    return c.redirect("/setup?saved=1");
+  });
+
+  app.post("/resumes/:id/delete", (c) => {
+    const id = c.req.param("id");
+    const profile = loadProfile(deps.paths);
+    if (!profile?.resumes.some((r) => r.id === id)) return c.text("Resume not found.", 404);
+    const file = resumePath(deps.paths, id);
+    saveProfile(deps.paths, { ...profile, resumes: profile.resumes.filter((r) => r.id !== id) });
+    fs.rmSync(file, { force: true });
+    return c.redirect("/setup?saved=1");
+  });
+
+  app.get("/jobs", (c) => jobsPage(c));
+
+  app.post("/jobs", upload, async (c) => {
+    const body = await c.req.parseBody();
+    const rawText = body["text"];
+    const text = typeof rawText === "string" ? rawText : "";
+    const file = body["screenshot"];
+
+    let image: { mediaType: string; bytes: Uint8Array } | undefined;
+    if (file instanceof File && file.size > 0) {
+      if (file.size > MAX_UPLOAD_BYTES) {
+        return jobsPage(c, { error: "Screenshots can be at most 5 MB.", text, status: 400 });
+      }
+      image = { mediaType: file.type, bytes: new Uint8Array(await file.arrayBuffer()) };
+    }
+
+    let input: JobInput;
+    try {
+      input = await normaliseIntake(image ? { text, image } : { text }, deps.fetchFn);
+    } catch (err) {
+      if (!(err instanceof IntakeError)) throw err;
+      const message = err.code === "linkedin_url" ? LINKEDIN_MESSAGE : err.message;
+      return jobsPage(c, { error: message, text, status: 400 });
+    }
+
+    const job = deps.repo.insertJob({
+      sourceKind: input.kind === "image" ? "image" : input.url ? "url" : "text",
+      sourceText: input.kind === "image" ? input.note : input.text,
+      sourceUrl: input.kind === "text" ? input.url : null,
+    });
+    await processJob(job.id, input, deps);
+    return c.redirect(`/jobs/${job.id}`);
+  });
+
+  app.get("/jobs/:id", (c) => {
+    const id = parseId(c.req.param("id"));
+    const job = id === null ? null : deps.repo.get(id);
+    return job ? jobPage(c, job) : c.text("Job not found.", 404);
+  });
+
+  app.post("/jobs/:id/answer", async (c) => {
+    const id = parseId(c.req.param("id"));
+    const job = id === null ? null : deps.repo.get(id);
+    if (!job) return c.text("Job not found.", 404);
+    if (job.state !== "needs_input" || job.pendingQuestion === null) {
+      return jobPage(c, job, { error: "This job is not waiting for an answer.", status: 400 });
+    }
+
+    const rawAnswer = (await c.req.parseBody())["answer"];
+    const answer = typeof rawAnswer === "string" ? rawAnswer.trim() : "";
+    if (answer === "" && job.pendingQuestion !== NO_RESUME_QUESTION) {
+      return jobPage(c, job, { error: "Type an answer first.", status: 400 });
+    }
+    await answerQuestion(job.id, answer, deps);
+    return c.redirect(`/jobs/${job.id}`);
+  });
+
+  app.post("/jobs/:id/retry", async (c) => {
+    const id = parseId(c.req.param("id"));
+    const job = id === null ? null : deps.repo.get(id);
+    if (!job) return c.text("Job not found.", 404);
+    const retryable = job.state === "failed" || (job.state === "ready" && job.reason === "daily_cap");
+    if (!retryable) return jobPage(c, job, { error: "This job cannot be retried.", status: 400 });
+    await retryJob(job.id, deps);
+    return c.redirect(`/jobs/${job.id}`);
+  });
+
+  return app;
+}

@@ -1,0 +1,292 @@
+import type { Triage } from "../ai/types.js";
+import type { ApplicationRow, JobRow } from "../db/jobs.js";
+import type { Profile } from "../profile/schema.js";
+import type { FieldErrors, SetupForm } from "./setupForm.js";
+
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const e = escapeHtml;
+
+const CSS = `
+body{font-family:system-ui,sans-serif;max-width:60rem;margin:1.5rem auto;padding:0 1rem;line-height:1.45;color:#1b1b1b}
+nav a{margin-right:1rem}
+h1,h2{margin-top:1.5rem}
+fieldset{margin:1rem 0;padding:.75rem 1rem;border:1px solid #bbb}
+label{display:block;margin:.5rem 0 .15rem;font-weight:600}
+input[type=text],input[type=email],input[type=password],input[type=number],textarea{width:100%;box-sizing:border-box;padding:.35rem;font:inherit}
+textarea{min-height:6rem}
+table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid #ddd;padding:.35rem .5rem;text-align:left;vertical-align:top}
+button{padding:.4rem .9rem;font:inherit;cursor:pointer}
+pre{white-space:pre-wrap;background:#f6f6f6;padding:.6rem;border:1px solid #ddd}
+.error{color:#a40000}
+.notice{background:#eef6ee;border:1px solid #9c9;padding:.5rem .75rem}
+.warn{background:#fff7e0;border:1px solid #d8b84a;padding:.5rem .75rem}
+.errbox{background:#fdeaea;border:1px solid #c66;padding:.5rem .75rem}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.5rem;margin-bottom:.5rem}
+.hint{color:#555;font-size:.9em}
+.state{font-weight:700}
+`;
+
+export function layout(title: string, body: string): string {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${e(title)} - JobAutomate</title><style>${CSS}</style></head>
+<body><nav><a href="/jobs">Jobs</a><a href="/setup">Setup</a></nav>
+${body}
+</body></html>`;
+}
+
+function fieldError(errors: FieldErrors, key: string): string {
+  const msg = errors[key];
+  return msg === undefined ? "" : `<div class="error">${e(msg)}</div>`;
+}
+
+function rowErrors(errors: FieldErrors, group: string, index: number): string {
+  const prefix = `${group}.${index}.`;
+  return Object.entries(errors)
+    .filter(([k]) => k.startsWith(prefix))
+    .map(([k, msg]) => `<div class="error">${e(k.slice(prefix.length))}: ${e(msg)}</div>`)
+    .join("");
+}
+
+function textInput(name: string, label: string, value: string, errors: FieldErrors, type = "text"): string {
+  return `<label for="${e(name)}">${e(label)}</label>
+<input type="${type}" id="${e(name)}" name="${e(name)}" value="${e(value)}">${fieldError(errors, name)}`;
+}
+
+function cell(name: string, placeholder: string, value: string): string {
+  return `<input type="text" name="${e(name)}" placeholder="${e(placeholder)}" aria-label="${e(placeholder)}" value="${e(value)}">`;
+}
+
+export type SetupView = {
+  form: SetupForm;
+  errors: FieldErrors;
+  notice?: string;
+  hasApiKey: boolean;
+  hasAppPassword: boolean;
+  resumes: Profile["resumes"];
+  resumeError?: string;
+};
+
+function secretInput(name: string, label: string, stored: boolean, errors: FieldErrors): string {
+  const hint = stored ? "A value is stored. Leave blank to keep it." : "Required.";
+  // No value attribute, ever: stored secrets are never sent back to the browser.
+  return `<label for="${name}">${e(label)}</label>
+<input type="password" id="${name}" name="${name}" value="" autocomplete="off">
+<div class="hint">${hint}</div>${fieldError(errors, name)}`;
+}
+
+export function renderSetup(view: SetupView): string {
+  const { form, errors } = view;
+  const summary = Object.keys(errors).length
+    ? `<div class="errbox"><strong>Some fields need fixing.</strong> Nothing was saved. See the messages in red below.</div>`
+    : "";
+  const notice = view.notice ? `<div class="notice">${e(view.notice)}</div>` : "";
+
+  const edu = form.education
+    .map(
+      (r, i) => `<div class="row">${cell("eduDegree", "Degree", r.degree)}${cell("eduField", "Field", r.field)}
+${cell("eduInstitution", "Institution", r.institution)}${cell("eduStartYear", "Start year", r.startYear)}
+${cell("eduEndYear", "End year", r.endYear)}${cell("eduScore", "Score (optional)", r.score)}</div>${rowErrors(errors, "education", i)}`,
+    )
+    .join("");
+  const exp = form.experience
+    .map(
+      (r, i) => `<div class="row">${cell("expCompany", "Company", r.company)}${cell("expTitle", "Title", r.title)}
+${cell("expStart", "Start (e.g. 2020-07)", r.start)}${cell("expEnd", "End (blank = current)", r.end)}</div>
+<textarea name="expHighlights" placeholder="Highlights, one per line" aria-label="Highlights">${e(r.highlights)}</textarea>${rowErrors(errors, "experience", i)}`,
+    )
+    .join("");
+  const answers = form.answers
+    .map((r) => `<div class="row">${cell("answerKey", "Question", r.key)}${cell("answerValue", "Answer", r.value)}</div>`)
+    .join("");
+
+  const resumes = view.resumes.length
+    ? `<table><tr><th>Label</th><th>File</th><th></th></tr>${view.resumes
+        .map(
+          (r) => `<tr><td>${e(r.label)}</td><td>${e(r.fileName)}</td>
+<td><form method="post" action="/resumes/${encodeURIComponent(r.id)}/delete"><button>Delete</button></form></td></tr>`,
+        )
+        .join("")}</table>`
+    : `<p class="warn">No resume yet. Upload at least one PDF or DOCX below.</p>`;
+  const resumeError = view.resumeError ? `<div class="errbox">${e(view.resumeError)}</div>` : "";
+
+  return layout(
+    "Setup",
+    `<h1>Setup</h1>${notice}${summary}
+<form method="post" action="/setup">
+<fieldset><legend>Accounts</legend>
+${secretInput("anthropicApiKey", "Anthropic API key", view.hasApiKey, errors)}
+${textInput("gmailAddress", "Gmail address", form.gmailAddress, errors, "email")}
+${secretInput("gmailAppPassword", "Gmail app password", view.hasAppPassword, errors)}
+</fieldset>
+<fieldset><legend>Profile</legend>
+${textInput("fullName", "Full name", form.fullName, errors)}
+${textInput("email", "Contact email", form.email, errors)}
+${textInput("phone", "Phone", form.phone, errors)}
+${textInput("location", "Location", form.location, errors)}
+${textInput("linkedin", "LinkedIn profile URL", form.linkedin, errors)}
+${textInput("github", "GitHub URL", form.github, errors)}
+${textInput("portfolio", "Portfolio URL", form.portfolio, errors)}
+<label for="summary">Summary</label><textarea id="summary" name="summary">${e(form.summary)}</textarea>${fieldError(errors, "summary")}
+${textInput("skills", "Skills (comma separated)", form.skills, errors)}
+</fieldset>
+<fieldset><legend>Education</legend>${edu}<div class="hint">Save to get another empty row.</div></fieldset>
+<fieldset><legend>Experience</legend>${exp}<div class="hint">Save to get another empty row.</div></fieldset>
+<fieldset><legend>Common answers</legend>
+<div class="hint">Used when a job post asks. Rows with an empty answer are ignored.</div>${answers}
+</fieldset>
+<fieldset><legend>Settings</legend>
+<label><input type="checkbox" name="practiceMode" value="on"${form.practiceMode ? " checked" : ""}> Practice mode (write emails but do not send them)</label>
+<label for="fitThreshold">Fit threshold (0-100)</label>
+<input type="number" id="fitThreshold" name="fitThreshold" value="${e(form.fitThreshold)}">${fieldError(errors, "fitThreshold")}
+<label for="dailyEmailCap">Daily email cap</label>
+<input type="number" id="dailyEmailCap" name="dailyEmailCap" value="${e(form.dailyEmailCap)}">${fieldError(errors, "dailyEmailCap")}
+</fieldset>
+<button type="submit">Save</button>
+</form>
+<h2>Resumes</h2>${resumeError}${resumes}
+<form method="post" action="/resumes" enctype="multipart/form-data">
+<label for="label">Label</label><input type="text" id="label" name="label">
+<label for="file">PDF or DOCX, up to 5 MB</label>
+<input type="file" id="file" name="file" accept=".pdf,.docx">
+<p><button type="submit">Upload resume</button></p>
+</form>`,
+  );
+}
+
+export type JobSummary = {
+  id: number;
+  createdAt: string;
+  company: string;
+  role: string;
+  fit: string;
+  state: string;
+  reason: string;
+};
+
+export function renderJobs(view: {
+  jobs: JobSummary[];
+  practiceMode: boolean;
+  error?: string;
+  text?: string;
+}): string {
+  const banner = view.practiceMode
+    ? `<p class="warn">Practice mode is on. Emails are written and recorded, but not sent. Turn it off in <a href="/setup">Setup</a>.</p>`
+    : "";
+  const error = view.error ? `<div class="errbox">${e(view.error)}</div>` : "";
+  const rows = view.jobs
+    .map(
+      (j) => `<tr><td>${e(j.createdAt)}</td><td>${e(j.company)}</td><td>${e(j.role)}</td><td>${e(j.fit)}</td>
+<td class="state">${e(j.state)}</td><td>${e(j.reason)}</td><td><a href="/jobs/${j.id}">Open</a></td></tr>`,
+    )
+    .join("");
+  return layout(
+    "Jobs",
+    `<h1>Jobs</h1>${banner}
+<h2>Add a job post</h2>${error}
+<form method="post" action="/jobs" enctype="multipart/form-data">
+<label for="text">Paste the post text, or a link to a public job page</label>
+<textarea name="text" id="text">${e(view.text ?? "")}</textarea>
+<label for="screenshot">Or upload a screenshot (PNG, JPEG or WebP, up to 5 MB)</label>
+<input type="file" id="screenshot" name="screenshot" accept="image/png,image/jpeg,image/webp">
+<p><button type="submit">Process</button></p>
+</form>
+<h2>All jobs</h2>
+${
+  view.jobs.length
+    ? `<table><tr><th>Created</th><th>Company</th><th>Role</th><th>Fit</th><th>State</th><th>Reason</th><th></th></tr>${rows}</table>`
+    : "<p>No jobs yet.</p>"
+}`,
+  );
+}
+
+function safeLink(url: string): string {
+  return /^https?:\/\//i.test(url) ? `<a href="${e(url)}" rel="noreferrer noopener">${e(url)}</a>` : e(url);
+}
+
+function textField(record: Record<string, unknown>, key: string): string {
+  const v = record[key];
+  return typeof v === "string" ? v : "";
+}
+
+function parsePayload(json: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function renderApplication(a: ApplicationRow): string {
+  const p = parsePayload(a.payloadJson);
+  const resume = [textField(p, "resumeLabel"), textField(p, "resumeFileName")].filter((s) => s !== "").join(" / ");
+  return `<fieldset><legend>${e(a.channel)} - ${e(a.status)} - ${e(a.createdAt)}</legend>
+<p><strong>To:</strong> ${e(a.target)}<br>
+<strong>Subject:</strong> ${e(textField(p, "subject"))}<br>
+<strong>Resume:</strong> ${e(resume)}</p>
+<pre>${e(textField(p, "body"))}</pre>
+${a.error ? `<p class="error"><strong>Error:</strong> ${e(a.error)}</p>` : ""}</fieldset>`;
+}
+
+export function renderJob(view: {
+  job: JobRow;
+  triage: Triage | null;
+  applications: ApplicationRow[];
+  noResumeQuestion: string;
+  error?: string;
+}): string {
+  const { job, triage } = view;
+  const id = job.id;
+  const t = triage
+    ? `<h2>Triage</h2><table>
+<tr><th>Company</th><td>${e(triage.company)}</td></tr>
+<tr><th>Role</th><td>${e(triage.role)}</td></tr>
+<tr><th>Location</th><td>${e(triage.location ?? "")}${triage.isRemote ? " (remote)" : ""}</td></tr>
+<tr><th>Fit</th><td>${e(String(triage.fitScore))} - ${e(triage.fitReason)}</td></tr>
+<tr><th>Contact emails</th><td>${triage.contactEmails.map(e).join(", ")}</td></tr>
+<tr><th>Apply links</th><td>${triage.applyUrls.map(safeLink).join("<br>")}</td></tr>
+<tr><th>Requirements</th><td>${triage.requirements.map(e).join("<br>")}</td></tr></table>`
+    : "";
+
+  let action = "";
+  if (job.state === "needs_input" && job.pendingQuestion !== null) {
+    action =
+      job.pendingQuestion === view.noResumeQuestion
+        ? `<div class="warn"><strong>A resume is needed.</strong>
+<p><a href="/setup">Upload a resume on the Setup page</a>, then retry.</p>
+<form method="post" action="/jobs/${id}/answer"><button type="submit">Retry</button></form></div>`
+        : `<div class="warn"><strong>The tool needs an answer:</strong>
+<p>${e(job.pendingQuestion)}</p>
+<form method="post" action="/jobs/${id}/answer">
+<label for="answer">Your answer (saved to your profile for next time)</label>
+<input type="text" id="answer" name="answer" required>
+<p><button type="submit">Save answer and continue</button></p></form></div>`;
+  } else if (job.state === "failed" || (job.state === "ready" && job.reason === "daily_cap")) {
+    action = `<form method="post" action="/jobs/${id}/retry"><button type="submit">Retry</button></form>`;
+  }
+
+  const apps = view.applications.length
+    ? view.applications.map(renderApplication).join("")
+    : "<p>No applications recorded for this job.</p>";
+  const error = view.error ? `<div class="errbox">${e(view.error)}</div>` : "";
+
+  return layout(
+    `Job ${id}`,
+    `<h1>Job ${id}</h1>${error}
+<p>State: <span class="state">${e(job.state)}</span>${job.reason ? ` - ${e(job.reason)}` : ""}<br>
+Created: ${e(job.createdAt)}${job.sourceUrl ? `<br>Source: ${safeLink(job.sourceUrl)}` : ""}</p>
+${action}${t}
+<h2>Applications</h2>${apps}
+<h2>Source text</h2><pre>${e(job.sourceText)}</pre>`,
+  );
+}
