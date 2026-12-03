@@ -15,11 +15,17 @@ function newJob(repo: JobRepo, text = "Hiring a React dev") {
 }
 
 describe("makeDedupKey", () => {
+  test("makeDedupKey drops company legal suffixes", () => {
+    expect(makeDedupKey("Acme Pvt. Ltd.", "React Dev")).toBe(makeDedupKey("acme", "react dev"));
+    expect(makeDedupKey("Acme Inc", "React Dev")).toBe("acme|react dev");
+    expect(makeDedupKey("Infosys Limited", "QA")).toBe("infosys|qa");
+  });
+
   test("makeDedupKey ignores case, spacing and punctuation", () => {
     expect(makeDedupKey(" Acme Corp. ", "Senior  React Developer")).toBe(
       makeDedupKey("acme corp", "senior react developer"),
     );
-    expect(makeDedupKey("Acme Corp", "Senior React Developer")).toBe("acme corp|senior react developer");
+    expect(makeDedupKey("Acme Labs", "Senior React Developer")).toBe("acme labs|senior react developer");
   });
 });
 

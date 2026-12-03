@@ -192,14 +192,19 @@ function mustGetJob(jobId: number, deps: PipelineDeps): JobRow {
 export async function processJob(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
   const initial = mustGetJob(jobId, deps);
   return guarded(deps, jobId, async () => {
+    // An exact re-paste is caught before triage, so it cannot slip through on a differently
+    // worded company or role from the model (and costs no AI call).
+    if (initial.sourceKind !== "image" && deps.repo.appliedWithSameSource(initial.sourceText, jobId)) {
+      return finish(deps, jobId, { state: "dropped", reason: "duplicate" });
+    }
+
     const triage = await deps.ai.triage(input, deps.getProfile());
 
     // The key must be stored before any application lookup: hasApplication joins through it.
     const dedupKey = dedupKeyFor(triage, initial.sourceText);
     const job = deps.repo.update(jobId, { triageJson: JSON.stringify(triage), dedupKey });
 
-    const twin = deps.repo.findByDedupKey(dedupKey, jobId);
-    if (twin && deps.repo.applicationsFor(twin.id).some((a) => a.status === "sent" || a.status === "practiced")) {
+    if (deps.repo.appliedElsewhere(dedupKey, jobId)) {
       return finish(deps, jobId, { state: "dropped", reason: "duplicate" });
     }
 

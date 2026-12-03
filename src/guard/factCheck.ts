@@ -51,10 +51,9 @@ function profileFacts(profile: Profile): string {
     if (typeof value === "string" || typeof value === "number") values.push(String(value));
     else if (Array.isArray(value)) value.forEach(walk);
     else if (value && typeof value === "object") {
-      for (const [key, inner] of Object.entries(value)) {
-        values.push(key);
-        walk(inner);
-      }
+      // Only values are facts. Keys are field names or the user's saved questions, e.g. the
+      // answer key "please confirm: 7" must not make "7" look confirmed when the answer was "no".
+      for (const inner of Object.values(value)) walk(inner);
     }
   };
   const { resumes: _resumes, ...facts } = profile;

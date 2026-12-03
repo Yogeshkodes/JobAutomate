@@ -38,14 +38,26 @@ const PATCH_COLUMNS: Record<keyof JobPatch, string> = {
 };
 
 /** Same company + role written with different case, spacing or punctuation gives the same key. */
+const norm = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+// Legal-form suffixes vary between posts for the same employer ("Acme Inc." vs "Acme"),
+// so they are dropped from the company part of the key.
+const COMPANY_SUFFIX_RE =
+  /(?:\s+(?:inc|incorporated|ltd|limited|llc|llp|plc|corp|corporation|co|company|pvt|private|gmbh|pte))+$/;
+
 export function makeDedupKey(company: string, role: string): string {
-  const norm = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, "")
-      .replace(/\s+/g, " ")
-      .trim();
-  return `${norm(company)}|${norm(role)}`;
+  const companyKey = norm(company).replace(COMPANY_SUFFIX_RE, "").trim();
+  return `${companyKey}|${norm(role)}`;
+}
+
+/** Whitespace- and case-insensitive form of a post, used to spot an exact re-paste. */
+export function normaliseSourceText(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
 
 type Raw = Record<string, unknown>;
@@ -128,6 +140,30 @@ export class JobRepo {
       .prepare("SELECT * FROM jobs WHERE dedup_key = ? AND id != ? ORDER BY id ASC LIMIT 1")
       .get(key, excludeId);
     return row ? toJob(row) : null;
+  }
+
+  /** True when any other job with this dedup key already has a sent or practiced application. */
+  appliedElsewhere(key: string, excludeId: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
+         WHERE j.dedup_key = ? AND j.id != ? AND a.status IN ('sent', 'practiced') LIMIT 1`,
+      )
+      .get(key, excludeId);
+    return row !== undefined;
+  }
+
+  /** True when another job with the same post text (ignoring case and spacing) was already applied to. */
+  appliedWithSameSource(sourceText: string, excludeId: number): boolean {
+    const target = normaliseSourceText(sourceText);
+    if (target === "") return false;
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT j.source_text AS source_text FROM jobs j JOIN applications a ON a.job_id = j.id
+         WHERE j.id != ? AND a.status IN ('sent', 'practiced')`,
+      )
+      .all(excludeId) as { source_text: string }[];
+    return rows.some((r) => normaliseSourceText(r.source_text) === target);
   }
 
   recordApplication(a: Omit<ApplicationRow, "id" | "createdAt">): ApplicationRow {

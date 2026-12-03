@@ -171,10 +171,38 @@ describe("processJob", () => {
     expect(first.state).toBe("sent");
     expect(second.state).toBe("dropped");
     expect(second.reason).toBe("duplicate");
-    expect(second.dedupKey).toBe(first.dedupKey);
     expect(t.sender.sent).toHaveLength(1);
     expect(t.ai.writeCalls).toBe(1);
+    expect(t.ai.triageCalls).toBe(1);
     expect(t.repo.applicationsFor(second.id)).toHaveLength(0);
+  });
+
+  test("a reworded post for the same company and role is a duplicate even with a legal suffix", async () => {
+    const t = setup();
+    await t.submit();
+    t.ai.triageResult = baseTriage({ company: "Acme Pvt. Ltd." });
+    const second = await t.submit("Acme Pvt Ltd needs a React Developer! Mail hr@acme.com");
+    expect(second.state).toBe("dropped");
+    expect(second.reason).toBe("duplicate");
+    expect(t.sender.sent).toHaveLength(1);
+  });
+
+  test("a duplicate is caught even when an earlier twin never applied", async () => {
+    const t = setup();
+    t.ai.draftResult = { subject: "s", body: "b", factsUsed: [], unknownQuestion: "Current CTC?" };
+    const parked = await t.submit("Acme React Developer, version one. Mail hr@acme.com");
+    expect(parked.state).toBe("needs_input");
+
+    t.ai.draftResult = { subject: "Application", body: "Hello", factsUsed: [], unknownQuestion: null };
+    t.ai.triageResult = baseTriage({ contactEmails: ["hr@acme.com"] });
+    const sent = await t.submit("Acme React Developer, version two. Mail hr@acme.com");
+    expect(sent.state).toBe("sent");
+
+    t.ai.triageResult = baseTriage({ contactEmails: ["jobs@acme.com"] });
+    const third = await t.submit("Acme React Developer, version three. Mail jobs@acme.com");
+    expect(third.state).toBe("dropped");
+    expect(third.reason).toBe("duplicate");
+    expect(t.sender.sent).toHaveLength(1);
   });
 
   test("low fit score is dropped with the reason", async () => {
@@ -299,6 +327,24 @@ describe("processJob", () => {
     expect(t.repo.applicationsFor(job.id)).toHaveLength(0);
   });
 
+  test("answering 'no' to a fact-check question does not let the claim through", async () => {
+    const t = setup();
+    t.ai.draftResult = {
+      subject: "Application",
+      body: "I have 7 years of React experience.",
+      factsUsed: [],
+      unknownQuestion: null,
+    };
+    const job = await t.submit();
+    const after = await answerQuestion(job.id, "no", t.deps);
+    expect(after.state).toBe("needs_input");
+    expect(t.sender.sent).toHaveLength(0);
+
+    const confirmed = await answerQuestion(job.id, "Yes, 7 years of React", t.deps);
+    expect(confirmed.state).toBe("sent");
+    expect(t.sender.sent).toHaveLength(1);
+  });
+
   test("daily cap reached leaves the job ready with reason daily_cap, retry sends once there is room", async () => {
     const t = setup({ settings: { dailyCaps: { email: 1 } } });
     const first = await t.submit();
@@ -409,7 +455,7 @@ describe("processJob", () => {
     expect(b.state).toBe("sent");
 
     t.ai.triageResult = baseTriage({ company: "", role: "", postText: `  ${textA.toUpperCase()}\n` });
-    const again = await t.submit(textA);
+    const again = await t.submit(`Re-shared: ${textA}`);
     expect(again.dedupKey).toBe(a.dedupKey);
     expect(again.state).toBe("dropped");
     expect(again.reason).toBe("duplicate");
