@@ -25,6 +25,7 @@ import {
 } from "../pipeline/processJob.js";
 import { addResume, loadProfile, resumePath, saveProfile } from "../profile/store.js";
 import { getPairingCode, rotatePairingCode } from "../telegram/pairing.js";
+import { INTAKE_PATH, mountIntakeApi } from "./api.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
 import { renderJob, renderJobs, renderLogins, renderReveal, renderSetup, type JobSummary } from "./views.js";
 
@@ -138,8 +139,9 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   // CSRF guard: a form posted from another site carries that site's Origin.
+  // The extension intake route is exempt: it checks for an extension Origin and a bearer token itself.
   app.use("*", async (c, next) => {
-    if (c.req.method === "POST") {
+    if (c.req.method === "POST" && c.req.path !== INTAKE_PATH) {
       const origin = c.req.header("origin");
       if (origin !== undefined && !allowedOrigins.has(origin.toLowerCase())) {
         return c.text("Forbidden: cross-site request.", 403);
@@ -147,6 +149,8 @@ export function createApp(deps: AppDeps): Hono {
     }
     await next();
   });
+
+  mountIntakeApi(app, deps);
 
   app.onError((err, c) => {
     if (err instanceof PipelineClosedError) return c.text("The app is shutting down. Try again after it restarts.", 503);
