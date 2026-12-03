@@ -305,10 +305,32 @@ export function createBot(deps: BotDeps): Bot {
     return fromBoundChat(msg.chat.id, msg);
   }
 
+  // The offset is kept in memory and only mirrored to disk: if the state file cannot be written
+  // (on Windows an antivirus or indexer can briefly lock it), updates must still never be replayed.
+  let memoryOffset: number | null = null;
+  const currentOffset = (): number => {
+    if (memoryOffset !== null) return memoryOffset;
+    try {
+      memoryOffset = state.getOffset();
+    } catch (err) {
+      logFailure("Telegram offset could not be read; starting from the newest updates", err);
+      memoryOffset = 0;
+    }
+    return memoryOffset;
+  };
+  const advanceOffset = (next: number): void => {
+    memoryOffset = Math.max(currentOffset(), next);
+    try {
+      state.setOffset(memoryOffset);
+    } catch (err) {
+      logFailure("Telegram offset could not be saved; will retry on the next update", err);
+    }
+  };
+
   async function pollOnce(signal?: AbortSignal): Promise<void> {
     let updates: TelegramUpdate[];
     try {
-      updates = await client.getUpdates(state.getOffset(), POLL_TIMEOUT_SEC, signal);
+      updates = await client.getUpdates(currentOffset(), POLL_TIMEOUT_SEC, signal);
     } catch (err) {
       // An abort surfaces as a "network" error from the client; it is a stop request, not a failure.
       if (signal?.aborted) return;
@@ -322,7 +344,7 @@ export function createBot(deps: BotDeps): Bot {
         logFailure(`Telegram update ${update.update_id} failed and was skipped`, err);
       }
       // Saved per update, whether it worked or not, so a restart never replays it (and one bad update cannot stall the bot).
-      state.setOffset(Math.max(state.getOffset(), update.update_id + 1));
+      advanceOffset(update.update_id + 1);
     }
   }
 

@@ -600,6 +600,23 @@ describe("offset and errors", () => {
     expect(h.state.getOffset()).toBe(10);
   });
 
+  test("a failing state write does not replay the update on the next poll", async () => {
+    const h = harness({ paired: true });
+    const realSet = h.state.setOffset.bind(h.state);
+    let failWrites = true;
+    h.state.setOffset = (n: number) => {
+      if (failWrites) throw new Error("EPERM: file locked");
+      realSet(n);
+    };
+    h.client.updates = [text(5, CHAT, POST)];
+    await h.bot.pollOnce();
+    expect(h.repo.list()).toHaveLength(1);
+    failWrites = false;
+    await h.bot.pollOnce();
+    expect(h.client.offsets).toEqual([0, 6]);
+    expect(h.repo.list()).toHaveLength(1);
+  });
+
   test("a restart does not replay handled updates", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-bot-"));
     tmpDirs.push(dir);
