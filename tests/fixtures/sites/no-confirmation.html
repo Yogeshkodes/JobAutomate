@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Apply without a confirmation page</title></head>
+<body>
+  <h1>Apply for Support Engineer</h1>
+  <!-- The posted form is answered with a neutral page: no thanks, no error. -->
+  <form method="post" action="/no-confirmation.html" enctype="multipart/form-data" data-success="neutral.html">
+    <label for="full_name">Full name</label>
+    <input id="full_name" name="full_name" type="text">
+
+    <label for="email">Email address</label>
+    <input id="email" name="email" type="email">
+
+    <label for="phone">Phone number</label>
+    <input id="phone" name="phone" type="tel">
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>
