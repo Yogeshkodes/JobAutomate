@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
-import { loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
+import { generateExtensionToken, loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
 import { loadSettings, saveSettings } from "../../src/config/settings.js";
 
 let tmp: string;
@@ -57,6 +57,13 @@ describe("resolvePaths", () => {
     // The vault files are created on first use, not here.
     expect(fs.existsSync(paths.vaultKeyFile)).toBe(false);
     expect(fs.existsSync(paths.vaultFile)).toBe(false);
+  });
+});
+
+describe("telegram state path", () => {
+  test("names telegram-state.json inside the data dir without creating it", () => {
+    expect(p.telegramStateFile).toBe(path.join(tmp, "telegram-state.json"));
+    expect(fs.existsSync(p.telegramStateFile)).toBe(false);
   });
 });
 
@@ -160,6 +167,39 @@ describe("secrets", () => {
     expect(message).toMatch(/secrets\.json/);
     expect(message).not.toContain("LEAKME");
     expect(message).not.toContain("sk-ant-test");
+  });
+
+  test("a Phase 2 secrets file without the telegram and extension fields still loads", () => {
+    fs.writeFileSync(p.secretsFile, JSON.stringify(valid));
+    const loaded = loadSecrets(p);
+    expect(loaded).toEqual(valid);
+    expect(loaded?.telegramBotToken).toBeUndefined();
+    expect(loaded?.telegramChatId).toBeUndefined();
+    expect(loaded?.extensionToken).toBeUndefined();
+  });
+
+  test("the telegram and extension fields round-trip", () => {
+    const full: Secrets = {
+      ...valid,
+      telegramBotToken: "123456:ABC-def",
+      telegramChatId: -1001234567890,
+      extensionToken: "ab".repeat(32),
+    };
+    saveSecrets(p, full);
+    expect(loadSecrets(p)).toEqual(full);
+  });
+
+  test("a chat id must be a whole number and the extension token must be hex", () => {
+    expect(() => saveSecrets(p, { ...valid, telegramChatId: 1.5 })).toThrow(/telegramChatId/);
+    expect(() => saveSecrets(p, { ...valid, extensionToken: "not hex!" })).toThrow(/extensionToken/);
+    expect(() => saveSecrets(p, { ...valid, telegramBotToken: "has space" })).toThrow(/telegramBotToken/);
+    expect(fs.existsSync(p.secretsFile)).toBe(false);
+  });
+
+  test("generateExtensionToken gives 32 random bytes as 64 hex characters", () => {
+    const a = generateExtensionToken();
+    expect(a).toMatch(/^[0-9a-f]{64}$/);
+    expect(generateExtensionToken()).not.toBe(a);
   });
 
   test.skipIf(process.platform === "win32")("secrets file is written with mode 0600", () => {

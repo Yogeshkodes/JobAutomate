@@ -74,16 +74,56 @@ export type SetupView = {
   notice?: string;
   hasApiKey: boolean;
   hasAppPassword: boolean;
+  hasBotToken: boolean;
+  /** Shown so the user can send `/start <code>` to the bot. */
+  pairingCode: string;
+  /** True once a chat is bound. The chat id itself is never rendered. */
+  paired: boolean;
+  hasExtensionToken: boolean;
+  /** Set only on the one page view right after the token was created. */
+  newExtensionToken?: string;
   resumes: Profile["resumes"];
   resumeError?: string;
 };
 
-function secretInput(name: string, label: string, stored: boolean, errors: FieldErrors): string {
-  const hint = stored ? "A value is stored. Leave blank to keep it." : "Required.";
+function secretInput(name: string, label: string, stored: boolean, errors: FieldErrors, required = true): string {
+  const hint = stored ? "A value is stored. Leave blank to keep it." : required ? "Required." : "Optional.";
   // No value attribute, ever: stored secrets are never sent back to the browser.
   return `<label for="${name}">${e(label)}</label>
 <input type="password" id="${name}" name="${name}" value="" autocomplete="off">
 <div class="hint">${hint}</div>${fieldError(errors, name)}`;
+}
+
+// The Unpair and Regenerate buttons sit inside their fieldsets but submit separate forms (see the
+// empty forms after the main one), because forms cannot be nested.
+function telegramSection(view: SetupView): string {
+  return `<fieldset><legend>Telegram</legend>
+<div class="hint">Optional. Create a bot with @BotFather, paste its token here and save. Then send <code>/start ${e(view.pairingCode)}</code> to the bot from the chat that should control this tool. Only that chat is ever answered.</div>
+${secretInput("telegramBotToken", "Telegram bot token", view.hasBotToken, view.errors, false)}
+<p>Pairing code: <code>${e(view.pairingCode)}</code><br>
+Paired: <strong>${view.paired ? "yes" : "no"}</strong></p>
+<button type="submit" form="unpair-form">Unpair</button>
+<div class="hint">Unpair removes the bound chat and creates a new pairing code. The bot token stays.</div>
+</fieldset>`;
+}
+
+function extensionSection(view: SetupView): string {
+  const token = view.newExtensionToken;
+  const state =
+    token !== undefined
+      ? `<div class="notice"><strong>Your extension token. It is shown only this once, so copy it now:</strong><br><code>${e(token)}</code></div>`
+      : view.hasExtensionToken
+        ? `<p>Token: <code>................</code><br><span class="hint">A token is stored. It is only shown right after it is created.</span></p>`
+        : `<p class="hint">A token is created the first time you save this page.</p>`;
+  const regenerate = view.hasExtensionToken
+    ? `<button type="submit" form="extension-form">Regenerate</button>
+<div class="hint">Regenerate creates a new token and the old one stops working. Paste the new one into the extension's options page.</div>`
+    : "";
+  return `<fieldset><legend>Browser extension</legend>
+<div class="hint">The extension sends the page you are reading to this app. It needs this token and this app's port (the number in your address bar).</div>
+${state}
+${regenerate}
+</fieldset>`;
 }
 
 export function renderSetup(view: SetupView): string {
@@ -130,6 +170,8 @@ ${secretInput("anthropicApiKey", "Anthropic API key", view.hasApiKey, errors)}
 ${textInput("gmailAddress", "Gmail address", form.gmailAddress, errors, "email")}
 ${secretInput("gmailAppPassword", "Gmail app password", view.hasAppPassword, errors)}
 </fieldset>
+${telegramSection(view)}
+${extensionSection(view)}
 <fieldset><legend>Profile</legend>
 ${textInput("fullName", "Full name", form.fullName, errors)}
 ${textInput("email", "Contact email", form.email, errors)}
@@ -159,6 +201,8 @@ ${textInput("skills", "Skills (comma separated)", form.skills, errors)}
 </fieldset>
 <button type="submit">Save</button>
 </form>
+<form id="unpair-form" method="post" action="/telegram/unpair"></form>
+<form id="extension-form" method="post" action="/extension/regenerate"></form>
 <h2>Resumes</h2>${resumeError}${resumes}
 <form method="post" action="/resumes" enctype="multipart/form-data">
 <label for="label">Label</label><input type="text" id="label" name="label">

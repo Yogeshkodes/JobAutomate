@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, test } from "vitest";
 import { openDb } from "../../src/db/db.js";
 import { JobRepo, makeDedupKey } from "../../src/db/jobs.js";
@@ -267,7 +268,7 @@ describe("openDb", () => {
       const repo2 = new JobRepo(db2);
       expect(repo2.get(job.id)?.sourceUrl).toBe("https://e.com/j");
       const versions = db2.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
-      expect(versions.n).toBe(3);
+      expect(versions.n).toBe(4);
       db2.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -284,7 +285,7 @@ describe("openDb", () => {
       repo1.update(job.id, { dedupKey: "acme|dev", state: "practiced" });
       repo1.recordApplication({ jobId: job.id, channel: "email", target: "hr@acme.com", status: "practiced", payloadJson: "{}", error: null });
       // Make it look like a database that was last opened by Phase 1 (schema version 2).
-      db1.exec("DELETE FROM schema_version WHERE version = 3");
+      db1.exec("DELETE FROM schema_version WHERE version >= 3");
       db1.close();
 
       const db2 = openDb(file);
@@ -292,7 +293,7 @@ describe("openDb", () => {
       expect(repo2.get(job.id)).toMatchObject({ state: "practiced", dedupKey: "acme|dev" });
       expect(repo2.applicationsFor(job.id)).toHaveLength(1);
       const versions = db2.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
-      expect(versions.v).toBe(3);
+      expect(versions.v).toBe(4);
       // New state and channel values are accepted after the upgrade.
       repo2.update(job.id, { state: "needs_user" });
       repo2.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/j", status: "practiced", payloadJson: "{}", error: null });
@@ -302,7 +303,7 @@ describe("openDb", () => {
       // Opening again does not re-run anything.
       const db3 = openDb(file);
       const n = db3.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
-      expect(n.n).toBe(3);
+      expect(n.n).toBe(4);
       db3.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -362,5 +363,125 @@ describe("write-ahead form rows (submitting)", () => {
     const left = repo.recordApplication({ jobId: job.id, channel: "form", target: "t", status: "submitting", payloadJson: "{}", error: null });
     repo.recordApplication({ jobId: job.id, channel: "form", target: "t", status: "failed", payloadJson: "{}", error: "x" });
     expect(repo.submittingApplications().map((r) => r.id)).toEqual([left.id]);
+  });
+});
+
+describe("state_changed_at and reminded_at", () => {
+  const pause = () => new Promise((r) => setTimeout(r, 5));
+
+  test("a new job gets state_changed_at at insert and no reminder", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    expect(job.stateChangedAt).toBe(job.createdAt);
+    expect(job.remindedAt).toBeNull();
+  });
+
+  test("state_changed_at moves only when the state actually changes", async () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    await pause();
+    const asked = repo.update(job.id, { state: "needs_input", pendingQuestion: "Notice period?" });
+    expect((asked.stateChangedAt ?? "") > (job.stateChangedAt ?? "")).toBe(true);
+
+    await pause();
+    // Same state again, and a patch without a state: only updated_at moves.
+    const sameState = repo.update(job.id, { state: "needs_input", reason: "still waiting" });
+    expect(sameState.stateChangedAt).toBe(asked.stateChangedAt);
+    expect(sameState.updatedAt > asked.updatedAt).toBe(true);
+    const noState = repo.update(job.id, { reason: "other" });
+    expect(noState.stateChangedAt).toBe(asked.stateChangedAt);
+
+    await pause();
+    const moved = repo.update(job.id, { state: "needs_user" });
+    expect((moved.stateChangedAt ?? "") > (asked.stateChangedAt ?? "")).toBe(true);
+    expect(moved.stateChangedAt).toBe(moved.updatedAt);
+  });
+
+  test("the expired state and remindedAt can be written", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    const stamp = "2026-12-01T10:00:00.000Z";
+    const expired = repo.update(job.id, { state: "expired", reason: "no_answer_7d", remindedAt: stamp });
+    expect(expired.state).toBe("expired");
+    expect(expired.remindedAt).toBe(stamp);
+    expect(repo.update(job.id, { remindedAt: null }).remindedAt).toBeNull();
+  });
+
+  test("updating a missing job still throws", () => {
+    const { repo } = newRepo();
+    expect(() => repo.update(404, { state: "failed" })).toThrow(/not found/i);
+  });
+});
+
+describe("migration 4", () => {
+  const PHASE2_SCHEMA = `
+    CREATE TABLE jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, source_kind TEXT NOT NULL, source_text TEXT NOT NULL,
+      source_url TEXT, dedup_key TEXT, state TEXT NOT NULL DEFAULT 'new', reason TEXT, triage_json TEXT,
+      pending_question TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      pending_data TEXT, fact_check_rounds INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX idx_jobs_dedup_key ON jobs(dedup_key);
+    CREATE TABLE applications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id), channel TEXT NOT NULL,
+      target TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL
+    );
+    CREATE TABLE schema_version (version INTEGER NOT NULL);
+    INSERT INTO schema_version (version) VALUES (1), (2), (3);
+    INSERT INTO jobs (source_kind, source_text, state, created_at, updated_at)
+      VALUES ('text', 'old post', 'needs_user', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+  `;
+
+  function phase2Db(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-db-"));
+    const file = path.join(dir, "old.sqlite");
+    const old = new DatabaseSync(file);
+    old.exec(PHASE2_SCHEMA);
+    old.close();
+    return file;
+  }
+
+  const columns = (db: DatabaseSync): string[] =>
+    (db.prepare("PRAGMA table_info(jobs)").all() as { name: string }[]).map((c) => c.name);
+
+  test("a Phase 2 database gains both columns and keeps its rows", () => {
+    const file = phase2Db();
+    const db = openDb(file);
+    expect(columns(db)).toEqual(expect.arrayContaining(["reminded_at", "state_changed_at"]));
+    const version = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
+    expect(version.v).toBe(4);
+    const repo = new JobRepo(db);
+    const old = repo.list()[0];
+    expect(old?.sourceText).toBe("old post");
+    expect(old?.state).toBe("needs_user");
+    expect(old?.stateChangedAt).toBeNull();
+    expect(old?.remindedAt).toBeNull();
+    // A state change stamps the column on an old row too.
+    const moved = repo.update(old?.id ?? 0, { state: "expired" });
+    expect(moved.stateChangedAt).not.toBeNull();
+    db.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+
+  test("opening the database again does not fail or re-run the migration", () => {
+    const file = phase2Db();
+    openDb(file).close();
+    const db = openDb(file);
+    const rows = db.prepare("SELECT COUNT(*) AS n FROM schema_version WHERE version = 4").get() as { n: number };
+    expect(rows.n).toBe(1);
+    db.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+
+  test("it copes with a column that already exists", () => {
+    const file = phase2Db();
+    const pre = new DatabaseSync(file);
+    pre.exec("ALTER TABLE jobs ADD COLUMN reminded_at TEXT");
+    pre.close();
+    const db = openDb(file);
+    expect(columns(db).filter((c) => c === "reminded_at")).toHaveLength(1);
+    expect(columns(db)).toContain("state_changed_at");
+    db.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
   });
 });

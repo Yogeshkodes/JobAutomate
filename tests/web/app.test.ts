@@ -7,6 +7,7 @@ import { Vault } from "../../src/accounts/vault.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
+import { getPairingCode } from "../../src/telegram/pairing.js";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type Settings } from "../../src/config/settings.js";
 import { openDb } from "../../src/db/db.js";
 import { JobRepo, makeDedupKey, type JobRow } from "../../src/db/jobs.js";
@@ -170,6 +171,151 @@ const VALID_SETUP: Record<string, string | string[]> = {
   dailyEmailCap: "20",
 };
 
+const BOT_TOKEN = "123456789:AAH-bot_token_value-XYZ";
+
+describe("telegram and extension settings", () => {
+  test("a bot token is saved, kept when the field is blank, and never rendered", async () => {
+    const { app, paths } = setup();
+    expect((await post(app, "/setup", { ...VALID_SETUP, telegramBotToken: BOT_TOKEN })).status).toBe(302);
+    expect(loadSecrets(paths)?.telegramBotToken).toBe(BOT_TOKEN);
+
+    const html = await (await req(app, "/setup")).text();
+    expect(html).not.toContain(BOT_TOKEN);
+    expect(html).not.toContain("AAH-bot_token");
+    expect(html).toMatch(/<input[^>]*type="password"[^>]*name="telegramBotToken"[^>]*value=""/);
+    expect(html).toContain("A value is stored");
+
+    await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "", telegramBotToken: "" });
+    expect(loadSecrets(paths)?.telegramBotToken).toBe(BOT_TOKEN);
+  });
+
+  test("a failed save does not render the bot token back either", async () => {
+    const { app } = setup();
+    const res = await post(app, "/setup", { ...VALID_SETUP, telegramBotToken: BOT_TOKEN, fitThreshold: "999" });
+    expect(res.status).toBe(400);
+    expect(await res.text()).not.toContain(BOT_TOKEN);
+  });
+
+  test("a bot token with a space is rejected with a field error and nothing is saved", async () => {
+    const { app, paths } = setup();
+    const res = await post(app, "/setup", { ...VALID_SETUP, telegramBotToken: "bad token" });
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).not.toContain("bad token");
+    expect(loadSecrets(paths)?.telegramBotToken).toBeUndefined();
+  });
+
+  test("the pairing code and an unpaired state are shown", async () => {
+    const { app, paths } = setup();
+    const html = await (await req(app, "/setup")).text();
+    const code = getPairingCode(paths);
+    expect(html).toContain(code);
+    expect(html).toMatch(/Paired:\s*<strong>no<\/strong>/);
+    expect(html).toMatch(/<form id="unpair-form" method="post" action="\/telegram\/unpair">/);
+  });
+
+  test("the bound chat is shown as paired yes but its id is not rendered", async () => {
+    const { app, paths } = setup();
+    saveSecrets(paths, { ...SECRETS, telegramChatId: 987654321 });
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toMatch(/Paired:\s*<strong>yes<\/strong>/);
+    expect(html).not.toContain("987654321");
+  });
+
+  test("the extension token is generated on the first save, kept on later saves, and shown once", async () => {
+    const { app, paths } = setup({ secrets: false, profile: false });
+    expect((await post(app, "/setup", VALID_SETUP)).status).toBe(302);
+    const token = loadSecrets(paths)?.extensionToken ?? "";
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+
+    const first = await (await req(app, "/setup")).text();
+    expect(first).toContain(token);
+    const second = await (await req(app, "/setup")).text();
+    expect(second).not.toContain(token);
+    expect(second).toContain("A token is stored");
+
+    await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "" });
+    expect(loadSecrets(paths)?.extensionToken).toBe(token);
+    expect(await (await req(app, "/setup")).text()).not.toContain(token);
+  });
+
+  test("a token already stored (older secrets file with a token) is not replaced or shown", async () => {
+    const { app, paths } = setup();
+    const stored = "cd".repeat(32);
+    saveSecrets(paths, { ...SECRETS, extensionToken: stored });
+    await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "" });
+    expect(loadSecrets(paths)?.extensionToken).toBe(stored);
+    expect(await (await req(app, "/setup")).text()).not.toContain(stored);
+  });
+
+  test("Regenerate replaces the token, shows the new one once and never the old one", async () => {
+    const { app, paths, changed } = setup();
+    const old = "ab".repeat(32);
+    saveSecrets(paths, { ...SECRETS, extensionToken: old });
+    const res = await post(app, "/extension/regenerate", {});
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/setup?saved=1");
+    const fresh = loadSecrets(paths)?.extensionToken ?? "";
+    expect(fresh).toMatch(/^[0-9a-f]{64}$/);
+    expect(fresh).not.toBe(old);
+    expect(changed.at(-1)?.extensionToken).toBe(fresh);
+
+    const page = await (await req(app, "/setup")).text();
+    expect(page).toContain(fresh);
+    expect(page).not.toContain(old);
+    expect(await (await req(app, "/setup")).text()).not.toContain(fresh);
+    // The other secrets survive.
+    expect(loadSecrets(paths)).toMatchObject(SECRETS);
+  });
+
+  test("Regenerate without saved setup is refused", async () => {
+    const { app } = setup({ secrets: false, profile: false });
+    const res = await post(app, "/extension/regenerate", {});
+    expect(res.status).toBe(400);
+  });
+
+  test("Unpair clears the chat id, keeps the bot token and rotates the pairing code", async () => {
+    const { app, paths } = setup();
+    saveSecrets(paths, { ...SECRETS, telegramBotToken: BOT_TOKEN, telegramChatId: 555 });
+    const before = getPairingCode(paths);
+    const res = await post(app, "/telegram/unpair", {});
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/setup?saved=1");
+    const after = loadSecrets(paths);
+    expect(after?.telegramChatId).toBeUndefined();
+    expect(after?.telegramBotToken).toBe(BOT_TOKEN);
+    expect(after).toMatchObject(SECRETS);
+    expect(getPairingCode(paths)).not.toBe(before);
+    expect(await (await req(app, "/setup")).text()).toMatch(/Paired:\s*<strong>no<\/strong>/);
+  });
+
+  test("Unpair with nothing saved just rotates the code", async () => {
+    const { app, paths } = setup({ secrets: false, profile: false });
+    const before = getPairingCode(paths);
+    expect((await post(app, "/telegram/unpair", {})).status).toBe(302);
+    expect(getPairingCode(paths)).not.toBe(before);
+    expect(loadSecrets(paths)).toBeNull();
+  });
+
+  test("the new endpoints are POST only and obey the Host and Origin guards", async () => {
+    const { app, paths } = setup();
+    saveSecrets(paths, { ...SECRETS, telegramChatId: 5 });
+    expect((await req(app, "/telegram/unpair")).status).toBe(404);
+    expect((await req(app, "/extension/regenerate")).status).toBe(404);
+    const evil = await post(app, "/telegram/unpair", {}, { origin: "http://evil.example" });
+    expect(evil.status).toBe(403);
+    expect(loadSecrets(paths)?.telegramChatId).toBe(5);
+    const rebind = await post(app, "/extension/regenerate", {}, { host: "evil.example" });
+    expect(rebind.status).toBe(403);
+    expect(loadSecrets(paths)?.extensionToken).toBeUndefined();
+  });
+
+  test("the setup page is not cached by the browser", async () => {
+    const { app } = setup();
+    expect((await req(app, "/setup")).headers.get("cache-control")).toBe("no-store");
+  });
+});
+
 describe("routing and setup", () => {
   test("GET / redirects to /setup when not configured", async () => {
     const { app } = setup({ secrets: false, profile: false });
@@ -190,8 +336,9 @@ describe("routing and setup", () => {
     const res = await post(app, "/setup", VALID_SETUP);
     expect(res.status).toBe(302);
     expect(res.headers.get("location") ?? "").not.toContain("sk-ant");
-    expect(loadSecrets(paths)).toEqual(SECRETS);
-    expect(changed).toEqual([SECRETS]);
+    // The first save also creates the extension token.
+    expect(loadSecrets(paths)).toEqual({ ...SECRETS, extensionToken: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(changed).toEqual([loadSecrets(paths)]);
 
     const html = await (await req(app, "/setup")).text();
     expect(html).not.toContain("sk-ant-test");
@@ -204,7 +351,7 @@ describe("routing and setup", () => {
     const { app, paths } = setup();
     const res = await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "" });
     expect(res.status).toBe(302);
-    expect(loadSecrets(paths)).toEqual(SECRETS);
+    expect(loadSecrets(paths)).toMatchObject(SECRETS);
   });
 
   test("a new secret value replaces the stored one", async () => {

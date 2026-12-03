@@ -1,6 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
 
-const MIGRATIONS: string[] = [
+type Migration = string | ((db: DatabaseSync) => void);
+
+/** Adds a column only when the table does not have it yet, so a rerun (or a half-applied run) is harmless. */
+function addColumnIfMissing(db: DatabaseSync, table: string, column: string, definition: string): void {
+  const existing = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (existing.some((c) => c.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+const MIGRATIONS: Migration[] = [
   `
   CREATE TABLE jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -36,6 +45,12 @@ const MIGRATIONS: string[] = [
   // because jobs.state and applications.channel are plain TEXT columns without CHECK constraints.
   // The version bump marks databases that have been opened by Phase 2 code.
   `SELECT 1;`,
+  // Phase 3: reminders and expiry for jobs that wait on the user. Old rows keep NULL here (unknown);
+  // readers fall back to updated_at. The "expired" state needs no change (plain TEXT column).
+  (db) => {
+    addColumnIfMissing(db, "jobs", "reminded_at", "TEXT");
+    addColumnIfMissing(db, "jobs", "state_changed_at", "TEXT");
+  },
 ];
 
 /** Opens (or creates) the database and applies any migrations that have not run yet. */
@@ -46,11 +61,12 @@ export function openDb(file: string): DatabaseSync {
   const row = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number | null } | undefined;
   const current = row?.v ?? 0;
   for (let i = current; i < MIGRATIONS.length; i++) {
-    const sql = MIGRATIONS[i];
-    if (sql === undefined) continue;
+    const migration = MIGRATIONS[i];
+    if (migration === undefined) continue;
     db.exec("BEGIN");
     try {
-      db.exec(sql);
+      if (typeof migration === "string") db.exec(migration);
+      else migration(db);
       db.prepare("INSERT INTO schema_version (version) VALUES (?)").run(i + 1);
       db.exec("COMMIT");
     } catch (err) {

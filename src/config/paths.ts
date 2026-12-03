@@ -15,6 +15,8 @@ export type Paths = {
   /** AES key for the login vault. Created on first use. */
   vaultKeyFile: string;
   vaultFile: string;
+  /** Telegram poll offset, message-to-job map and pairing code. Created on first use. */
+  telegramStateFile: string;
 };
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -43,5 +45,6 @@ export function resolvePaths(dataDir: string = defaultDataDir()): Paths {
     screenshotsDir,
     vaultKeyFile: path.join(resolved, "vault.key"),
     vaultFile: path.join(resolved, "vault.json"),
+    telegramStateFile: path.join(resolved, "telegram-state.json"),
   };
 }

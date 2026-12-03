@@ -1,4 +1,4 @@
-import { SecretsSchema, type Secrets } from "../config/secrets.js";
+import { generateExtensionToken, SecretsSchema, type Secrets } from "../config/secrets.js";
 import { SettingsSchema, type Settings } from "../config/settings.js";
 import { emptyProfile, ProfileSchema, type Profile } from "../profile/schema.js";
 
@@ -105,7 +105,7 @@ function list(body: RawBody, name: string): string[] {
   return items.map((i) => (typeof i === "string" ? i : ""));
 }
 
-export type SubmittedSetup = { form: SetupForm; apiKey: string; appPassword: string };
+export type SubmittedSetup = { form: SetupForm; apiKey: string; appPassword: string; botToken: string };
 
 export function readSetupBody(body: RawBody): SubmittedSetup {
   const rows = <T>(names: string[], make: (cells: string[]) => T): T[] => {
@@ -116,6 +116,7 @@ export function readSetupBody(body: RawBody): SubmittedSetup {
   return {
     apiKey: str(body, "anthropicApiKey").trim(),
     appPassword: str(body, "gmailAppPassword").trim(),
+    botToken: str(body, "telegramBotToken").trim(),
     form: {
       gmailAddress: str(body, "gmailAddress").trim(),
       fullName: str(body, "fullName").trim(),
@@ -180,10 +181,15 @@ export type ParsedSetup =
   | { ok: true; secrets: Secrets; profile: Profile; settings: Settings }
   | { ok: false; errors: FieldErrors };
 
-/** Validates the whole form against the zod schemas. A blank secret keeps the stored one. */
+/**
+ * Validates the whole form against the zod schemas. A blank secret keeps the stored one. The chat id
+ * is never part of the form (only pairing or Unpair changes it), and the extension token is created
+ * here only when none exists yet; `makeToken` is injectable for tests.
+ */
 export function parseSetup(
   submitted: SubmittedSetup,
   existing: { secrets: Secrets | null; profile: Profile | null; settings: Settings },
+  makeToken: () => string = generateExtensionToken,
 ): ParsedSetup {
   const { form } = submitted;
   const errors: FieldErrors = {};
@@ -192,6 +198,9 @@ export function parseSetup(
     anthropicApiKey: submitted.apiKey || existing.secrets?.anthropicApiKey || "",
     gmailAddress: form.gmailAddress || existing.secrets?.gmailAddress || "",
     gmailAppPassword: submitted.appPassword || existing.secrets?.gmailAppPassword || "",
+    telegramBotToken: submitted.botToken || existing.secrets?.telegramBotToken,
+    telegramChatId: existing.secrets?.telegramChatId,
+    extensionToken: existing.secrets?.extensionToken ?? makeToken(),
   });
   if (!secrets.success) {
     // Only the path and zod's generic message are shown, never the value.

@@ -10,7 +10,8 @@ export type JobState =
   | "ready"
   | "sent"
   | "practiced"
-  | "failed";
+  | "failed"
+  | "expired";
 
 export type JobRow = {
   id: number;
@@ -26,6 +27,13 @@ export type JobRow = {
   pendingData: string | null;
   /** How many times this job's draft email failed the fact check. Never reset. */
   factCheckRounds: number;
+  /** When the user was last reminded about this job (Telegram sweep); null if never. */
+  remindedAt: string | null;
+  /**
+   * When `state` last changed. Set at insert and by `JobRepo.update` on a real state change; null
+   * only on rows that predate migration 4, where readers use `updatedAt` instead.
+   */
+  stateChangedAt: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -50,7 +58,7 @@ type ApplicationPatch = Partial<Pick<ApplicationRow, "status" | "payloadJson" | 
 type JobPatch = Partial<
   Pick<
     JobRow,
-    "state" | "reason" | "triageJson" | "pendingQuestion" | "pendingData" | "factCheckRounds" | "dedupKey" | "sourceText"
+    "state" | "reason" | "triageJson" | "pendingQuestion" | "pendingData" | "factCheckRounds" | "dedupKey" | "sourceText" | "remindedAt"
   >
 >;
 
@@ -63,6 +71,7 @@ const PATCH_COLUMNS: Record<keyof JobPatch, string> = {
   factCheckRounds: "fact_check_rounds",
   dedupKey: "dedup_key",
   sourceText: "source_text",
+  remindedAt: "reminded_at",
 };
 
 /** Same company + role written with different case, spacing or punctuation gives the same key. */
@@ -107,6 +116,8 @@ function toJob(r: Raw): JobRow {
     pendingQuestion: r["pending_question"] as string | null,
     pendingData: r["pending_data"] as string | null,
     factCheckRounds: r["fact_check_rounds"] as number,
+    remindedAt: (r["reminded_at"] as string | null | undefined) ?? null,
+    stateChangedAt: (r["state_changed_at"] as string | null | undefined) ?? null,
     createdAt: r["created_at"] as string,
     updatedAt: r["updated_at"] as string,
   };
@@ -136,10 +147,10 @@ export class JobRepo {
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
-        `INSERT INTO jobs (source_kind, source_text, source_url, state, created_at, updated_at)
-         VALUES (?, ?, ?, 'new', ?, ?)`,
+        `INSERT INTO jobs (source_kind, source_text, source_url, state, state_changed_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'new', ?, ?, ?)`,
       )
-      .run(input.sourceKind, input.sourceText, input.sourceUrl, now, now);
+      .run(input.sourceKind, input.sourceText, input.sourceUrl, now, now, now);
     return this.mustGet(Number(res.lastInsertRowid));
   }
 
@@ -153,6 +164,7 @@ export class JobRepo {
   }
 
   update(id: number, patch: JobPatch): JobRow {
+    const now = new Date().toISOString();
     const sets: string[] = [];
     const values: (string | number | null)[] = [];
     for (const key of Object.keys(PATCH_COLUMNS) as (keyof JobPatch)[]) {
@@ -162,8 +174,17 @@ export class JobRepo {
         values.push(value);
       }
     }
+    if (patch.state !== undefined) {
+      // Only a real change counts: re-saving the same state must not restart the reminder clock.
+      const current = this.db.prepare("SELECT state FROM jobs WHERE id = ?").get(id) as { state: string } | undefined;
+      if (current === undefined) throw new Error(`Job ${id} not found`);
+      if (current.state !== patch.state) {
+        sets.push("state_changed_at = ?");
+        values.push(now);
+      }
+    }
     sets.push("updated_at = ?");
-    values.push(new Date().toISOString());
+    values.push(now);
     const res = this.db.prepare(`UPDATE jobs SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
     if (res.changes === 0) throw new Error(`Job ${id} not found`);
     return this.mustGet(id);

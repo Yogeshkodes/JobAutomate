@@ -3,7 +3,7 @@ import path from "node:path";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { TriageSchema, type Triage } from "../ai/types.js";
-import { loadSecrets, saveSecrets, type Secrets } from "../config/secrets.js";
+import { generateExtensionToken, loadSecrets, saveSecrets, type Secrets } from "../config/secrets.js";
 import { saveSettings } from "../config/settings.js";
 import type { JobRow } from "../db/jobs.js";
 import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../intake/intake.js";
@@ -24,6 +24,7 @@ import {
   type PipelineDeps,
 } from "../pipeline/processJob.js";
 import { addResume, loadProfile, resumePath, saveProfile } from "../profile/store.js";
+import { getPairingCode, rotatePairingCode } from "../telegram/pairing.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
 import { renderJob, renderJobs, renderLogins, renderReveal, renderSetup, type JobSummary } from "./views.js";
 
@@ -159,9 +160,28 @@ export function createApp(deps: AppDeps): Hono {
     onError: (c) => c.text("That upload is too large (5 MB limit).", 413),
   });
 
+  // Nothing on these pages may be kept by the browser or a proxy: one of them can show a password
+  // or the extension token.
+  const noStore = async (c: Context, next: () => Promise<void>) => {
+    await next();
+    c.header("Cache-Control", "no-store");
+  };
+  app.use("/setup", noStore);
+
+  // A freshly created extension token is shown on the next view of the setup page, once, and then
+  // forgotten. It lives only in memory: after a restart the user regenerates instead.
+  let freshExtensionToken: string | null = null;
+
   function setupPage(
     c: Context,
-    opts: { form?: SetupForm; errors?: FieldErrors; notice?: string; resumeError?: string; status?: 200 | 400 } = {},
+    opts: {
+      form?: SetupForm;
+      errors?: FieldErrors;
+      notice?: string;
+      resumeError?: string;
+      newExtensionToken?: string;
+      status?: 200 | 400;
+    } = {},
   ) {
     const secrets = loadSecrets(deps.paths);
     const profile = deps.getProfile();
@@ -173,6 +193,11 @@ export function createApp(deps: AppDeps): Hono {
         ...(opts.resumeError !== undefined ? { resumeError: opts.resumeError } : {}),
         hasApiKey: secrets !== null,
         hasAppPassword: secrets !== null,
+        hasBotToken: secrets?.telegramBotToken !== undefined,
+        pairingCode: getPairingCode(deps.paths),
+        paired: secrets?.telegramChatId !== undefined,
+        hasExtensionToken: secrets?.extensionToken !== undefined,
+        ...(opts.newExtensionToken !== undefined ? { newExtensionToken: opts.newExtensionToken } : {}),
         resumes: profile.resumes,
       }),
       opts.status ?? 200,
@@ -230,21 +255,54 @@ export function createApp(deps: AppDeps): Hono {
     return c.redirect(ready ? "/jobs" : "/setup");
   });
 
-  app.get("/setup", (c) => setupPage(c, c.req.query("saved") === "1" ? { notice: "Saved." } : {}));
+  app.get("/setup", (c) => {
+    const newExtensionToken = freshExtensionToken ?? undefined;
+    freshExtensionToken = null;
+    return setupPage(c, {
+      ...(c.req.query("saved") === "1" ? { notice: "Saved." } : {}),
+      ...(newExtensionToken !== undefined ? { newExtensionToken } : {}),
+    });
+  });
 
   app.post("/setup", async (c) => {
     const submitted = readSetupBody(await c.req.parseBody({ all: true }));
+    const stored = loadSecrets(deps.paths);
     const parsed = parseSetup(submitted, {
-      secrets: loadSecrets(deps.paths),
+      secrets: stored,
       profile: deps.getProfile(),
       settings: deps.getSettings(),
     });
     if (!parsed.ok) return setupPage(c, { form: submitted.form, errors: parsed.errors, status: 400 });
 
     saveSecrets(deps.paths, parsed.secrets);
+    // Only the first save creates a token; later saves keep the stored one and show nothing.
+    if (stored?.extensionToken === undefined) freshExtensionToken = parsed.secrets.extensionToken ?? null;
     saveProfile(deps.paths, parsed.profile);
     saveSettings(deps.paths, parsed.settings);
     deps.onSecretsChanged(parsed.secrets);
+    return c.redirect("/setup?saved=1");
+  });
+
+  app.post("/telegram/unpair", (c) => {
+    const secrets = loadSecrets(deps.paths);
+    if (secrets !== null) {
+      const { telegramChatId: _bound, ...rest } = secrets;
+      saveSecrets(deps.paths, rest);
+      deps.onSecretsChanged(rest);
+    }
+    rotatePairingCode(deps.paths);
+    return c.redirect("/setup?saved=1");
+  });
+
+  app.post("/extension/regenerate", (c) => {
+    const secrets = loadSecrets(deps.paths);
+    if (secrets === null) {
+      return setupPage(c, { notice: "Save your setup first. The extension token is created with it.", status: 400 });
+    }
+    const updated = { ...secrets, extensionToken: generateExtensionToken() };
+    saveSecrets(deps.paths, updated);
+    deps.onSecretsChanged(updated);
+    freshExtensionToken = updated.extensionToken;
     return c.redirect("/setup?saved=1");
   });
 
@@ -279,11 +337,6 @@ export function createApp(deps: AppDeps): Hono {
     return c.redirect("/setup?saved=1");
   });
 
-  // Nothing on these pages may be kept by the browser or a proxy: one of them can show a password.
-  const noStore = async (c: Context, next: () => Promise<void>) => {
-    await next();
-    c.header("Cache-Control", "no-store");
-  };
   app.use("/logins", noStore);
   app.use("/logins/*", noStore);
 
