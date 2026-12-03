@@ -1,0 +1,21 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+coverage/
+
+# Local user data: secrets, profile, resumes, database, browser profiles
+.env
+.env.*
+!.env.example
+data/
+secrets/
+*.sqlite
+*.sqlite3
+*.db
+browser-profile/
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
