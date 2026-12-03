@@ -45,7 +45,12 @@ export async function findApplicationForm(
   if (!start) return notFound(startUrl, "That is not a web address the tool can open.");
   if (isLinkedIn(start)) return linkedinBlocker(startUrl);
 
-  const guard = await installLinkedInGuard(page);
+  let guard: LinkedInGuard;
+  try {
+    guard = await installLinkedInGuard(page);
+  } catch (err) {
+    return notFound(startUrl, `The page could not be prepared (${describeError(err)}).`);
+  }
   try {
     return await discover(page, start, guard);
   } catch (err) {
@@ -124,7 +129,13 @@ async function installLinkedInGuard(page: Page): Promise<LinkedInGuard> {
 
   const context = page.context();
   await page.route("**/*", handler);
-  await context.route("**/*", handler);
+  try {
+    await context.route("**/*", handler);
+  } catch (err) {
+    // Never leave the page route behind if the context route could not be installed.
+    await page.unroute("**/*", handler).catch(ignoreClosedPage);
+    throw err;
+  }
   return {
     get blockedNavigation() {
       return blockedNavigation;
