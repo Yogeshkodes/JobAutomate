@@ -16,24 +16,47 @@ export type FieldKind =
 /** One question on an application form, as the filler needs to see it. */
 export type FieldDescriptor = {
   /**
-   * Stable key. The extractor writes it to the control as `data-ja-id`, so the filler finds the
-   * control with `[data-ja-id="<id>"]`. A radio group puts the same id on every radio; each radio
-   * also carries `data-ja-option` with the text listed in `options`.
+   * Stable key, always a safe token (`[a-z0-9_-]`, at most 60 characters). The extractor writes
+   * it to the control as `data-ja-id`. Find the control with `fieldSelector(id)`, never by
+   * building a selector from page text. A radio group puts the same id on every radio.
    */
   id: string;
   label: string;
   kind: FieldKind;
   required: boolean;
-  /** Choices for select and radio fields; empty for everything else. */
+  /** Choices as the page shows them: select options and radio labels. Empty for other kinds. */
   options: string[];
+  /**
+   * Radio fields only: `optionTokens[i]` is the safe token for `options[i]`, written on that
+   * radio as `data-ja-option`. Pick a radio with `fieldSelector(id, optionTokens[i])`. Empty for
+   * every other kind (a select is filled by option text).
+   */
+  optionTokens: string[];
   /** The control's `name` attribute, or null when it has none. */
   name: string | null;
 };
 
 /** Attribute the extractor writes on each control so the filler can find it again. */
 export const FIELD_ID_ATTRIBUTE = "data-ja-id";
-/** Attribute on each radio button with the option text it stands for. */
+/** Attribute on each radio button with the safe token of the option text it stands for. */
 export const FIELD_OPTION_ATTRIBUTE = "data-ja-option";
+
+const SAFE_TOKEN = /^[a-z0-9_-]+$/;
+
+/**
+ * The only way to build a selector for an extracted control. Ids and option tokens are made of
+ * `[a-z0-9_-]` by the extractor, so they cannot break out of the quotes; anything else is
+ * refused, which keeps page text from steering the filler to another control.
+ */
+export function fieldSelector(id: string, optionToken?: string): string {
+  if (!SAFE_TOKEN.test(id)) throw new Error("Unsafe field id.");
+  let selector = `[${FIELD_ID_ATTRIBUTE}="${id}"]`;
+  if (optionToken !== undefined) {
+    if (!SAFE_TOKEN.test(optionToken)) throw new Error("Unsafe option token.");
+    selector += `[${FIELD_OPTION_ATTRIBUTE}="${optionToken}"]`;
+  }
+  return selector;
+}
 
 /**
  * Runs in the page with the form element as its argument (used with `Locator.evaluate`).
@@ -60,12 +83,19 @@ const EXTRACT_SCRIPT = `(form) => {
   const NOT_FIELDS = ["hidden", "submit", "button", "reset", "image", "password"];
   const KINDS = { email: "email", tel: "tel", url: "url", number: "number", date: "date", file: "file", radio: "radio", checkbox: "checkbox" };
 
-  // Text of a label without the controls inside it, split into words and a "required" star.
+  // Every label source goes through here: it takes out the required markers ("*" and
+  // "(required)"), drops a trailing colon, and reports whether a marker was there.
+  const parseLabel = (source) => {
+    const raw = clean(source);
+    const starred = raw.includes("*") || /\\(\\s*required\\s*\\)/i.test(raw);
+    const stripped = raw.replace(/\\(\\s*required\\s*\\)/gi, " ").replace(/\\*/g, " ");
+    return { text: clean(stripped).replace(/\\s*:$/, ""), starred };
+  };
+  // Text of a label without the controls inside it.
   const readLabel = (label) => {
     const copy = label.cloneNode(true);
     for (const inner of copy.querySelectorAll("input, select, textarea, button")) inner.remove();
-    const raw = clean(copy.textContent);
-    return { text: clean(raw.replace(/\\*/g, "")).replace(/\\s*:$/, ""), starred: raw.includes("*") };
+    return parseLabel(copy.textContent);
   };
   const labelFor = (el) => {
     if (!el.id) return null;
@@ -73,7 +103,16 @@ const EXTRACT_SCRIPT = `(form) => {
     return match || null;
   };
   const byIds = (el, ids) =>
-    clean(ids.split(/\\s+/).map((id) => { const t = el.ownerDocument.getElementById(id); return t ? t.textContent : ""; }).join(" "));
+    parseLabel(ids.split(/\\s+/).map((id) => { const t = el.ownerDocument.getElementById(id); return t ? t.textContent : ""; }).join(" "));
+
+  // First of these that has text: aria-label, then aria-labelledby, on the given element.
+  const ariaLabel = (holder, reader) => {
+    const aria = parseLabel(holder.getAttribute("aria-label"));
+    if (aria.text) return aria;
+    const by = holder.getAttribute("aria-labelledby");
+    const byText = by ? byIds(reader, by) : null;
+    return byText && byText.text ? byText : null;
+  };
 
   // label[for], wrapping label, aria-label, aria-labelledby, placeholder, name.
   const resolveLabel = (el) => {
@@ -82,15 +121,11 @@ const EXTRACT_SCRIPT = `(form) => {
       const read = readLabel(labelled);
       if (read.text) return read;
     }
-    const aria = clean(el.getAttribute("aria-label"));
-    if (aria) return { text: aria, starred: false };
-    const by = el.getAttribute("aria-labelledby");
-    const byText = by ? byIds(el, by) : "";
-    if (byText) return { text: byText, starred: false };
-    const placeholder = clean(el.getAttribute("placeholder"));
-    if (placeholder) return { text: placeholder, starred: false };
-    const name = clean(el.getAttribute("name"));
-    return { text: name, starred: false };
+    const aria = ariaLabel(el, el);
+    if (aria) return aria;
+    const placeholder = parseLabel(el.getAttribute("placeholder"));
+    if (placeholder.text) return placeholder;
+    return { text: clean(el.getAttribute("name")), starred: false };
   };
 
   const groupLabel = (radios) => {
@@ -102,11 +137,8 @@ const EXTRACT_SCRIPT = `(form) => {
     }
     const group = first.closest('[role="radiogroup"]');
     if (group) {
-      const aria = clean(group.getAttribute("aria-label"));
-      if (aria) return { text: aria, starred: false };
-      const by = group.getAttribute("aria-labelledby");
-      const byText = by ? byIds(first, by) : "";
-      if (byText) return { text: byText, starred: false };
+      const aria = ariaLabel(group, first);
+      if (aria) return aria;
     }
     return { text: clean(first.getAttribute("name")), starred: false };
   };
@@ -120,13 +152,46 @@ const EXTRACT_SCRIPT = `(form) => {
     return clean(radio.getAttribute("aria-label")) || clean(radio.value);
   };
 
-  const used = new Set();
-  const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  const uniqueId = (base) => {
+  // Ids and option tokens end up inside selectors, so they are cut down to [a-z0-9_-]. Page text
+  // never reaches a selector in any other form.
+  const MAX_TOKEN = 60;
+  const toToken = (s) =>
+    (s || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/-{2,}/g, "-").replace(/^-+/, "").slice(0, MAX_TOKEN).replace(/-+$/, "");
+  const firstToken = (candidates, fallback) => {
+    for (const candidate of candidates) {
+      const token = toToken(candidate);
+      if (token) return token;
+    }
+    return fallback;
+  };
+  const uniqueIn = (taken, base) => {
     let candidate = base;
-    for (let n = 2; used.has(candidate); n++) candidate = base + "-" + n;
-    used.add(candidate);
+    for (let n = 2; taken.has(candidate); n++) {
+      const suffix = "-" + n;
+      candidate = base.slice(0, MAX_TOKEN - suffix.length) + suffix;
+    }
+    taken.add(candidate);
     return candidate;
+  };
+  const used = new Set();
+  const uniqueId = (base) => uniqueIn(used, base);
+
+  // A file input is often hidden (display:none) behind a styled upload button. It counts when it
+  // sits in a visible spot and a visible label, button or [role=button] stands for it: wraps it,
+  // has for="<its id>", or has aria-controls="<its id>". An input inside a hidden step or
+  // section, or whose button is hidden too, does not count.
+  const fileUsable = (el) => {
+    if (isVisible(el)) return true;
+    if (el.parentElement && !isVisible(el.parentElement)) return false;
+    const triggers = Array.from(el.labels || []);
+    const wrapper = el.closest("button, [role='button']");
+    if (wrapper) triggers.push(wrapper);
+    if (el.id) {
+      for (const candidate of el.ownerDocument.querySelectorAll("label[aria-controls], button[aria-controls], [role='button'][aria-controls]")) {
+        if (candidate.getAttribute("aria-controls").split(/\\s+/).includes(el.id)) triggers.push(candidate);
+      }
+    }
+    return triggers.some(isVisible);
   };
 
   const usable = (el) => {
@@ -134,8 +199,7 @@ const EXTRACT_SCRIPT = `(form) => {
     if (el.tagName === "INPUT") {
       const type = (el.getAttribute("type") || "text").toLowerCase();
       if (NOT_FIELDS.includes(type)) return false;
-      // File inputs are often hidden behind a styled button, so they count even when invisible.
-      return type === "file" || isVisible(el);
+      return type === "file" ? fileUsable(el) : isVisible(el);
     }
     return (el.tagName === "TEXTAREA" || el.tagName === "SELECT") && isVisible(el);
   };
@@ -164,13 +228,19 @@ const EXTRACT_SCRIPT = `(form) => {
     if (entry.group) {
       const radios = entry.group.radios;
       const label = groupLabel(radios);
-      const id = uniqueId(entry.name);
+      const id = uniqueId(firstToken([entry.name], "field"));
       const options = [];
+      const optionTokens = [];
+      const tokensTaken = new Set();
       for (const radio of radios) {
         const text = radioOptionText(radio);
         radio.setAttribute(ID_ATTR, id);
-        radio.setAttribute(OPTION_ATTR, text);
-        if (text) options.push(text);
+        // A radio with no text cannot be chosen by text, so it gets no option mark.
+        if (!text) continue;
+        const token = uniqueIn(tokensTaken, firstToken([text], "option"));
+        radio.setAttribute(OPTION_ATTR, token);
+        options.push(text);
+        optionTokens.push(token);
       }
       result.push({
         id,
@@ -178,6 +248,7 @@ const EXTRACT_SCRIPT = `(form) => {
         kind: "radio",
         required: label.starred || radios.some((r) => r.required),
         options,
+        optionTokens,
         name: entry.name,
       });
       continue;
@@ -188,7 +259,7 @@ const EXTRACT_SCRIPT = `(form) => {
     const type = el.tagName === "INPUT" ? el.type : el.tagName.toLowerCase();
     const kind = el.tagName === "TEXTAREA" ? "textarea" : el.tagName === "SELECT" ? "select" : KINDS[type] || "text";
     const text = label.text || (kind === "text" ? "" : kind);
-    const id = uniqueId(entry.name || el.id || slug(text) || kind);
+    const id = uniqueId(firstToken([entry.name, el.id, text], "field"));
     el.setAttribute(ID_ATTR, id);
 
     let options = [];
@@ -205,6 +276,7 @@ const EXTRACT_SCRIPT = `(form) => {
       kind,
       required: el.required === true || el.getAttribute("aria-required") === "true" || label.starred,
       options,
+      optionTokens: [],
       name: entry.name,
     });
   }
@@ -212,12 +284,14 @@ const EXTRACT_SCRIPT = `(form) => {
 }`;
 
 /**
- * Lists the fields of a form that a person could fill: visible and enabled controls (file
- * inputs count even when a styled button hides them). Hidden, disabled, button and password
- * controls are left out. A radio group is one field whose options are its radio labels; a
- * select's empty "choose one" entry is not an option.
+ * Lists the fields of a form that a person could fill: visible and enabled controls. A hidden
+ * file input counts only when a visible label or button stands for it (a styled upload button).
+ * Hidden, disabled, button and password controls are left out. A radio group is one field whose
+ * options are its radio labels; a select's empty "choose one" entry is not an option. A `*` or
+ * "(required)" in any label source marks the field required and is removed from the label.
  *
  * Side effect: writes `data-ja-id` (and `data-ja-option` on radios) on the page's controls.
+ * Both values are safe tokens; build selectors with `fieldSelector`.
  */
 export async function extractFields(handle: FormHandle): Promise<FieldDescriptor[]> {
   // Playwright calls a real function with the element; a bare string would only be evaluated.

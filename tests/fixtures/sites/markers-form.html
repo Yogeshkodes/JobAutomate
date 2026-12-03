@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Required markers form</title>
+</head>
+<body>
+  <h1>Apply for Data Engineer</h1>
+  <form method="post" action="/markers-form.html">
+    <input type="tel" name="phone" aria-label="Phone number *">
+
+    <span id="fn-label">Full name (required)</span>
+    <input type="text" name="fullname" aria-labelledby="fn-label">
+
+    <span id="nick-label">Nickname</span>
+    <input type="text" name="nickname" aria-labelledby="nick-label">
+
+    <input type="text" name="city" placeholder="Current city *">
+
+    <label>Email address (Required) <input type="email" name="email"></label>
+
+    <label for="notice">Notice period (required):</label>
+    <input id="notice" type="text" name="notice">
+
+    <div role="radiogroup" aria-label="Relocation (required)">
+      <label><input type="radio" name="relocate" value="yes"> Yes</label>
+      <label><input type="radio" name="relocate" value="no"> No</label>
+    </div>
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>

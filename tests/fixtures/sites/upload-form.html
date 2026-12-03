@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Styled upload buttons</title>
+  <style>.btn { border: 1px solid #333; padding: 4px 8px; display: inline-block; }</style>
+</head>
+<body>
+  <h1>Apply for Backend Developer</h1>
+  <form method="post" action="/upload-form.html" enctype="multipart/form-data">
+    <label>Full name <input type="text" name="full_name"></label>
+
+    <!-- Label styled as a button, pointing at a hidden input. -->
+    <label for="resume" class="btn">Upload resume</label>
+    <input id="resume" name="resume" type="file" style="display: none" required>
+
+    <!-- Hidden input inside a wrapping label styled as a button. -->
+    <label class="btn">Upload portfolio <input name="portfolio" type="file" hidden></label>
+
+    <!-- Button that points at a hidden input with aria-controls. -->
+    <button type="button" class="btn" aria-controls="transcript">Add transcript</button>
+    <input id="transcript" name="transcript" type="file" style="display: none">
+
+    <!-- Hidden input that nothing visible points at. -->
+    <input name="orphan" type="file" style="display: none">
+
+    <!-- A later step that is not shown yet. -->
+    <div id="step-2" style="display: none">
+      <label for="final-cv" class="btn">Upload final CV</label>
+      <input id="final-cv" name="final_cv" type="file" hidden required>
+      <input name="late_note" type="file" style="display: none">
+    </div>
+
+    <!-- A section hidden with visibility, holding a file input and its own label. -->
+    <div style="visibility: hidden">
+      <label for="ghost" class="btn">Ghost upload</label>
+      <input id="ghost" name="ghost" type="file" style="display: none">
+    </div>
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>
