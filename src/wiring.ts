@@ -1,0 +1,93 @@
+import Anthropic from "@anthropic-ai/sdk";
+import { createClaudeAi } from "./ai/claude.js";
+import type { Ai } from "./ai/types.js";
+import { createGmailSender, type EmailSender } from "./apply/emailSender.js";
+import type { Secrets } from "./config/secrets.js";
+import type { Settings } from "./config/settings.js";
+import type { FetchFn } from "./intake/intake.js";
+import type { Profile } from "./profile/schema.js";
+
+export const DEFAULT_PORT = 4477;
+export const SETUP_REQUIRED_MESSAGE = "Finish setup first";
+
+export type ServiceFactories = {
+  makeAi(secrets: Secrets, getSettings: () => Settings): Ai;
+  makeSender(secrets: Secrets, fromName: string): EmailSender;
+};
+
+export const liveFactories: ServiceFactories = {
+  makeAi(secrets, getSettings) {
+    const client = new Anthropic({ apiKey: secrets.anthropicApiKey });
+    // Settings are read per call so a model change on the setup page applies without a restart.
+    return {
+      triage: (input, profile) => createClaudeAi(client, getSettings()).triage(input, profile),
+      writeEmail: (job, profile, resumeLabel) =>
+        createClaudeAi(client, getSettings()).writeEmail(job, profile, resumeLabel),
+    };
+  },
+  makeSender: (secrets, fromName) => createGmailSender(secrets, fromName),
+};
+
+export type Services = {
+  /** Delegates to whatever client is current, so the web app can hold one stable reference. */
+  ai: Ai;
+  sender: EmailSender;
+  onSecretsChanged(secrets: Secrets): void;
+};
+
+/**
+ * Builds the AI and email sender. Until secrets exist both are stubs that throw a plain
+ * Error, which the pipeline records as a failed job. Saving secrets swaps in the real ones.
+ */
+export function createServices(
+  initial: Secrets | null,
+  getProfile: () => Profile,
+  getSettings: () => Settings,
+  factories: ServiceFactories = liveFactories,
+): Services {
+  const stub = async (): Promise<never> => {
+    throw new Error(SETUP_REQUIRED_MESSAGE);
+  };
+  let ai: Ai = { triage: stub, writeEmail: stub };
+  let sender: EmailSender = { send: stub };
+
+  const rebuild = (secrets: Secrets): void => {
+    ai = factories.makeAi(secrets, getSettings);
+    sender = factories.makeSender(secrets, getProfile().fullName);
+  };
+  if (initial) rebuild(initial);
+
+  return {
+    ai: {
+      triage: (input, profile) => ai.triage(input, profile),
+      writeEmail: (job, profile, resumeLabel) => ai.writeEmail(job, profile, resumeLabel),
+    },
+    sender: { send: (mail) => sender.send(mail) },
+    onSecretsChanged: rebuild,
+  };
+}
+
+type FetchImpl = (
+  url: string,
+  init: { redirect: "manual"; signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+
+/**
+ * Fetch for pasted public URLs. Redirects are not followed, so a link that bounces to
+ * LinkedIn is never opened; the 3xx answer counts as "not ok" and intake reports it.
+ */
+export function createFetchFn(fetchImpl: FetchImpl = fetch): FetchFn {
+  return (url, init) =>
+    fetchImpl(url, { redirect: "manual", ...(init?.signal ? { signal: init.signal } : {}) });
+}
+
+/** Reads JOBAUTOMATE_PORT; throws a readable error for anything that is not a valid port. */
+export function parsePort(raw: string | undefined): number {
+  const value = raw?.trim();
+  if (!value) return DEFAULT_PORT;
+  const port = /^\d{1,5}$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`JOBAUTOMATE_PORT must be a number from 1 to 65535 (got "${value}").`);
+  }
+  return port;
+}
