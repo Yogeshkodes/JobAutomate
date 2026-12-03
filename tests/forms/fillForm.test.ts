@@ -457,4 +457,68 @@ describe("fillAndSubmit", () => {
       expect(server.submissions).toEqual([]);
     });
   });
+
+  describe("write-ahead hook (beforeRealClick)", () => {
+    it("runs once, before the real submit click reaches the site", async () => {
+      const handle = await open("/rich-form.html");
+      const calls: number[] = [];
+      const outcome = await fillAndSubmit(handle, richPlan(), resumeFile(), {
+        practiceMode: false,
+        screenshotPath: shotPath(),
+        beforeRealClick: () => {
+          calls.push(server.submissions.length);
+        },
+      });
+
+      expect(outcome.kind).toBe("submitted");
+      expect(calls).toEqual([0]);
+      expect(server.submissions).toHaveLength(1);
+    });
+
+    it("runs once, before the first real Next click of a multi-step form", async () => {
+      const handle = await open("/next-posts-then-breaks.html");
+      const calls: number[] = [];
+      await fillAndSubmit(handle, plan({ full_name: "Jane Doe", email: "jane@example.test", phone: "123" }, []), resumeFile(), {
+        practiceMode: false,
+        screenshotPath: shotPath(),
+        settleTimeoutMs: 1_000,
+        beforeRealClick: () => {
+          calls.push(server.submissions.length);
+        },
+      });
+
+      expect(calls).toEqual([0]);
+      expect(server.submissions).toHaveLength(1);
+    });
+
+    it("never runs in practice mode", async () => {
+      const handle = await open("/multi-step.html");
+      let calls = 0;
+      const outcome = await fillAndSubmit(handle, plan({ full_name: "Jane Doe", email: "jane@example.test", why: "x" }), resumeFile(), {
+        practiceMode: true,
+        screenshotPath: shotPath(),
+        beforeRealClick: () => {
+          calls += 1;
+        },
+      });
+
+      expect(outcome.kind).toBe("practiced");
+      expect(calls).toBe(0);
+      expect(server.submissions).toEqual([]);
+    });
+
+    it("clicks nothing when the hook fails", async () => {
+      const handle = await open("/rich-form.html");
+      const outcome = await fillAndSubmit(handle, richPlan(), resumeFile(), {
+        practiceMode: false,
+        screenshotPath: shotPath(),
+        beforeRealClick: () => {
+          throw new Error("disk full");
+        },
+      });
+
+      expect(outcome.kind).toBe("error");
+      expect(server.submissions).toEqual([]);
+    });
+  });
 });

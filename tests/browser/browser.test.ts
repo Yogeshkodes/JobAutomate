@@ -79,3 +79,17 @@ describe("browser launcher and fixture server", () => {
     }
   });
 });
+
+describe("app browser options", () => {
+  it("leaves Ctrl+C, SIGTERM and SIGHUP to the app's own shutdown", async () => {
+    const { appBrowserOptions } = await import("../../src/browser/browser.js");
+    const { DEFAULT_SETTINGS } = await import("../../src/config/settings.js");
+    expect(appBrowserOptions(DEFAULT_SETTINGS)).toMatchObject({
+      headless: DEFAULT_SETTINGS.browserHeadless,
+      serviceWorkers: "block",
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
+    });
+  });
+});

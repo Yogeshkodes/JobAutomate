@@ -35,11 +35,17 @@ export type ApplicationRow = {
   jobId: number;
   channel: Channel;
   target: string;
-  status: "sent" | "practiced" | "failed";
+  /**
+   * `submitting`: written just before a real form click (I1). A crash leaves it behind, and the
+   * next start turns it into an unconfirmed failure, because the application may have gone out.
+   */
+  status: "sent" | "practiced" | "failed" | "submitting";
   payloadJson: string;
   error: string | null;
   createdAt: string;
 };
+
+type ApplicationPatch = Partial<Pick<ApplicationRow, "status" | "payloadJson" | "error">>;
 
 type JobPatch = Partial<
   Pick<
@@ -213,6 +219,39 @@ export class JobRepo {
     return toApplication(row);
   }
 
+  /** Rewrites the outcome of one application row; used to finish a write-ahead `submitting` row. */
+  updateApplication(id: number, patch: ApplicationPatch): ApplicationRow {
+    const sets: string[] = [];
+    const values: (string | null)[] = [];
+    if (patch.status !== undefined) {
+      sets.push("status = ?");
+      values.push(patch.status);
+    }
+    if (patch.payloadJson !== undefined) {
+      sets.push("payload_json = ?");
+      values.push(patch.payloadJson);
+    }
+    if (patch.error !== undefined) {
+      sets.push("error = ?");
+      values.push(patch.error);
+    }
+    if (sets.length > 0) {
+      const res = this.db.prepare(`UPDATE applications SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
+      if (res.changes === 0) throw new Error(`Application ${id} not found`);
+    }
+    const row = this.db.prepare("SELECT * FROM applications WHERE id = ?").get(id);
+    if (!row) throw new Error(`Application ${id} not found`);
+    return toApplication(row);
+  }
+
+  /** Rows a run wrote just before a real click and never finished (the process stopped). */
+  submittingApplications(): ApplicationRow[] {
+    return this.db
+      .prepare("SELECT * FROM applications WHERE status = 'submitting' ORDER BY id ASC")
+      .all()
+      .map(toApplication);
+  }
+
   /** True when this company+role was already applied to at this target (sent, or practiced if `includePracticed`). */
   hasApplication(dedupKey: string, channel: Channel, target: string, includePracticed: boolean): boolean {
     const row = this.db
@@ -227,8 +266,8 @@ export class JobRepo {
 
   /**
    * True when another job with this dedup key has a form submit at this target that ended
-   * unconfirmed (status failed, payload outcome "unconfirmed"): it may well have gone through, so it
-   * blocks the form like a sent one. The job itself is left out; its one manual retry is decided
+   * unconfirmed (status failed, payload outcome "unconfirmed") or never finished (status
+   * submitting): it may well have gone through, so it blocks the form like a sent one. The job itself is left out; its one manual retry is decided
    * by the form channel from its own rows.
    */
   unconfirmedFormElsewhere(dedupKey: string, target: string, excludeJobId: number): boolean {
@@ -236,8 +275,8 @@ export class JobRepo {
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
          WHERE j.dedup_key = ? AND j.id != ? AND a.channel = 'form' AND lower(a.target) = lower(?)
-         AND a.status = 'failed'
-         AND CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json, '$.outcome') = 'unconfirmed' ELSE 0 END
+         AND (a.status = 'submitting' OR (a.status = 'failed'
+           AND CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json, '$.outcome') = 'unconfirmed' ELSE 0 END))
          LIMIT 1`,
       )
       .get(dedupKey, excludeJobId, target);

@@ -293,3 +293,58 @@ describe("openDb", () => {
     }
   });
 });
+
+describe("write-ahead form rows (submitting)", () => {
+  function formJob(repo: JobRepo, key = "acme|dev") {
+    const job = newJob(repo, `post ${Math.random()}`);
+    repo.update(job.id, { dedupKey: key });
+    return job;
+  }
+
+  test("updateApplication changes the status, payload and error of the same row", () => {
+    const { repo } = newRepo();
+    const job = formJob(repo);
+    const row = repo.recordApplication({
+      jobId: job.id,
+      channel: "form",
+      target: "https://acme.com/apply",
+      status: "submitting",
+      payloadJson: JSON.stringify({ url: "https://acme.com/apply" }),
+      error: null,
+    });
+    const updated = repo.updateApplication(row.id, {
+      status: "sent",
+      payloadJson: JSON.stringify({ url: "https://acme.com/apply", outcome: "submitted" }),
+      error: null,
+    });
+    expect(updated).toMatchObject({ id: row.id, status: "sent", createdAt: row.createdAt });
+    expect(repo.applicationsFor(job.id)).toHaveLength(1);
+    expect(repo.applicationsFor(job.id)[0]?.status).toBe("sent");
+    expect(() => repo.updateApplication(9999, { status: "failed" })).toThrow();
+  });
+
+  test("a submitting row never counts toward the daily cap", () => {
+    const { repo } = newRepo();
+    const job = formJob(repo);
+    repo.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/apply", status: "submitting", payloadJson: "{}", error: null });
+    expect(repo.countSentToday("form", new Date())).toBe(0);
+  });
+
+  test("a submitting row on another job blocks the form like an unconfirmed one", () => {
+    const { repo } = newRepo();
+    const a = formJob(repo);
+    const b = formJob(repo);
+    repo.recordApplication({ jobId: a.id, channel: "form", target: "https://acme.com/apply", status: "submitting", payloadJson: "{}", error: null });
+    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/apply", b.id)).toBe(true);
+    // The job's own row is decided by its retry limit, not here.
+    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/apply", a.id)).toBe(false);
+  });
+
+  test("submittingApplications lists only rows left in the submitting state", () => {
+    const { repo } = newRepo();
+    const job = formJob(repo);
+    const left = repo.recordApplication({ jobId: job.id, channel: "form", target: "t", status: "submitting", payloadJson: "{}", error: null });
+    repo.recordApplication({ jobId: job.id, channel: "form", target: "t", status: "failed", payloadJson: "{}", error: "x" });
+    expect(repo.submittingApplications().map((r) => r.id)).toEqual([left.id]);
+  });
+});

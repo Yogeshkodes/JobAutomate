@@ -435,11 +435,78 @@ async function runChannels(
 // sweep). The dedup check and the send are separated by awaits, so every pipeline run is
 // serialised: the next run only starts after the previous one has recorded its application.
 let queue: Promise<unknown> = Promise.resolve();
+let accepting = true;
+
+/** Thrown for work handed to the pipeline after shutdown began. */
+export class PipelineClosedError extends Error {
+  constructor() {
+    super("The app is shutting down; the job was not started.");
+    this.name = "PipelineClosedError";
+  }
+}
 
 function exclusive<T>(run: () => Promise<T>): Promise<T> {
+  if (!accepting) return Promise.reject(new PipelineClosedError());
   const result = queue.then(run, run);
   queue = result.catch(() => undefined);
   return result;
+}
+
+/**
+ * For shutdown: refuses new pipeline work from now on and waits for the runs already queued.
+ * True when they all finished within `timeoutMs`, false when time ran out first.
+ */
+export async function drainPipeline(timeoutMs: number): Promise<boolean> {
+  accepting = false;
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  try {
+    return await Promise.race([queue.then(() => true as const), timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const INTERRUPTED_DETAIL =
+  "The app stopped while this form was being sent, so the result is unknown. The application may have gone through; check the site before trying again.";
+
+/**
+ * For startup: a form row still `submitting` belongs to a run the process never finished (a crash,
+ * a kill). The click may have sent the application, so the row becomes an unconfirmed submit and
+ * its job a failed one that only "Retry form once" or "Mark as done" can move on. Returns how
+ * many rows were found.
+ */
+export function recoverInterruptedSubmits(repo: JobRepo): number {
+  const rows = repo.submittingApplications();
+  for (const row of rows) {
+    let payload: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(row.payloadJson);
+      if (parsed && typeof parsed === "object") payload = parsed as Record<string, unknown>;
+    } catch {
+      // The row is rewritten with a readable payload below.
+    }
+    repo.updateApplication(row.id, {
+      status: "failed",
+      payloadJson: JSON.stringify({ ...payload, outcome: "unconfirmed", detail: INTERRUPTED_DETAIL }),
+      error: UNCONFIRMED_SUBMIT,
+    });
+    const job = repo.get(row.jobId);
+    if (!job) continue;
+    const email = parsePendingData(job.pendingData)?.channels?.email;
+    repo.update(job.id, {
+      state: "failed",
+      reason: `form: ${UNCONFIRMED_SUBMIT}`,
+      pendingQuestion: null,
+      pendingData: JSON.stringify({
+        kind: "channels",
+        channels: { ...(email ? { email } : {}), form: { state: "failed", reason: UNCONFIRMED_SUBMIT } },
+      } satisfies PendingData),
+    });
+  }
+  return rows.length;
 }
 
 function mustGetJob(jobId: number, deps: PipelineDeps): JobRow {

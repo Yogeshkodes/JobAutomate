@@ -4,7 +4,7 @@ import { loadSecrets } from "./config/secrets.js";
 import { loadSettings } from "./config/settings.js";
 import { openDb } from "./db/db.js";
 import { JobRepo } from "./db/jobs.js";
-import type { PipelineDeps } from "./pipeline/processJob.js";
+import { drainPipeline, recoverInterruptedSubmits, type PipelineDeps } from "./pipeline/processJob.js";
 import { emptyProfile } from "./profile/schema.js";
 import { loadProfile } from "./profile/store.js";
 import { createApp, runDailySweep } from "./web/app.js";
@@ -13,6 +13,9 @@ import { createAppBrowser, createFetchFn, createServices, parsePort } from "./wi
 
 const HOST = "127.0.0.1";
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+// How long shutdown waits for a running job (a form mid-submit) before it stops anyway.
+const DRAIN_TIMEOUT_MS = 30_000;
+const EXIT_DEADLINE_MS = DRAIN_TIMEOUT_MS + 10_000;
 
 const port = parsePort(process.env["JOBAUTOMATE_PORT"]);
 const paths = resolvePaths();
@@ -27,8 +30,15 @@ const services = createServices(loadSecrets(paths), getProfile, getSettings);
 // Chromium only starts when the first job with an application form needs it.
 const browser = createAppBrowser(paths, getSettings);
 
+const repo = new JobRepo(db);
+// A form row left "submitting" means the last run stopped mid-submit: it may have gone through.
+const interrupted = recoverInterruptedSubmits(repo);
+if (interrupted > 0) {
+  console.log(`${interrupted} form submit(s) were interrupted when the app last stopped. They are marked unconfirmed; check them on the job page.`);
+}
+
 const pipelineDeps: PipelineDeps = {
-  repo: new JobRepo(db),
+  repo,
   ai: services.ai,
   sender: services.sender,
   paths,
@@ -79,22 +89,40 @@ server.on("error", (err: NodeJS.ErrnoException) => {
 
 const timer = setInterval(() => void sweep(), SWEEP_INTERVAL_MS);
 
+const errorName = (err: unknown): string => (err instanceof Error ? err.name : typeof err);
+
 let shuttingDown = false;
-function shutdown(): void {
+/**
+ * Stops taking new work, lets the running job finish (a form mid-submit records its outcome), and
+ * only then closes the browser and the database. The inbox reader holds no connection between
+ * polls, so a finished job leaves nothing open there.
+ */
+async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(timer);
-  const browserClosed = browser.close().catch((err: unknown) => {
-    console.error(`The browser did not close cleanly (${err instanceof Error ? err.name : typeof err}).`);
-  });
-  server.close(() => {
-    void browserClosed.then(() => {
-      db.close();
-      process.exit(0);
-    });
-  });
-  // Open browser connections can keep close() waiting; do not hang on Ctrl+C.
-  setTimeout(() => process.exit(0), 5000).unref();
+  // Last resort if closing hangs; a run cut off here is marked unconfirmed on the next start.
+  setTimeout(() => process.exit(1), EXIT_DEADLINE_MS).unref();
+  // No new connections; open keep-alive ones may still post, and the pipeline refuses that work.
+  server.close();
+  console.log("Shutting down: waiting for the running job to finish...");
+  if (!(await drainPipeline(DRAIN_TIMEOUT_MS))) {
+    console.error("A job was still running after 30 seconds. Stopping anyway; the next start checks it.");
+  }
+  try {
+    await browser.close();
+  } catch (err) {
+    console.error(`The browser did not close cleanly (${errorName(err)}).`);
+  }
+  try {
+    db.close();
+  } catch (err) {
+    console.error(`The database did not close cleanly (${errorName(err)}).`);
+  }
+  process.exit(0);
 }
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+const onSignal = (): void => void shutdown();
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
+// Closing the terminal window sends SIGHUP (also on Windows).
+process.on("SIGHUP", onSignal);

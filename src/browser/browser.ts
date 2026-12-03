@@ -2,13 +2,23 @@ import { chromium, type BrowserContext } from "playwright";
 import type { Settings } from "../config/settings.js";
 import type { Paths } from "../config/paths.js";
 
-/** Persistent Chromium profile so site logins survive between runs. */
-export async function launchAppBrowser(paths: Paths, settings: Settings): Promise<BrowserContext> {
-  return chromium.launchPersistentContext(paths.browserProfileDir, {
+/** Launch options of the app browser. */
+export function appBrowserOptions(settings: Settings) {
+  return {
     headless: settings.browserHeadless,
     // A site's service worker could keep running and answer requests after the page is closed.
     serviceWorkers: "block",
-  });
+    // Playwright would exit the process on these signals, mid-submit and before the app has
+    // recorded anything. The app's own shutdown waits for the running job, then closes the browser.
+    handleSIGINT: false,
+    handleSIGTERM: false,
+    handleSIGHUP: false,
+  } as const;
+}
+
+/** Persistent Chromium profile so site logins survive between runs. */
+export async function launchAppBrowser(paths: Paths, settings: Settings): Promise<BrowserContext> {
+  return chromium.launchPersistentContext(paths.browserProfileDir, appBrowserOptions(settings));
 }
 
 /** Headless, throwaway browser for tests. */

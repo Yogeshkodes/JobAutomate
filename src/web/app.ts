@@ -10,6 +10,7 @@ import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../in
 import { formRetriesAfterUnconfirmed, formTarget, pickApplyUrl } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
+  PipelineClosedError,
   answerQuestion,
   canRetryFormOnce,
   RetryError,
@@ -154,6 +155,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.onError((err, c) => {
+    if (err instanceof PipelineClosedError) return c.text("The app is shutting down. Try again after it restarts.", 503);
     // Log the error kind only; messages from lower layers could echo configuration.
     console.error(`Web request failed (${err.name}).`);
     return c.text("Something went wrong. Check the server log.", 500);

@@ -81,7 +81,10 @@ function outcomeOf(app: ApplicationRow): string | null {
  */
 export function formRetriesAfterUnconfirmed(apps: ApplicationRow[]): number | null {
   const form = apps.filter((a) => a.channel === "form");
-  const first = form.findIndex((a) => a.status === "failed" && outcomeOf(a) === "unconfirmed");
+  // A row still "submitting" never got its outcome (the process stopped): it may have gone out.
+  const first = form.findIndex(
+    (a) => a.status === "submitting" || (a.status === "failed" && outcomeOf(a) === "unconfirmed"),
+  );
   return first === -1 ? null : form.length - first - 1;
 }
 
@@ -91,7 +94,8 @@ const errorName = (err: unknown): string => (err instanceof Error ? err.name : t
  * The career-form channel for one job: picks the apply link, checks dedup and the daily cap, opens
  * the page, signs in when a login or registration page is in the way, plans every field, and fills
  * (and outside practice mode submits) the form. Every attempt that reaches the filler is recorded
- * as a `form` application. The page is always closed.
+ * as a `form` application; in real mode that row is written (as `submitting`) before the first
+ * click that may send anything, and finished afterwards. The page is always closed.
  *
  * Practice mode never submits, logs in or registers (the filler and `ensureSignedIn` refuse), and
  * on top of that every request that is not a GET or HEAD is aborted from the moment the page opens
@@ -218,6 +222,23 @@ async function fill(
   const { deps, job, resume } = ctx;
   const settings = deps.getSettings();
   const screenshotPath = nextScreenshotPath(ctx);
+  // Values come from the profile, saved answers and checked AI text; passwords never reach a plan.
+  const fills = plan.fills.map((f) => ({ label: labels.get(f.id) ?? f.id, value: f.value }));
+  const draft = { url: ctx.url.href, fills, resumeLabel: resume.label, screenshotPath };
+
+  // I1: the row exists before the first real click, so a crash after it leaves a record that
+  // every dedup path respects (startup turns it into an unconfirmed submit).
+  const pending: { id: number | null } = { id: null };
+  const writeAhead = (): void => {
+    pending.id = deps.repo.recordApplication({
+      jobId: job.id,
+      channel: "form",
+      target: ctx.target,
+      status: "submitting",
+      payloadJson: JSON.stringify(draft),
+      error: null,
+    }).id;
+  };
 
   const outcome = await fillAndSubmit(
     handle,
@@ -226,27 +247,24 @@ async function fill(
     {
       practiceMode: settings.practiceMode,
       screenshotPath,
+      ...(settings.practiceMode ? {} : { beforeRealClick: writeAhead }),
       ...(deps.formTimings?.settleTimeoutMs !== undefined ? { settleTimeoutMs: deps.formTimings.settleTimeoutMs } : {}),
     },
   );
 
   const status = outcome.kind === "submitted" ? "sent" : outcome.kind === "practiced" ? "practiced" : "failed";
-  deps.repo.recordApplication({
-    jobId: job.id,
-    channel: "form",
-    target: ctx.target,
+  const final = {
     status,
     payloadJson: JSON.stringify({
-      url: ctx.url.href,
-      // Values come from the profile, saved answers and checked AI text; passwords never reach a plan.
-      fills: plan.fills.map((f) => ({ label: labels.get(f.id) ?? f.id, value: f.value })),
-      resumeLabel: resume.label,
+      ...draft,
       screenshotPath: outcome.screenshotPath,
       outcome: outcome.kind,
       detail: outcome.detail,
     }),
     error: status === "failed" ? outcome.detail : null,
-  });
+  } as const;
+  if (pending.id !== null) deps.repo.updateApplication(pending.id, final);
+  else deps.repo.recordApplication({ jobId: job.id, channel: "form", target: ctx.target, ...final });
   return resultOf(outcome);
 }
 

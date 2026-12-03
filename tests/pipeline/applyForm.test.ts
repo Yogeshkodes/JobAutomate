@@ -19,7 +19,9 @@ import type { JobInput } from "../../src/intake/intake.js";
 import { applyViaForm } from "../../src/pipeline/applyForm.js";
 import {
   answerQuestion,
+  canRetryFormOnce,
   pendingKindOf,
+  recoverInterruptedSubmits,
   processJob,
   retryFormOnce,
   retryJob,
@@ -754,6 +756,80 @@ describe("form channel", () => {
       expect(job.state).toBe("needs_user");
       expect(job.reason).toBe("form: registration_incomplete");
       expect(server.submissions).toHaveLength(0);
+    });
+  });
+
+  describe("write-ahead record around the submit click", () => {
+    test("a normal real submit leaves exactly one form row, updated to sent", async () => {
+      const t = setup();
+      const job = await t.submit(triageFor([server.url("/simple-form.html")]));
+      expect(job.state).toBe("sent");
+      const apps = t.formApps(job.id);
+      expect(apps.map((a) => a.status)).toEqual(["sent"]);
+      expect(JSON.parse(apps[0]?.payloadJson ?? "{}")).toMatchObject({ outcome: "submitted" });
+    });
+
+    test("a crash after the click leaves a submitting row that blocks a resubmit, and startup marks it unconfirmed", async () => {
+      const t = setup();
+      // The process dies after the click, before the outcome is written.
+      const update = vi.spyOn(t.repo, "updateApplication").mockImplementation(() => {
+        throw new Error("process killed");
+      });
+      const job = await t.submit(triageFor([server.url("/simple-form.html")]));
+      update.mockRestore();
+      expect(postsTo("/simple-form.html")).toHaveLength(1);
+      const rows = t.formApps(job.id);
+      expect(rows.map((a) => a.status)).toEqual(["submitting"]);
+      const payload = JSON.parse(rows[0]?.payloadJson ?? "{}") as Record<string, unknown>;
+      expect(payload).toMatchObject({ url: server.url("/simple-form.html"), resumeLabel: "General" });
+      expect(payload["fills"]).toEqual(expect.arrayContaining([{ label: "Full name", value: "Asha Rao" }]));
+      expect(typeof payload["screenshotPath"]).toBe("string");
+      expect(t.repo.countSentToday("form", new Date())).toBe(0);
+
+      // The same role pasted again never reaches the form.
+      const again = await t.submit(triageFor([server.url("/simple-form.html")]), "Acme wants a Software Engineer now.");
+      expect(again.reason).toContain("form: duplicate");
+      // Neither does the general Retry of the first job.
+      if (retryKind(t.repo.get(job.id) as JobRow, false) !== null) await retryJob(job.id, t.deps);
+      expect(postsTo("/simple-form.html")).toHaveLength(1);
+
+      // Next start: the leftover row becomes an unconfirmed submit.
+      expect(recoverInterruptedSubmits(t.repo)).toBe(1);
+      const recovered = t.repo.get(job.id) as JobRow;
+      expect(recovered.state).toBe("failed");
+      expect(recovered.reason).toBe("form: unconfirmed_submit");
+      const after = t.formApps(job.id);
+      expect(after.map((a) => a.status)).toEqual(["failed"]);
+      expect(after[0]?.error).toBe("unconfirmed_submit");
+      expect(JSON.parse(after[0]?.payloadJson ?? "{}")).toMatchObject({ outcome: "unconfirmed" });
+      expect(retryKind(recovered, false)).toBeNull();
+      expect(canRetryFormOnce(recovered, t.repo.applicationsFor(job.id))).toBe(true);
+      expect(recoverInterruptedSubmits(t.repo)).toBe(0);
+
+      // The one manual retry is still there, and works once.
+      await retryFormOnce(job.id, t.deps);
+      expect(postsTo("/simple-form.html")).toHaveLength(2);
+      await expect(retryFormOnce(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
+    });
+
+    test("a submitting row counts as the attempt for the retry-once limit", async () => {
+      const t = setup();
+      const update = vi.spyOn(t.repo, "updateApplication").mockImplementation(() => {
+        throw new Error("process killed");
+      });
+      const job = await t.submit(triageFor([server.url("/simple-form.html")]));
+      update.mockRestore();
+      // Even before startup recovery ran, the form channel treats the row as a possible send.
+      const auto = await applyViaForm(t.repo.get(job.id) as JobRow, triageFor([server.url("/simple-form.html")]), t.deps);
+      expect(auto).toEqual({ state: "failed", reason: "unconfirmed_submit" });
+      expect(postsTo("/simple-form.html")).toHaveLength(1);
+    });
+
+    test("practice mode never writes a submitting row", async () => {
+      const t = setup({ settings: { practiceMode: true } });
+      const record = vi.spyOn(t.repo, "recordApplication");
+      await t.submit(triageFor([server.url("/multi-step.html")]));
+      expect(record.mock.calls.map((c) => c[0].status)).not.toContain("submitting");
     });
   });
 });

@@ -34,6 +34,12 @@ export type FillOptions = {
   screenshotPath: string;
   /** How long to wait for the site's answer after the click. Default 15 s (D4). */
   settleTimeoutMs?: number;
+  /**
+   * Runs once, right before the first click that may send data in real mode (the submit, or an
+   * earlier Next). The caller writes its record there, so a crash after the click cannot lose it.
+   * If it throws, nothing is clicked. Never runs in practice mode.
+   */
+  beforeRealClick?: () => void | Promise<void>;
 };
 
 type Scope = Locator | Frame;
@@ -56,7 +62,7 @@ export async function fillAndSubmit(
   opts: FillOptions,
 ): Promise<FormOutcome> {
   const page = handle.frame.page();
-  const state: RunState = { clicked: false, nextClicked: false };
+  const state: RunState = { clicked: false, nextClicked: false, announced: false };
   let guard: WriteGuard | null = null;
   try {
     if (opts.practiceMode) guard = await installWriteGuard(page);
@@ -70,7 +76,7 @@ export async function fillAndSubmit(
       };
     }
 
-    const stopNote = await fillAllSteps(handle, plan, resumeFile, opts.practiceMode, state);
+    const stopNote = await fillAllSteps(handle, plan, resumeFile, opts, state);
     await takeScreenshot(page, opts.screenshotPath);
 
     if (opts.practiceMode) {
@@ -120,7 +126,16 @@ type RunState = {
    * "nothing was sent". Practice mode never sets it: its write guard blocks every step post.
    */
   nextClicked: boolean;
+  /** True once `beforeRealClick` has run. */
+  announced: boolean;
 };
+
+/** Runs the caller's write-ahead hook once, before the first real click. */
+async function beforeFirstRealClick(opts: FillOptions, state: RunState): Promise<void> {
+  if (opts.practiceMode || state.announced) return;
+  await opts.beforeRealClick?.();
+  state.announced = true;
+}
 
 const AFTER_NEXT_NOTE =
   "Next had already been clicked, so the first page may already have been sent. Check the site before trying again.";
@@ -211,9 +226,10 @@ async function fillAllSteps(
   handle: FormHandle,
   plan: FieldPlan,
   resumeFile: { path: string; filename: string },
-  practiceMode: boolean,
+  opts: FillOptions,
   state: RunState,
 ): Promise<string | null> {
+  const practiceMode = opts.practiceMode;
   const done = new Set<string>();
 
   for (let step = 1; step <= MAX_STEPS; step++) {
@@ -231,7 +247,7 @@ async function fillAllSteps(
       }
       return null;
     }
-    await clickNext(handle, next, practiceMode, state);
+    await clickNext(handle, next, opts, state);
     await handle.frame.waitForTimeout(NEXT_SETTLE_MS);
     if ((await handle.form.count()) === 0) throw new ReloadedAfterNext();
   }
@@ -239,13 +255,14 @@ async function fillAllSteps(
 }
 
 /** Clicks Next. In real mode a click that may have gone out marks the run as past its first step. */
-async function clickNext(handle: FormHandle, next: Locator, practiceMode: boolean, state: RunState): Promise<void> {
-  if (practiceMode) {
+async function clickNext(handle: FormHandle, next: Locator, opts: FillOptions, state: RunState): Promise<void> {
+  if (opts.practiceMode) {
     await next.click({ timeout: ACTION_TIMEOUT_MS });
     return;
   }
   const alreadyPast = state.nextClicked;
   const urlsBefore = currentUrls(handle);
+  await beforeFirstRealClick(opts, state);
   state.nextClicked = true;
   try {
     await next.click({ timeout: ACTION_TIMEOUT_MS });
@@ -547,6 +564,7 @@ async function submitAndClassify(
     new Function("el", 'return el.hasAttribute("formnovalidate");') as (el: unknown) => boolean,
   );
 
+  await beforeFirstRealClick(opts, state);
   // From here on the application may be on its way: every failure is "unconfirmed", never "error".
   state.clicked = true;
   try {
