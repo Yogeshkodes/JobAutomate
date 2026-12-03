@@ -220,7 +220,7 @@ export function createApp(deps: AppDeps): Hono {
         applications,
         noResumeQuestion: NO_RESUME_QUESTION,
         pendingKind: pendingKindOf(job),
-        retryAction: retryKind(job, deps.getSettings().practiceMode),
+        retryAction: retryKind(job, deps.getSettings().practiceMode, applications),
         applyLink: applyUrlOf(triage)?.href ?? null,
         canRetryForm: canRetryFormOnce(job, applications),
         canMarkDone: canMarkDone(job, applications),
@@ -374,7 +374,9 @@ export function createApp(deps: AppDeps): Hono {
     const id = parseId(c.req.param("id"));
     const job = id === null ? null : deps.repo.get(id);
     if (!job) return c.text("Job not found.", 404);
-    if (retryKind(job, deps.getSettings().practiceMode) === null) return jobPage(c, job, { error: "This job cannot be retried.", status: 400 });
+    if (retryKind(job, deps.getSettings().practiceMode, deps.repo.applicationsFor(job.id)) === null) {
+      return jobPage(c, job, { error: "This job cannot be retried.", status: 400 });
+    }
     try {
       await retryJob(job.id, deps);
     } catch (err) {

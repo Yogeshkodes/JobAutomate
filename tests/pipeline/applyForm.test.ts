@@ -766,6 +766,42 @@ describe("form channel", () => {
       expect(server.submissions).toHaveLength(0);
     });
 
+    test("after account creation is switched on, Retry runs the form again and submits it (I4)", async () => {
+      const t = setup({ settings: { allowAccountCreation: false } });
+      t.mail.withCode = true;
+      const job = await t.submit(triageFor([server.url("/gated/register")]));
+      expect(job.reason).toBe("form: account_creation_disabled");
+      expect(retryKind(job, false, t.repo.applicationsFor(job.id))).toBe("retry");
+
+      t.settings.allowAccountCreation = true;
+      const retried = await retryJob(job.id, t.deps);
+      expect(retried.state).toBe("sent");
+      expect(postsTo("/account-form.html")).toHaveLength(1);
+    });
+
+    test("a CAPTCHA hand-off can be retried after the user cleared it; nothing is sent while it is still there", async () => {
+      const t = setup();
+      const job = await t.submit(triageFor([server.url("/captcha-form.html")]));
+      expect(job.reason).toBe("form: captcha");
+      expect(retryKind(job, false)).toBe("retry");
+
+      const retried = await retryJob(job.id, t.deps);
+      expect(retried.state).toBe("needs_user");
+      expect(retried.reason).toBe("form: captcha");
+      expect(t.pages.opened).toBe(2);
+      expect(server.submissions).toHaveLength(0);
+    });
+
+    test("a validation error after the submit is never re-run by the general Retry", async () => {
+      const t = setup();
+      const job = await t.submit(triageFor([server.url("/validation-error.html")]));
+      expect(job.reason).toBe("form: validation_error");
+      expect(retryKind(job, false)).toBeNull();
+      await expect(retryJob(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
+      expect(postsTo("/validation-error.html")).toHaveLength(1);
+      expect(t.pages.opened).toBe(1);
+    });
+
     test("no verification mail leaves the job to the user", async () => {
       const t = setup();
       const job = await t.submit(triageFor([server.url("/gated/register")]));

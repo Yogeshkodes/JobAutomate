@@ -1079,6 +1079,59 @@ describe("form channel: hand-off (needs_user)", () => {
   });
 });
 
+describe("form channel: Retry after a hand-off (I4)", () => {
+  const blockedBy = (reason: string) => ({ kind: "channels", channels: { form: { state: "needs_user", reason } } });
+
+  test("a blocker found before any submit offers Retry, which runs the form again", async () => {
+    const { deps, repo } = setup({ settings: { practiceMode: false } });
+    const opened = vi.fn(async () => {
+      throw new Error("no browser in web tests");
+    });
+    const app = createApp({ ...deps, openPage: opened });
+    const job = formJob(repo, { state: "needs_user", reason: "form: account_creation_disabled", pendingData: blockedBy("account_creation_disabled") });
+
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain(`<form method="post" action="/jobs/${job.id}/retry">`);
+    expect(html).toContain(`action="/jobs/${job.id}/done"`);
+
+    const res = await post(app, `/jobs/${job.id}/retry`, {});
+    expect(res.status).toBe(302);
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(repo.get(job.id)).toMatchObject({ state: "failed", reason: "form: browser_unavailable" });
+  });
+
+  test("every pre-submit reason is retryable; validation errors and unconfirmed submits are not", async () => {
+    const { app, repo } = setup();
+    const retryable = [
+      "captcha", "login_required", "register_required", "account_creation_disabled", "practice_mode",
+      "verification_timeout", "verification_failed", "registration_failed", "registration_incomplete",
+      "login_failed", "cross_site_redirect", "combined_application_form", "not_found", "linkedin",
+      "browser_unavailable", "form_not_found", "linkedin_only", "setup_required",
+    ];
+    for (const reason of retryable) {
+      const job = formJob(repo, { state: "needs_user", reason: `form: ${reason}`, pendingData: blockedBy(reason) });
+      expect(await (await req(app, `/jobs/${job.id}`)).text(), reason).toContain(`action="/jobs/${job.id}/retry"`);
+    }
+    for (const reason of ["validation_error", "unconfirmed_submit"]) {
+      const job = formJob(repo, { state: "needs_user", reason: `form: ${reason}`, pendingData: blockedBy(reason) });
+      expect(await (await req(app, `/jobs/${job.id}`)).text(), reason).not.toContain(`action="/jobs/${job.id}/retry"`);
+      expect((await post(app, `/jobs/${job.id}/retry`, {})).status).toBe(400);
+    }
+  });
+
+  test("a job whose form submit was ever unconfirmed gets no general Retry, whatever stopped it later", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "needs_user",
+      reason: "form: captcha",
+      pendingData: blockedBy("captcha"),
+      apps: [{ status: "failed", payload: { url: FORM_URL, fills: [], outcome: "unconfirmed" } }],
+    });
+    expect(await (await req(app, `/jobs/${job.id}`)).text()).not.toContain(`action="/jobs/${job.id}/retry"`);
+    expect((await post(app, `/jobs/${job.id}/retry`, {})).status).toBe(400);
+  });
+});
+
 describe("form channel: mark as done", () => {
   test("POST /jobs/:id/done sends the job to sent/done_by_user and records a form application", async () => {
     const { app, repo } = setup();

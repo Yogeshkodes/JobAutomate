@@ -122,11 +122,56 @@ function retryableChannel(name: ChannelName, memo: ChannelMemo | undefined): boo
 }
 
 /**
- * What the job page button does for this job, or null when there is none. A practised job can be
- * sent for real, but only once practice mode is off.
+ * Hand-off reasons the form channel only produces before any click that could send data (I4):
+ * after the user fixed the cause (switched on account creation, cleared a CAPTCHA, installed
+ * Chromium) the general Retry may run the form again. The form channel re-checks dedup, the daily
+ * cap and unconfirmed rows itself. `validation_error` follows a click and `unconfirmed_submit` may
+ * have gone through, so neither is here: they have "Retry form once" and "Mark as done".
  */
-export function retryKind(job: JobRow, practiceMode: boolean): "retry" | "send_for_real" | null {
+export const RETRYABLE_HANDOFF_REASONS: ReadonlySet<string> = new Set([
+  "captcha",
+  "login_required",
+  "register_required",
+  "account_creation_disabled",
+  "practice_mode",
+  "verification_timeout",
+  "verification_failed",
+  "registration_failed",
+  "registration_incomplete",
+  "login_failed",
+  "cross_site_redirect",
+  "combined_application_form",
+  "not_found",
+  "linkedin",
+  "browser_unavailable",
+  // The codes the form channel actually stores for the "not_found" and "linkedin" blockers, and
+  // for a sign-in that needs the setup page finished first.
+  "form_not_found",
+  "linkedin_only",
+  "setup_required",
+]);
+
+function retryableHandoff(memo: ChannelMemo | undefined): boolean {
+  return memo?.state === "needs_user" && memo.reason !== null && RETRYABLE_HANDOFF_REASONS.has(memo.reason);
+}
+
+/**
+ * What the job page button does for this job, or null when there is none. A practised job can be
+ * sent for real, but only once practice mode is off. Pass the job's applications when they are at
+ * hand: a hand-off is then not offered as retryable once any form submit of the job was unconfirmed
+ * (only "Retry form once" may touch that form).
+ */
+export function retryKind(
+  job: JobRow,
+  practiceMode: boolean,
+  applications?: ApplicationRow[],
+): "retry" | "send_for_real" | null {
   if (job.state === "practiced") return practiceMode ? null : "send_for_real";
+  if (job.state === "needs_user") {
+    if (!retryableHandoff(parsePendingData(job.pendingData)?.channels?.form)) return null;
+    if (applications && formRetriesAfterUnconfirmed(applications) !== null) return null;
+    return "retry";
+  }
   if (job.state === "ready") return job.reason === "daily_cap" ? "retry" : null;
   if (job.state !== "failed") return null;
   const data = parsePendingData(job.pendingData);
@@ -631,7 +676,7 @@ export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
 
 async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   const job = mustGetJob(jobId, deps);
-  if (retryKind(job, deps.getSettings().practiceMode) === null) {
+  if (retryKind(job, deps.getSettings().practiceMode, deps.repo.applicationsFor(jobId)) === null) {
     throw new RetryError(`Job ${jobId} cannot be retried from state ${job.state}`);
   }
 
@@ -656,7 +701,8 @@ async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   const unconfirmed = formRetriesAfterUnconfirmed(deps.repo.applicationsFor(jobId)) !== null;
   const keptForm = (memo: ChannelMemo | undefined): ChannelMemo =>
     memo && (memo.state === "failed" || again(memo) !== "run") ? memo : { state: "failed", reason: UNCONFIRMED_SUBMIT };
-  const form = unconfirmed ? keptForm(memos?.form) : again(memos?.form);
+  // A hand-off found before any submit click runs again: the user may have fixed the cause.
+  const form = unconfirmed ? keptForm(memos?.form) : retryableHandoff(memos?.form) ? "run" : again(memos?.form);
   const plan: ChannelPlan = { email: again(memos?.email), form };
   return guarded(deps, jobId, () => runChannels(job, storedTriage(job), deps, plan));
 }
