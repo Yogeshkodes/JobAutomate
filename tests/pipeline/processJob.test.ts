@@ -12,6 +12,7 @@ import type { JobInput } from "../../src/intake/intake.js";
 import {
   FACT_CHECK_QUESTION_PREFIX,
   NO_RESUME_QUESTION,
+  RECIPIENT_CONFIRM_PREFIX,
   answerQuestion,
   processJob,
   retryJob,
@@ -113,6 +114,82 @@ function setup(opts: { settings?: Partial<Settings>; withResume?: boolean } = {}
 
   return { repo, ai, sender, paths, deps, settings, resumeId, submit };
 }
+
+async function submitImage(t: ReturnType<typeof setup>, note = "") {
+  const job = t.repo.insertJob({ sourceKind: "image", sourceText: note, sourceUrl: null });
+  const input: JobInput = { kind: "image", mediaType: "image/png", base64: "AAAA", note };
+  return processJob(job.id, input, t.deps);
+}
+
+describe("screenshot recipients", () => {
+  test("a real send to an address read from a screenshot waits for the user to confirm it", async () => {
+    const t = setup();
+    const job = await submitImage(t);
+
+    expect(job.state).toBe("needs_input");
+    expect(job.pendingQuestion).toBe(`${RECIPIENT_CONFIRM_PREFIX}hr@acme.com`);
+    expect(RECIPIENT_CONFIRM_PREFIX).toBe("Confirm the email address(es) read from the screenshot: ");
+    expect(t.sender.sent).toHaveLength(0);
+    expect(t.ai.writeCalls).toBe(0);
+    expect(t.repo.applicationsFor(job.id)).toHaveLength(0);
+  });
+
+  test("yes records the confirmation in the source text and sends once", async () => {
+    const t = setup();
+    const parked = await submitImage(t, "from my phone");
+    const sent = await answerQuestion(parked.id, "Yes", t.deps);
+
+    expect(sent.state).toBe("sent");
+    expect(sent.sourceText).toBe("from my phone\n[confirmed by user] hr@acme.com");
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
+    expect(loadProfile(t.paths)?.answers).toEqual({});
+  });
+
+  test("any other answer drops the job and nothing is sent", async () => {
+    const t = setup();
+    const parked = await submitImage(t);
+    const dropped = await answerQuestion(parked.id, "no, it is hr@acme.co", t.deps);
+
+    expect(dropped.state).toBe("dropped");
+    expect(dropped.reason).toBe("recipient_not_confirmed");
+    expect(dropped.pendingQuestion).toBeNull();
+    expect(t.sender.sent).toHaveLength(0);
+    expect(t.ai.writeCalls).toBe(0);
+  });
+
+  test("an address typed in the note is not a confirmation", async () => {
+    const t = setup();
+    const job = await submitImage(t, "mail hr@acme.com");
+    expect(job.state).toBe("needs_input");
+    expect(t.sender.sent).toHaveLength(0);
+  });
+
+  test("every address read from the screenshot is listed and confirmed together", async () => {
+    const t = setup();
+    t.ai.triageResult = baseTriage({
+      contactEmails: ["hr@acme.com", "Jobs@Acme.com"],
+      postText: `${POST} Or jobs@acme.com.`,
+    });
+    const parked = await submitImage(t);
+    expect(parked.pendingQuestion).toBe(`${RECIPIENT_CONFIRM_PREFIX}hr@acme.com, jobs@acme.com`);
+
+    const sent = await answerQuestion(parked.id, "yes", t.deps);
+    expect(sent.sourceText).toBe("\n[confirmed by user] hr@acme.com, jobs@acme.com");
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com", "jobs@acme.com"]);
+  });
+
+  test("practice mode needs no confirmation", async () => {
+    const t = setup({ settings: { practiceMode: true } });
+    const job = await submitImage(t);
+    expect(job.state).toBe("practiced");
+    expect(t.sender.sent).toHaveLength(0);
+  });
+
+  test("pasted text jobs are unaffected", async () => {
+    const t = setup();
+    expect((await t.submit()).state).toBe("sent");
+  });
+});
 
 describe("processJob", () => {
   test("good fit with a published email is sent and recorded", async () => {

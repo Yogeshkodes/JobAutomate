@@ -32,7 +32,10 @@ export type ApplicationRow = {
 };
 
 type JobPatch = Partial<
-  Pick<JobRow, "state" | "reason" | "triageJson" | "pendingQuestion" | "pendingData" | "factCheckRounds" | "dedupKey">
+  Pick<
+    JobRow,
+    "state" | "reason" | "triageJson" | "pendingQuestion" | "pendingData" | "factCheckRounds" | "dedupKey" | "sourceText"
+  >
 >;
 
 const PATCH_COLUMNS: Record<keyof JobPatch, string> = {
@@ -43,6 +46,7 @@ const PATCH_COLUMNS: Record<keyof JobPatch, string> = {
   pendingData: "pending_data",
   factCheckRounds: "fact_check_rounds",
   dedupKey: "dedup_key",
+  sourceText: "source_text",
 };
 
 /** Same company + role written with different case, spacing or punctuation gives the same key. */

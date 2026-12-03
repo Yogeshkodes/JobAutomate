@@ -480,6 +480,24 @@ describe("needs input", () => {
     expect(Object.values(loadProfile(paths)?.answers ?? {})).toEqual(["Confirmed: 7"]);
   });
 
+  test("a screenshot job asks the user to confirm the address before a real send", async () => {
+    const { app, repo, sender } = setup({ settings: { practiceMode: false } });
+    const file = new File([new Uint8Array([1, 2, 3])], "post.png", { type: "image/png" });
+    const created = await req(app, "/jobs", { method: "POST", body: multipart({ text: "", screenshot: file }) });
+    const location = created.headers.get("location") ?? "";
+    const id = Number(location.split("/").pop());
+    expect(repo.get(id)?.state).toBe("needs_input");
+
+    const page = await (await req(app, location)).text();
+    expect(page).toContain("Confirm the email address(es) read from the screenshot: hr@acme.com");
+    expect(page).toContain("matches the screenshot exactly");
+    expect(sender.sent).toHaveLength(0);
+
+    await post(app, `/jobs/${id}/answer`, { answer: "yes" });
+    expect(repo.get(id)?.state).toBe("sent");
+    expect(sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
+  });
+
   test("a job that failed the fact check three times shows its reason and no retry button", async () => {
     const { app, ai, repo } = setup();
     ai.draftResult = { subject: "Hello", body: "I have 7 years of React.", factsUsed: [], unknownQuestion: null };

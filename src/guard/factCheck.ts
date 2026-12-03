@@ -43,6 +43,18 @@ export function validRecipients(job: Triage, sourceText: string): string[] {
   return [...result];
 }
 
+/** Line prefix appended to a screenshot job's source text once the user has confirmed its addresses. */
+export const USER_CONFIRMED_MARKER = "[confirmed by user] ";
+
+/** Addresses the user confirmed by hand (only text after the marker counts, not the free-text note). */
+export function confirmedRecipients(sourceText: string): Set<string> {
+  const confirmedLines = sourceText
+    .toLowerCase()
+    .split("\n")
+    .filter((line) => line.startsWith(USER_CONFIRMED_MARKER));
+  return new Set(confirmedLines.join(" ").match(EMAIL_RE) ?? []);
+}
+
 export interface FactCheckResult {
   ok: boolean;
   unsupported: string[];

@@ -9,6 +9,8 @@ import { makeDedupKey } from "../db/jobs.js";
 import {
   CONFIRMED_ANSWER_PREFIX,
   FACT_CHECK_QUESTION_PREFIX,
+  USER_CONFIRMED_MARKER,
+  confirmedRecipients,
   describeUnsupported,
   factCheck,
   validRecipients,
@@ -29,6 +31,7 @@ export type PipelineDeps = {
 
 export const NO_RESUME_QUESTION = "Upload at least one resume";
 export { FACT_CHECK_QUESTION_PREFIX };
+export const RECIPIENT_CONFIRM_PREFIX = "Confirm the email address(es) read from the screenshot: ";
 
 /** A job that fails the fact check this many times stops asking and fails (no more AI calls). */
 const MAX_FACT_CHECK_ROUNDS = 3;
@@ -40,6 +43,7 @@ export const FACT_CHECK_UNRESOLVED = "fact_check_unresolved";
  */
 const PendingDataSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("fact_check"), items: z.array(z.string()) }),
+  z.object({ kind: z.literal("recipient_confirm"), addresses: z.array(z.string()) }),
 ]);
 type PendingData = z.infer<typeof PendingDataSchema>;
 
@@ -163,6 +167,21 @@ async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise
   }
 
   type Parked = { question: string; data?: PendingData };
+  // The model transcribes screenshots, so it would be both the source and the proof of an address.
+  // A person has to confirm what was read before the first real send.
+  if (job.sourceKind === "image" && !settings.practiceMode) {
+    const confirmed = confirmedRecipients(job.sourceText);
+    const unconfirmed = pending.filter((to) => !confirmed.has(to));
+    if (unconfirmed.length > 0) {
+      return finish(deps, job.id, {
+        state: "needs_input",
+        reason: null,
+        pendingQuestion: `${RECIPIENT_CONFIRM_PREFIX}${unconfirmed.join(", ")}`,
+        pendingData: { kind: "recipient_confirm", addresses: unconfirmed },
+      });
+    }
+  }
+
   let prepared: Prepared | Parked | { failed: string } | null = null;
   const prepare = async (): Promise<Prepared | Parked | { failed: string }> => {
     if (prepared) return prepared;
@@ -314,6 +333,15 @@ async function answerQuestionNow(jobId: number, answer: string, deps: PipelineDe
     throw new Error(`Job ${jobId} is not waiting for an answer`);
   }
   const data = parsePendingData(job.pendingData);
+  if (data?.kind === "recipient_confirm") {
+    if (!isAffirmative(answer)) {
+      return finish(deps, jobId, { state: "dropped", reason: "recipient_not_confirmed" });
+    }
+    // The stored text now holds the addresses in user-confirmed form, which validRecipients accepts.
+    const confirmedText = `${job.sourceText}\n${USER_CONFIRMED_MARKER}${data.addresses.join(", ")}`;
+    const confirmedJob = deps.repo.update(jobId, { sourceText: confirmedText, pendingQuestion: null, pendingData: null });
+    return guarded(deps, jobId, () => deliver(confirmedJob, storedTriage(confirmedJob), deps));
+  }
   if (data?.kind === "fact_check") {
     // A yes turns the flagged values into profile facts; anything else is kept as typed so the
     // writer sees it. factCheck ignores such answers, so a "no" can never approve a claim.

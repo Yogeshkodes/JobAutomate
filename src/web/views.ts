@@ -239,13 +239,23 @@ function renderApplication(a: ApplicationRow): string {
 ${a.error ? `<p class="error"><strong>Error:</strong> ${e(a.error)}</p>` : ""}</fieldset>`;
 }
 
+function answerLabel(kind: "fact_check" | "recipient_confirm" | null): string {
+  if (kind === "fact_check") {
+    return "Type yes if these claims are true. Anything else rejects them: say what is true instead, for example: no, 3 years";
+  }
+  if (kind === "recipient_confirm") {
+    return "Type yes only if each address matches the screenshot exactly. Anything else stops this job and nothing is sent";
+  }
+  return "Your answer (saved to your profile for next time)";
+}
+
 export function renderJob(view: {
   job: JobRow;
   triage: Triage | null;
   applications: ApplicationRow[];
   noResumeQuestion: string;
   /** Set when the job is parked on a yes/no confirmation instead of a free-text question. */
-  pendingKind: "fact_check" | null;
+  pendingKind: "fact_check" | "recipient_confirm" | null;
   canRetry: boolean;
   error?: string;
 }): string {
@@ -272,11 +282,7 @@ export function renderJob(view: {
         : `<div class="warn"><strong>The tool needs an answer:</strong>
 <p class="question">${e(job.pendingQuestion)}</p>
 <form method="post" action="/jobs/${id}/answer">
-<label for="answer">${
-            view.pendingKind === "fact_check"
-              ? "Type yes if these claims are true. Anything else rejects them: say what is true instead, for example: no, 3 years"
-              : "Your answer (saved to your profile for next time)"
-          }</label>
+<label for="answer">${answerLabel(view.pendingKind)}</label>
 <input type="text" id="answer" name="answer" required>
 <p><button type="submit">Save answer and continue</button></p></form></div>`;
   } else if (view.canRetry) {
