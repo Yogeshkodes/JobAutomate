@@ -80,7 +80,8 @@ export function createGmailSender(
     async send(mail) {
       try {
         const info = await transport.sendMail({
-          from: `${fromName} <${secrets.gmailAddress}>`,
+          // Structured form: a profile name containing "<", "," or quotes cannot add or change addresses.
+          from: { name: fromName, address: secrets.gmailAddress },
           to: mail.to,
           subject: mail.subject,
           text: mail.body,

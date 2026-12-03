@@ -57,7 +57,7 @@ describe("createGmailSender", () => {
 
     expect(sendMail).toHaveBeenCalledTimes(1);
     expect(sendMail).toHaveBeenCalledWith({
-      from: "Jane Doe <me@gmail.com>",
+      from: { name: "Jane Doe", address: "me@gmail.com" },
       to: "hr@acme.com",
       subject: "Application: Engineer",
       text: "Hello,\n\nI would like to apply.",
