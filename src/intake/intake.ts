@@ -38,7 +38,7 @@ function parseBareUrl(text: string): URL | null {
   }
 }
 
-function isLinkedIn(url: URL): boolean {
+export function isLinkedIn(url: URL): boolean {
   // A trailing dot is a valid FQDN form that still resolves to LinkedIn; lnkd.in is LinkedIn's shortener.
   const host = url.hostname.toLowerCase().replace(/\.+$/, "");
   return host === "linkedin.com" || host.endsWith(".linkedin.com") || host === "lnkd.in";

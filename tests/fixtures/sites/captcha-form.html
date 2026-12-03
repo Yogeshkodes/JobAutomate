@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Application form with a CAPTCHA</title></head>
+<body>
+  <h1>Apply for Data Analyst</h1>
+  <form method="post" action="/captcha-form.html" enctype="multipart/form-data" data-success="thanks.html">
+    <label for="name">Full name</label>
+    <input id="name" name="name" type="text" required>
+
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" required>
+
+    <label for="resume">Resume</label>
+    <input id="resume" name="resume" type="file">
+
+    <div class="g-recaptcha" data-sitekey="fixture-site-key"></div>
+    <iframe title="reCAPTCHA" src="about:blank" width="304" height="78"></iframe>
+
+    <button type="submit">Submit application</button>
+  </form>
+</body>
+</html>
