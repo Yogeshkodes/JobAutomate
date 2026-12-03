@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "dev": "node --disable-warning=ExperimentalWarning --import tsx --watch src/main.ts",
     "start": "node --disable-warning=ExperimentalWarning --import tsx src/main.ts",
@@ -15,6 +17,7 @@
     "@hono/node-server": "^2.1.11",
     "hono": "^4.13.23",
     "nodemailer": "^10.6.3",
+    "playwright": "^1.65.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {
