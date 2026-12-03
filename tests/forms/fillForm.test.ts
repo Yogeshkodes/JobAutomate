@@ -458,6 +458,21 @@ describe("fillAndSubmit", () => {
     });
   });
 
+  describe("validation errors after a real Next (Q1)", () => {
+    it("are unconfirmed, because the first step may already be on the site", async () => {
+      const handle = await open("/multi-step-invalid.html");
+      const outcome = await fillAndSubmit(handle, plan({ full_name: "Jane Doe", email: "jane@example.test" }, []), resumeFile(), {
+        practiceMode: false,
+        screenshotPath: shotPath(),
+        settleTimeoutMs: 1_000,
+      });
+
+      expect(outcome.kind).toBe("unconfirmed");
+      expect(outcome.detail).toMatch(/Next had already been clicked/);
+      expect(server.submissions).toEqual([]);
+    });
+  });
+
   describe("write-ahead hook (beforeRealClick)", () => {
     it("runs once, before the real submit click reaches the site", async () => {
       const handle = await open("/rich-form.html");

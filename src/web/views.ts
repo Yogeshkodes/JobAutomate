@@ -346,18 +346,30 @@ function answerLabel(kind: "fact_check" | "recipient_confirm" | null): string {
 }
 
 // Plain-language meaning of the reason codes the form channel leaves on a job.
+// Every reason that stops before a submit click ends with "press Retry": the general Retry re-runs
+// the form for those (RETRYABLE_HANDOFF_REASONS in pipeline/processJob.ts).
 const FORM_REASON_HELP: Record<string, string> = {
-  captcha: "The site shows a CAPTCHA (a test that checks you are a person). The tool never solves it, so finish this application yourself.",
+  captcha: "The site shows a CAPTCHA (a test that checks you are a person). The tool never solves it. Finish this application yourself, or clear the CAPTCHA in the tool's browser and press Retry.",
   validation_error: "The site reported a problem with the answers after sending (a missing or invalid field). Check the screenshot, then finish the form yourself.",
-  login_required: "The site wants you to log in first, and no saved login got through. Log in yourself and apply.",
-  account_creation_disabled: "The site needs an account, and creating accounts is switched off in Setup. Make an account yourself, or switch it on in Setup.",
-  login_failed: "The tool signed in but the site still showed a login or sign-up page.",
-  setup_required: "Creating an account needs your Anthropic key and Gmail app password. Finish Setup first, or apply yourself.",
+  login_required: "The site wants you to log in first, and no saved login got through. Log in yourself and apply, or log in once in the tool's browser and press Retry.",
+  register_required: "The site wants you to create an account first. Make one yourself and apply, or allow account creation in Setup and press Retry.",
+  account_creation_disabled: "The site needs an account, and creating accounts is switched off in Setup. Make an account yourself, or switch it on in Setup and press Retry.",
+  practice_mode: "Practice mode is on, so the tool did not log in or create an account. Turn practice mode off in Setup and press Retry to do it for real.",
+  verification_timeout: "The tool created the account, but no verification mail arrived within 3 minutes. Confirm the mail yourself (the login is on the Logins page), then press Retry.",
+  verification_failed: "The tool could not use the verification code or link from the mail. Confirm the account yourself (the login is on the Logins page), then press Retry.",
+  registration_failed: "The tool could not create an account on the site (no usable sign-up form, or the site refused it). Nothing was sent. Make an account yourself, then press Retry.",
+  registration_incomplete: "The sign-up form asks for something the tool has no answer for. Nothing was sent. Make the account yourself, then press Retry.",
+  login_failed: "No saved login got past the site's login or sign-up page (no login form was found, or the site refused the login). Nothing was sent. Log in yourself in the tool's browser, then press Retry.",
+  cross_site_redirect: "The site sent the browser to another website during the login, so the tool stopped and typed nothing there. Check the link, then apply yourself or press Retry.",
+  combined_application_form: "The sign-in page is really an application form (it asks for a resume or many details). The tool does not send applications from a sign-in page. Apply yourself, or create the account yourself and press Retry.",
+  not_found: "The tool could not find an application form on that page. Open the link and apply yourself, or press Retry if the page was only slow.",
+  linkedin: "The only way to apply is through LinkedIn. The tool never opens LinkedIn, so apply there yourself.",
+  setup_required: "Creating an account needs your Anthropic key and Gmail app password. Finish Setup and press Retry, or apply yourself.",
   linkedin_only: "The only apply link goes to LinkedIn. The tool never opens LinkedIn, so apply there yourself.",
-  form_not_found: "The tool could not find an application form on that page. Open the link and apply yourself.",
+  form_not_found: "The tool could not find an application form on that page. Open the link and apply yourself, or press Retry if the page was only slow.",
   browser_unavailable: "The browser could not start. If Chromium is not installed yet, run `npx playwright install chromium` in the project folder, then press Retry.",
-  browser_not_installed: "Chromium is not installed. Run `npx playwright install chromium` in the project folder, then press Retry.",
   unconfirmed_submit: "The site gave no clear sign that the form went through. It may already have been received. Check the screenshot and the site before doing anything else.",
+  form_error: "The form could not be filled in. Nothing was sent. Check the screenshot, then apply yourself or press Retry.",
 };
 
 function reasonHelp(reason: string | null): string {

@@ -1132,6 +1132,45 @@ describe("form channel: Retry after a hand-off (I4)", () => {
   });
 });
 
+describe("form channel: reason help texts (Q2, Q3)", () => {
+  const codes = [
+    "captcha", "login_required", "register_required", "account_creation_disabled", "practice_mode",
+    "verification_timeout", "verification_failed", "registration_failed", "registration_incomplete",
+    "login_failed", "cross_site_redirect", "combined_application_form", "not_found", "linkedin",
+    "browser_unavailable", "form_not_found", "linkedin_only", "setup_required", "validation_error",
+    "unconfirmed_submit", "form_error",
+  ];
+
+  test("every sign-in and hand-off reason code gets a plain-English line on the job page", async () => {
+    const { app, repo } = setup();
+    for (const code of codes) {
+      const job = formJob(repo, { state: "needs_user", reason: `form: ${code}` });
+      const html = await (await req(app, `/jobs/${job.id}`)).text();
+      const handoff = /<div class="warn"><strong>This application needs you\.<\/strong>([\s\S]*?)<form/.exec(html)?.[1] ?? "";
+      expect(handoff, code).toMatch(/<p>[^<]{20,}<\/p>/);
+    }
+  });
+
+  test("login_failed no longer claims the tool signed in", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, { state: "needs_user", reason: "form: login_failed" });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).not.toContain("The tool signed in but");
+  });
+
+  test("a missing browser stays a failed job with the install command and a Retry button", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "failed",
+      reason: "form: browser_unavailable",
+      pendingData: { kind: "channels", channels: { form: { state: "failed", reason: "browser_unavailable" } } },
+    });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain("npx playwright install chromium");
+    expect(html).toContain(`action="/jobs/${job.id}/retry"`);
+  });
+});
+
 describe("form channel: mark as done", () => {
   test("POST /jobs/:id/done sends the job to sent/done_by_user and records a form application", async () => {
     const { app, repo } = setup();
@@ -1140,11 +1179,10 @@ describe("form channel: mark as done", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe(`/jobs/${job.id}`);
 
-    expect(repo.get(job.id)).toMatchObject({
-      state: "sent",
-      reason: "done_by_user",
-      pendingQuestion: null,
-      pendingData: null,
+    expect(repo.get(job.id)).toMatchObject({ state: "sent", reason: "form: done_by_user", pendingQuestion: null });
+    expect(JSON.parse(repo.get(job.id)?.pendingData ?? "null")).toEqual({
+      kind: "channels",
+      channels: { form: { state: "sent", reason: "done_by_user" } },
     });
     const rows = repo.applicationsFor(job.id);
     expect(rows).toHaveLength(1);
@@ -1185,6 +1223,81 @@ describe("form channel: mark as done", () => {
     expect((await post(app, `/jobs/${waiting.id}/done`, {})).status).toBe(302);
     expect((await post(app, `/jobs/${waiting.id}/done`, {})).status).toBe(400);
     expect(repo.applicationsFor(waiting.id)).toHaveLength(1);
+  });
+
+  test("keeps what the email channel recorded: a capped email still waits for the sweep (Q4)", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "needs_user",
+      reason: "form: captcha",
+      pendingData: {
+        kind: "channels",
+        channels: { email: { state: "ready", reason: "daily_cap" }, form: { state: "needs_user", reason: "captcha" } },
+      },
+    });
+    expect((await post(app, `/jobs/${job.id}/done`, {})).status).toBe(302);
+    const after = repo.get(job.id);
+    expect(after).toMatchObject({ state: "ready", reason: "daily_cap" });
+    expect(JSON.parse(after?.pendingData ?? "null")).toEqual({
+      kind: "channels",
+      channels: { email: { state: "ready", reason: "daily_cap" }, form: { state: "sent", reason: "done_by_user" } },
+    });
+  });
+
+  test("keeps a failed email retryable, and its reason, next to the form done by hand (Q4)", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "failed",
+      reason: "email: Could not reach Gmail.; form: unconfirmed_submit",
+      apps: [{ status: "failed", payload: { url: FORM_URL, fills: [], outcome: "unconfirmed" } }],
+      pendingData: {
+        kind: "channels",
+        channels: {
+          email: { state: "failed", reason: "Could not reach Gmail." },
+          form: { state: "failed", reason: "unconfirmed_submit" },
+        },
+      },
+    });
+    expect((await post(app, `/jobs/${job.id}/done`, {})).status).toBe(302);
+    expect(repo.get(job.id)).toMatchObject({ state: "failed", reason: "email: Could not reach Gmail.; form: done_by_user" });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain(`action="/jobs/${job.id}/retry"`);
+  });
+
+  test("waits for a running pipeline job before it writes anything (Q4)", async () => {
+    const { deps, repo } = setup();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slowAi: Ai = {
+      triage: async () => {
+        await gate;
+        return baseTriage();
+      },
+      writeEmail: async () => ({ subject: "S", body: "B", factsUsed: [], unknownQuestion: null }),
+      answerFormFields: async () => ({ answers: [] }),
+    };
+    const app = createApp({ ...deps, ai: slowAi });
+    const job = formJob(repo, { state: "needs_user", reason: "form: captcha" });
+
+    const running = post(app, "/jobs", { text: "Globex is hiring a Go developer. Mail jobs@globex.com." });
+    await new Promise((r) => setTimeout(r, 20));
+    let finished = false;
+    const done = Promise.resolve(post(app, `/jobs/${job.id}/done`, {})).then((res) => {
+      finished = true;
+      return res;
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    try {
+      expect(finished).toBe(false);
+      expect(repo.get(job.id)?.state).toBe("needs_user");
+      expect(repo.applicationsFor(job.id)).toHaveLength(0);
+    } finally {
+      // Never leave the shared pipeline queue blocked for the other tests.
+      release();
+      await running;
+    }
+    expect((await done).status).toBe(302);
+    expect(repo.get(job.id)?.state).toBe("sent");
   });
 
   test("an unknown job is 404, and a foreign Origin is refused", async () => {

@@ -5,14 +5,16 @@ import { bodyLimit } from "hono/body-limit";
 import { TriageSchema, type Triage } from "../ai/types.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../config/secrets.js";
 import { saveSettings } from "../config/settings.js";
-import type { ApplicationRow, JobRow } from "../db/jobs.js";
+import type { JobRow } from "../db/jobs.js";
 import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../intake/intake.js";
-import { formRetriesAfterUnconfirmed, formTarget, pickApplyUrl } from "../pipeline/applyForm.js";
+import { formTarget, pickApplyUrl } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
   PipelineClosedError,
   answerQuestion,
+  canMarkDone,
   canRetryFormOnce,
+  markFormDone,
   RetryError,
   pendingKindOf,
   processJob,
@@ -82,15 +84,6 @@ function parseId(raw: string): number | null {
 /** The apply link the form channel uses (same rule, same function). */
 function applyUrlOf(triage: Triage | null): URL | null {
   return triage ? pickApplyUrl(triage.applyUrls) : null;
-}
-
-/**
- * The user may record a form application as done by hand when the tool handed it over, or when a
- * submit was unconfirmed and they checked the site themselves (D4).
- */
-function canMarkDone(job: JobRow, applications: ApplicationRow[]): boolean {
-  if (job.state === "needs_user") return true;
-  return job.state === "failed" && formRetriesAfterUnconfirmed(applications) !== null;
 }
 
 // Screenshots are written by the form channel as <jobId>-<n>.png, plus <jobId>-<n>-after.png.
@@ -395,24 +388,21 @@ export function createApp(deps: AppDeps): Hono {
     return c.body(new Uint8Array(bytes));
   });
 
-  app.post("/jobs/:id/done", (c) => {
+  app.post("/jobs/:id/done", async (c) => {
     const id = parseId(c.req.param("id"));
     const job = id === null ? null : deps.repo.get(id);
     if (!job) return c.text("Job not found.", 404);
     if (!canMarkDone(job, deps.repo.applicationsFor(job.id))) {
       return jobPage(c, job, { error: "This job is not waiting for you.", status: 400 });
     }
-    // Recorded as sent so dedup sees it; countSentToday leaves it out of the daily cap because of markedByUser.
     const link = applyUrlOf(readTriage(job));
-    deps.repo.recordApplication({
-      jobId: job.id,
-      channel: "form",
-      target: link ? formTarget(link) : "manual",
-      status: "sent",
-      payloadJson: JSON.stringify({ markedByUser: true }),
-      error: null,
-    });
-    deps.repo.update(job.id, { state: "sent", reason: "done_by_user", pendingQuestion: null, pendingData: null });
+    try {
+      // Checked again inside the pipeline queue: a run may have finished the job meanwhile.
+      await markFormDone(job.id, deps, link ? formTarget(link) : "manual");
+    } catch (err) {
+      if (!(err instanceof RetryError)) throw err;
+      return jobPage(c, deps.repo.get(job.id) ?? job, { error: err.message, status: 400 });
+    }
     return c.redirect(`/jobs/${job.id}`);
   });
 

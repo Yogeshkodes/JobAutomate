@@ -670,6 +670,43 @@ async function retryFormOnceNow(jobId: number, deps: PipelineDeps): Promise<JobR
   );
 }
 
+/**
+ * The user may record a form application as done by hand when the tool handed it over, or when a
+ * submit was unconfirmed and they checked the site themselves (D4).
+ */
+export function canMarkDone(job: JobRow, applications: ApplicationRow[]): boolean {
+  if (job.state === "needs_user") return true;
+  return job.state === "failed" && formRetriesAfterUnconfirmed(applications) !== null;
+}
+
+/**
+ * "Mark as done": records the form as sent by the user and sets only the form channel to
+ * sent/done_by_user. What the email channel recorded stays, so a capped or failed email still
+ * waits for the sweep or the Retry button. Runs in the pipeline queue, so it never interleaves
+ * with a run of the same job. Throws RetryError when the job is not waiting for the user.
+ */
+export function markFormDone(jobId: number, deps: PipelineDeps, target: string): Promise<JobRow> {
+  return exclusive(async () => {
+    const job = mustGetJob(jobId, deps);
+    if (!canMarkDone(job, deps.repo.applicationsFor(jobId))) throw new RetryError("This job is not waiting for you.");
+    // Recorded as sent so dedup sees it; countSentToday leaves it out of the daily cap because of markedByUser.
+    deps.repo.recordApplication({
+      jobId,
+      channel: "form",
+      target,
+      status: "sent",
+      payloadJson: JSON.stringify({ markedByUser: true }),
+      error: null,
+    });
+    const channels = { ...parsePendingData(job.pendingData)?.channels, form: { state: "sent" as const, reason: "done_by_user" } };
+    const ran: Ran[] = [];
+    if (channels.email) ran.push({ name: "email", result: channels.email });
+    ran.push({ name: "form", result: channels.form });
+    const { state, reason } = aggregate(ran);
+    return finish(deps, jobId, { state, reason, pendingData: { kind: "channels", channels } });
+  });
+}
+
 export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   return exclusive(() => retryJobNow(jobId, deps));
 }

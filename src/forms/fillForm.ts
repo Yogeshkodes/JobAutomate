@@ -92,8 +92,9 @@ export async function fillAndSubmit(
       };
     }
     const outcome = await submitAndClassify(handle, opts, state);
-    // An earlier step may already be on the site, so "nothing was sent" would be a lie.
-    if (outcome.kind === "error" && state.nextClicked) {
+    // An earlier step may already be on the site, so "nothing was sent" would be a lie, and errors
+    // on the last step do not mean the site has nothing from this run (Q1).
+    if ((outcome.kind === "error" || outcome.kind === "validation_error") && state.nextClicked) {
       return { ...outcome, kind: "unconfirmed", detail: `${outcome.detail} ${AFTER_NEXT_NOTE}` };
     }
     return outcome;
