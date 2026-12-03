@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JobAutomate options</title>
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; max-width: 460px; margin: 32px auto; padding: 0 16px; color: #1b1b1f; background: #fff; }
+    label { display: block; margin: 16px 0 4px; font-weight: 600; }
+    input { font: inherit; width: 100%; box-sizing: border-box; padding: 8px; }
+    button { font: inherit; margin-top: 18px; padding: 8px 16px; border: 0; border-radius: 6px; background: #2457d6; color: #fff; cursor: pointer; }
+    small { color: #5b5b66; }
+    #status { margin-top: 12px; min-height: 1.4em; }
+    #status.error { color: #b00020; }
+    #status.ok { color: #1b6e2d; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #e8e8ec; background: #1b1b1f; }
+      small { color: #a0a0ab; }
+      input { background: #2a2a30; color: inherit; border: 1px solid #55555f; }
+      #status.error { color: #ff8a80; }
+      #status.ok { color: #7bd88f; }
+    }
+  </style>
+</head>
+<body>
+  <h1>JobAutomate</h1>
+  <p>Copy the token from the JobAutomate setup page, then save it here.</p>
+  <form id="form">
+    <label for="port">Port</label>
+    <input id="port" name="port" type="number" min="1" max="65535" step="1" value="4477" required>
+    <small>Default is 4477. Change it only if you started the app on another port.</small>
+    <label for="token">Token</label>
+    <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required>
+    <small>Stored only in this browser profile. It is not synced.</small>
+    <div><button type="submit">Save</button></div>
+  </form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

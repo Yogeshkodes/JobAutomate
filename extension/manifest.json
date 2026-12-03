@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "JobAutomate: send job posts",
+  "version": "0.1.0",
+  "description": "Send the job post you are reading to your local JobAutomate app. Reads the page only when you click.",
+  "permissions": ["activeTab", "scripting", "contextMenus", "storage"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Send this page to JobAutomate",
+    "default_popup": "popup.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  }
+}

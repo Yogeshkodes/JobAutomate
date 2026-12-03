@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JobAutomate</title>
+  <style>
+    body { font: 14px/1.4 system-ui, sans-serif; margin: 0; padding: 14px; width: 300px; color: #1b1b1f; background: #fff; }
+    button { font: inherit; width: 100%; padding: 9px 12px; border: 0; border-radius: 6px; background: #2457d6; color: #fff; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    #status { margin: 12px 0 0; min-height: 1.4em; }
+    #status.error { color: #b00020; }
+    #status.ok { color: #1b6e2d; }
+    a { color: #2457d6; }
+    .links { margin: 10px 0 0; font-size: 12px; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #e8e8ec; background: #1b1b1f; }
+      #status.error { color: #ff8a80; }
+      #status.ok { color: #7bd88f; }
+      a { color: #8ab4ff; }
+    }
+  </style>
+</head>
+<body>
+  <button id="send" type="button">Send this page to JobAutomate</button>
+  <p id="status" role="status" aria-live="polite"></p>
+  <p id="open-row" class="links" hidden><a id="open-job" target="_blank" rel="noopener">Open job</a></p>
+  <p class="links"><a id="open-options" href="options.html" target="_blank" rel="noopener">Options</a></p>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
