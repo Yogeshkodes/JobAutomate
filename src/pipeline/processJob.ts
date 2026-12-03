@@ -183,13 +183,28 @@ async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise
   return finish(deps, job.id, { state: settings.practiceMode ? "practiced" : "sent", reason: null });
 }
 
+// The web server handles requests concurrently (double clicks, a retry overlapping the hourly
+// sweep). The dedup check and the send are separated by awaits, so every pipeline run is
+// serialised: the next run only starts after the previous one has recorded its application.
+let queue: Promise<unknown> = Promise.resolve();
+
+function exclusive<T>(run: () => Promise<T>): Promise<T> {
+  const result = queue.then(run, run);
+  queue = result.catch(() => undefined);
+  return result;
+}
+
 function mustGetJob(jobId: number, deps: PipelineDeps): JobRow {
   const job = deps.repo.get(jobId);
   if (!job) throw new Error(`Job ${jobId} not found`);
   return job;
 }
 
-export async function processJob(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
+export function processJob(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
+  return exclusive(() => processJobNow(jobId, input, deps));
+}
+
+async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
   const initial = mustGetJob(jobId, deps);
   return guarded(deps, jobId, async () => {
     // An exact re-paste is caught before triage, so it cannot slip through on a differently
@@ -216,7 +231,11 @@ export async function processJob(jobId: number, input: JobInput, deps: PipelineD
   });
 }
 
-export async function answerQuestion(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
+export function answerQuestion(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
+  return exclusive(() => answerQuestionNow(jobId, answer, deps));
+}
+
+async function answerQuestionNow(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
   const job = mustGetJob(jobId, deps);
   if (job.state !== "needs_input" || job.pendingQuestion === null) {
     throw new Error(`Job ${jobId} is not waiting for an answer`);
@@ -228,7 +247,11 @@ export async function answerQuestion(jobId: number, answer: string, deps: Pipeli
   return guarded(deps, jobId, () => deliver(cleared, storedTriage(cleared), deps));
 }
 
-export async function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+  return exclusive(() => retryJobNow(jobId, deps));
+}
+
+async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   const job = mustGetJob(jobId, deps);
   const retryable = job.state === "failed" || (job.state === "ready" && job.reason === "daily_cap");
   if (!retryable) throw new Error(`Job ${jobId} cannot be retried from state ${job.state}`);

@@ -327,6 +327,31 @@ describe("processJob", () => {
     expect(t.repo.applicationsFor(job.id)).toHaveLength(0);
   });
 
+  test("overlapping runs (double click, retry during the sweep) send only one email", async () => {
+    const t = setup({ settings: { dailyCaps: { email: 0 } } });
+    const parked = await t.submit();
+    expect(parked.reason).toBe("daily_cap");
+    t.settings.dailyCaps.email = 5;
+
+    const slowSend = t.sender.send.bind(t.sender);
+    t.sender.send = async (mail) => {
+      await new Promise((r) => setTimeout(r, 20));
+      return slowSend(mail);
+    };
+    const results = await Promise.allSettled([retryJob(parked.id, t.deps), retryJob(parked.id, t.deps)]);
+
+    expect(t.sender.sent).toHaveLength(1);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(t.repo.applicationsFor(parked.id).filter((a) => a.status === "sent")).toHaveLength(1);
+  });
+
+  test("two submissions of the same post at the same time send only one email", async () => {
+    const t = setup();
+    const [a, b] = await Promise.all([t.submit(), t.submit()]);
+    expect(t.sender.sent).toHaveLength(1);
+    expect([a.state, b.state].sort()).toEqual(["dropped", "sent"]);
+  });
+
   test("answering 'no' to a fact-check question does not let the claim through", async () => {
     const t = setup();
     t.ai.draftResult = {

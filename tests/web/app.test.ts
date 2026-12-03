@@ -213,7 +213,8 @@ describe("routing and setup", () => {
     });
     expect(res.status).toBe(400);
     const html = await res.text();
-    expect(html).toContain("error");
+    // One rendered message per invalid field (the CSS rule ".error" alone must not satisfy this).
+    expect(html.match(/<div class="error">/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
     expect(html).not.toContain("sk-ant-test");
     expect(html).not.toContain(APP_PASSWORD);
     expect(loadSecrets(paths)).toBeNull();
