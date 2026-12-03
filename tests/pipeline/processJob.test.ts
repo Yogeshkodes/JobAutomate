@@ -18,6 +18,7 @@ import {
   answerQuestion,
   processJob,
   retryJob,
+  retryKind,
   type PipelineDeps,
 } from "../../src/pipeline/processJob.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
@@ -193,6 +194,78 @@ describe("screenshot recipients", () => {
   test("pasted text jobs are unaffected", async () => {
     const t = setup();
     expect((await t.submit()).state).toBe("sent");
+  });
+});
+
+describe("practising before real sending", () => {
+  test("a practised post can be pasted again for real once practice mode is off", async () => {
+    const t = setup({ settings: { practiceMode: true } });
+    const practised = await t.submit();
+    expect(practised.state).toBe("practiced");
+
+    t.settings.practiceMode = false;
+    const real = await t.submit();
+    expect(real.state).toBe("sent");
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
+  });
+
+  test("in practice mode a practised post is still recognised as a duplicate", async () => {
+    const t = setup({ settings: { practiceMode: true } });
+    await t.submit();
+    const again = await t.submit();
+    expect(again.state).toBe("dropped");
+    expect(again.reason).toBe("duplicate");
+  });
+
+  test("a practised job can be sent for real with retryJob once practice mode is off", async () => {
+    const t = setup({ settings: { practiceMode: true } });
+    const practised = await t.submit();
+    await expect(retryJob(practised.id, t.deps)).rejects.toThrow();
+
+    t.settings.practiceMode = false;
+    const sent = await retryJob(practised.id, t.deps);
+    expect(sent.state).toBe("sent");
+    expect(sent.reason).toBeNull();
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
+    expect(t.repo.applicationsFor(practised.id).map((a) => a.status)).toEqual(["practiced", "sent"]);
+  });
+
+  test("sending for real still obeys the daily cap and the fact check", async () => {
+    const t = setup({ settings: { practiceMode: true, dailyCaps: { email: 0 } } });
+    const practised = await t.submit();
+    t.settings.practiceMode = false;
+    const capped = await retryJob(practised.id, t.deps);
+    expect(capped.state).toBe("ready");
+    expect(capped.reason).toBe("daily_cap");
+    expect(t.sender.sent).toHaveLength(0);
+  });
+
+  test("a practiced application never counts toward the daily cap", async () => {
+    const t = setup({ settings: { practiceMode: true } });
+    await t.submit();
+    expect(t.repo.countSentToday("email", new Date())).toBe(0);
+  });
+
+  test("sending for real after the same post was sent from another job is a duplicate, not a second email", async () => {
+    const t = setup({ settings: { practiceMode: true } });
+    const practised = await t.submit();
+    t.settings.practiceMode = false;
+    const real = await t.submit();
+    expect(real.state).toBe("sent");
+
+    const again = await retryJob(practised.id, t.deps);
+    expect(again.state).toBe("dropped");
+    expect(again.reason).toBe("duplicate");
+    expect(t.sender.sent).toHaveLength(1);
+  });
+
+  test("retryJob offers send-for-real only to practised jobs and only when practice mode is off", async () => {
+    const t = setup({ settings: { practiceMode: true } });
+    const practised = await t.submit();
+    expect(retryKind(practised, true)).toBeNull();
+    expect(retryKind(practised, false)).toBe("send_for_real");
+    expect(retryKind({ ...practised, state: "failed", reason: "x" }, true)).toBe("retry");
+    expect(retryKind({ ...practised, state: "sent" }, false)).toBeNull();
   });
 });
 

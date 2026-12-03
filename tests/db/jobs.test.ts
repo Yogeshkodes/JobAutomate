@@ -84,18 +84,37 @@ describe("JobRepo", () => {
     const job = newJob(repo);
     const base = { jobId: job.id, channel: "email" as const, target: "hr@acme.com", payloadJson: "{}", error: null };
     repo.recordApplication({ ...base, status: "failed", error: "smtp down" });
-    expect(repo.hasApplication("k", "email", "hr@acme.com")).toBe(false);
+    expect(repo.hasApplication("k", "email", "hr@acme.com", false)).toBe(false);
     repo.update(job.id, { dedupKey: "k" });
-    expect(repo.hasApplication("k", "email", "hr@acme.com")).toBe(false);
+    expect(repo.hasApplication("k", "email", "hr@acme.com", false)).toBe(false);
     repo.recordApplication({ ...base, status: "sent" });
-    expect(repo.hasApplication("k", "email", "hr@acme.com")).toBe(true);
-    expect(repo.hasApplication("k", "email", "other@acme.com")).toBe(false);
-    expect(repo.hasApplication("nope", "email", "hr@acme.com")).toBe(false);
+    expect(repo.hasApplication("k", "email", "hr@acme.com", false)).toBe(true);
+    expect(repo.hasApplication("k", "email", "other@acme.com", false)).toBe(false);
+    expect(repo.hasApplication("nope", "email", "hr@acme.com", false)).toBe(false);
+  });
 
-    const practiceJob = newJob(repo);
+  test("practiced applications count for dedup only when includePracticed is true", () => {
+    const { repo } = newRepo();
+    const practiceJob = newJob(repo, "practised post");
     repo.update(practiceJob.id, { dedupKey: "p" });
-    repo.recordApplication({ ...base, jobId: practiceJob.id, status: "practiced" });
-    expect(repo.hasApplication("p", "email", "hr@acme.com")).toBe(true);
+    repo.recordApplication({
+      jobId: practiceJob.id, channel: "email", target: "hr@acme.com", status: "practiced", payloadJson: "{}", error: null,
+    });
+    const other = newJob(repo, "another job");
+
+    expect(repo.hasApplication("p", "email", "hr@acme.com", true)).toBe(true);
+    expect(repo.hasApplication("p", "email", "hr@acme.com", false)).toBe(false);
+    expect(repo.appliedElsewhere("p", other.id, true)).toBe(true);
+    expect(repo.appliedElsewhere("p", other.id, false)).toBe(false);
+    expect(repo.appliedWithSameSource("  PRACTISED   post ", other.id, true)).toBe(true);
+    expect(repo.appliedWithSameSource("  PRACTISED   post ", other.id, false)).toBe(false);
+
+    repo.recordApplication({
+      jobId: practiceJob.id, channel: "email", target: "hr@acme.com", status: "sent", payloadJson: "{}", error: null,
+    });
+    expect(repo.hasApplication("p", "email", "hr@acme.com", false)).toBe(true);
+    expect(repo.appliedElsewhere("p", other.id, false)).toBe(true);
+    expect(repo.appliedWithSameSource("practised post", other.id, false)).toBe(true);
   });
 
   test("hasApplication ignores the case of the email address", () => {
@@ -103,7 +122,7 @@ describe("JobRepo", () => {
     const job = newJob(repo);
     repo.update(job.id, { dedupKey: "k" });
     repo.recordApplication({ jobId: job.id, channel: "email", target: "hr@acme.com", status: "sent", payloadJson: "{}", error: null });
-    expect(repo.hasApplication("k", "email", "HR@Acme.com")).toBe(true);
+    expect(repo.hasApplication("k", "email", "HR@Acme.com", false)).toBe(true);
   });
 
   test("applicationsFor returns applications of one job", () => {

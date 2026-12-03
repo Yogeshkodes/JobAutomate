@@ -614,6 +614,28 @@ describe("failed jobs", () => {
     logged.mockRestore();
   });
 
+  test("a practised job shows Send for real only while practice mode is off, and the button sends it", async () => {
+    const { app, paths, repo, sender } = setup({ settings: { practiceMode: true } });
+    const created = await post(app, "/jobs", { text: POST });
+    const location = created.headers.get("location") ?? "";
+    const id = Number(location.split("/").pop());
+    expect(repo.get(id)?.state).toBe("practiced");
+
+    const whilePractising = await (await req(app, location)).text();
+    expect(whilePractising).not.toContain("Send for real");
+    expect((await post(app, `${location}/retry`, {})).status).toBe(400);
+
+    saveSettings(paths, { ...loadSettings(paths), practiceMode: false });
+    const page = await (await req(app, location)).text();
+    expect(page).toContain("Send for real");
+    expect(page).toContain(`/jobs/${id}/retry`);
+
+    const res = await post(app, `${location}/retry`, {});
+    expect(res.status).toBe(302);
+    expect(repo.get(id)?.state).toBe("sent");
+    expect(sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
+  });
+
   test("retrying a job that cannot be retried is a 400", async () => {
     const { app } = setup();
     const created = await post(app, "/jobs", { text: POST });

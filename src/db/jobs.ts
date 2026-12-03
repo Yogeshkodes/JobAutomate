@@ -72,6 +72,10 @@ export function normaliseSourceText(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+// Fixed literals, never user input, so interpolating them into SQL is safe.
+const countedStatuses = (includePracticed: boolean): string =>
+  includePracticed ? "'sent', 'practiced'" : "'sent'";
+
 type Raw = Record<string, unknown>;
 
 function toJob(r: Raw): JobRow {
@@ -156,25 +160,29 @@ export class JobRepo {
     return row ? toJob(row) : null;
   }
 
-  /** True when any other job with this dedup key already has a sent or practiced application. */
-  appliedElsewhere(key: string, excludeId: number): boolean {
+  /**
+   * True when any other job with this dedup key already has a sent application, or a practiced one
+   * when `includePracticed` is set (practice mode is on). With practice mode off, a practice run
+   * must not block the real send.
+   */
+  appliedElsewhere(key: string, excludeId: number, includePracticed: boolean): boolean {
     const row = this.db
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
-         WHERE j.dedup_key = ? AND j.id != ? AND a.status IN ('sent', 'practiced') LIMIT 1`,
+         WHERE j.dedup_key = ? AND j.id != ? AND a.status IN (${countedStatuses(includePracticed)}) LIMIT 1`,
       )
       .get(key, excludeId);
     return row !== undefined;
   }
 
   /** True when another job with the same post text (ignoring case and spacing) was already applied to. */
-  appliedWithSameSource(sourceText: string, excludeId: number): boolean {
+  appliedWithSameSource(sourceText: string, excludeId: number, includePracticed: boolean): boolean {
     const target = normaliseSourceText(sourceText);
     if (target === "") return false;
     const rows = this.db
       .prepare(
         `SELECT DISTINCT j.source_text AS source_text FROM jobs j JOIN applications a ON a.job_id = j.id
-         WHERE j.id != ? AND a.status IN ('sent', 'practiced')`,
+         WHERE j.id != ? AND a.status IN (${countedStatuses(includePracticed)})`,
       )
       .all(excludeId) as { source_text: string }[];
     return rows.some((r) => normaliseSourceText(r.source_text) === target);
@@ -193,12 +201,12 @@ export class JobRepo {
     return toApplication(row);
   }
 
-  /** True when this company+role was already applied to at this target (sent or practiced). */
-  hasApplication(dedupKey: string, channel: "email", target: string): boolean {
+  /** True when this company+role was already applied to at this target (sent, or practiced if `includePracticed`). */
+  hasApplication(dedupKey: string, channel: "email", target: string, includePracticed: boolean): boolean {
     const row = this.db
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
-         WHERE j.dedup_key = ? AND a.channel = ? AND lower(a.target) = lower(?) AND a.status IN ('sent', 'practiced')
+         WHERE j.dedup_key = ? AND a.channel = ? AND lower(a.target) = lower(?) AND a.status IN (${countedStatuses(includePracticed)})
          LIMIT 1`,
       )
       .get(dedupKey, channel, target);

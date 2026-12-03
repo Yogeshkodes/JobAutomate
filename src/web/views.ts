@@ -256,7 +256,8 @@ export function renderJob(view: {
   noResumeQuestion: string;
   /** Set when the job is parked on a yes/no confirmation instead of a free-text question. */
   pendingKind: "fact_check" | "recipient_confirm" | null;
-  canRetry: boolean;
+  /** Which button the page offers for a stuck job, if any. */
+  retryAction: "retry" | "send_for_real" | null;
   error?: string;
 }): string {
   const { job, triage } = view;
@@ -285,8 +286,9 @@ export function renderJob(view: {
 <label for="answer">${answerLabel(view.pendingKind)}</label>
 <input type="text" id="answer" name="answer" required>
 <p><button type="submit">Save answer and continue</button></p></form></div>`;
-  } else if (view.canRetry) {
-    action = `<form method="post" action="/jobs/${id}/retry"><button type="submit">Retry</button></form>`;
+  } else if (view.retryAction !== null) {
+    const label = view.retryAction === "send_for_real" ? "Send for real" : "Retry";
+    action = `<form method="post" action="/jobs/${id}/retry"><button type="submit">${label}</button></form>`;
   }
 
   const apps = view.applications.length

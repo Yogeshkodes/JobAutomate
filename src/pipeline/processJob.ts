@@ -69,8 +69,12 @@ export function pendingKindOf(job: JobRow): PendingData["kind"] | null {
   return parsePendingData(job.pendingData)?.kind ?? null;
 }
 
-/** What the retry button does for this job, or null when it cannot be retried. */
-export function retryKind(job: JobRow): "retry" | null {
+/**
+ * What the job page button does for this job, or null when there is none. A practised job can be
+ * sent for real, but only once practice mode is off.
+ */
+export function retryKind(job: JobRow, practiceMode: boolean): "retry" | "send_for_real" | null {
+  if (job.state === "practiced") return practiceMode ? null : "send_for_real";
   const retryable =
     (job.state === "failed" && job.reason !== FACT_CHECK_UNRESOLVED) ||
     (job.state === "ready" && job.reason === "daily_cap");
@@ -176,11 +180,14 @@ async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise
   }
 
   const dedupKey = job.dedupKey ?? dedupKeyFor(triage, job.sourceText);
-  const pending = recipients.filter((to) => !repo.hasApplication(dedupKey, "email", to));
+  // Practice runs only block a repeat while practice mode is on; otherwise they must not stop the real send.
+  const pending = recipients.filter(
+    (to) => !repo.hasApplication(dedupKey, "email", to, settings.practiceMode),
+  );
   if (pending.length === 0) {
     const own = repo.applicationsFor(job.id);
     if (own.some((a) => a.status === "sent")) return finish(deps, job.id, { state: "sent", reason: null });
-    if (own.some((a) => a.status === "practiced")) {
+    if (settings.practiceMode && own.some((a) => a.status === "practiced")) {
       return finish(deps, job.id, { state: "practiced", reason: null });
     }
     return finish(deps, job.id, { state: "dropped", reason: "duplicate" });
@@ -318,10 +325,11 @@ export function processJob(jobId: number, input: JobInput, deps: PipelineDeps): 
 
 async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
   const initial = mustGetJob(jobId, deps);
+  const practiceMode = deps.getSettings().practiceMode;
   return guarded(deps, jobId, async () => {
     // An exact re-paste is caught before triage, so it cannot slip through on a differently
     // worded company or role from the model (and costs no AI call).
-    if (initial.sourceKind !== "image" && deps.repo.appliedWithSameSource(initial.sourceText, jobId)) {
+    if (initial.sourceKind !== "image" && deps.repo.appliedWithSameSource(initial.sourceText, jobId, practiceMode)) {
       return finish(deps, jobId, { state: "dropped", reason: "duplicate" });
     }
 
@@ -331,7 +339,7 @@ async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps)
     const dedupKey = dedupKeyFor(triage, initial.sourceText);
     const job = deps.repo.update(jobId, { triageJson: JSON.stringify(triage), dedupKey });
 
-    if (deps.repo.appliedElsewhere(dedupKey, jobId)) {
+    if (deps.repo.appliedElsewhere(dedupKey, jobId, practiceMode)) {
       return finish(deps, jobId, { state: "dropped", reason: "duplicate" });
     }
 
@@ -389,7 +397,9 @@ export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
 
 async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   const job = mustGetJob(jobId, deps);
-  if (retryKind(job) === null) throw new RetryError(`Job ${jobId} cannot be retried from state ${job.state}`);
+  if (retryKind(job, deps.getSettings().practiceMode) === null) {
+    throw new RetryError(`Job ${jobId} cannot be retried from state ${job.state}`);
+  }
 
   if (job.triageJson === null) {
     // Failed before triage finished: there is nothing to resume from, so run the whole flow again.
