@@ -10,6 +10,7 @@ import {
   NO_RESUME_QUESTION,
   PipelineClosedError,
   RetryError,
+  StaleAnswerError,
   answerQuestion,
   canMarkDone,
   canRetryFormOnce,
@@ -151,7 +152,7 @@ function questionHash(job: JobRow): string {
   return crypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
 
-function questionOpen(job: JobRow, ref: MessageRef): boolean {
+function questionOpen(job: JobRow, ref: MessageRef): job is JobRow & { pendingQuestion: string } {
   return (
     job.state === "needs_input" &&
     job.pendingQuestion !== null &&
@@ -397,6 +398,17 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     return result;
   }
 
+  /**
+   * Forgets that the answered question was sent, so a run that comes back to it asks it again. Only
+   * when the stored key is still that question's: while a button press was being closed, the job may
+   * already have moved on and been told about a newer question, whose key must stay.
+   */
+  function reopenNotification(jobId: number, ref: MessageRef): void {
+    if (ref.questionHash !== undefined && state.getNotified(jobId) === `q:${ref.questionHash}`) {
+      state.setNotified(jobId, null);
+    }
+  }
+
   /** Runs a pipeline step for a Telegram answer or button; refusals and races become a chat message. */
   async function runStep(to: Target, jobId: number, ref: MessageRef, step: () => Promise<unknown>): Promise<void> {
     try {
@@ -405,7 +417,10 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
       let text: string;
       if (err instanceof PipelineClosedError) text = SHUTTING_DOWN;
       else if (err instanceof RetryError) text = err.message;
-      else {
+      else if (err instanceof StaleAnswerError) {
+        // The queued run found the job on another question than the one this message asked.
+        text = repo.get(jobId)?.state === "expired" ? JOB_EXPIRED : QUESTION_CLOSED;
+      } else {
         // answerQuestion throws a plain error when the job moved on meanwhile (a web answer, a sweep).
         const now = repo.get(jobId);
         if (ref.kind !== "question" || (now && questionOpen(now, ref))) throw err;
@@ -439,8 +454,10 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
       return;
     }
     // The user answered here, so if the run comes back to the same question it is asked again.
-    state.setNotified(job.id, null);
-    await runStep(to, job.id, reply.ref, () => answerQuestion(job.id, answer, pipeline));
+    reopenNotification(job.id, reply.ref);
+    // The question is re-checked inside the pipeline queue, where this answer may have waited behind other runs.
+    const expectedQuestion = job.pendingQuestion;
+    await runStep(to, job.id, reply.ref, () => answerQuestion(job.id, answer, pipeline, { expectedQuestion }));
   };
 
   const handleCallback: Notifier["handleCallback"] = async (query) => {
@@ -502,9 +519,11 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
           await close(QUESTION_CLOSED);
           return;
         }
+        // The text this press was validated against: the queue re-checks it before anything is saved.
+        const expectedQuestion = job.pendingQuestion;
         await close();
-        state.setNotified(job.id, null);
-        await runStep(to, job.id, ref, () => answerQuestion(job.id, action, pipeline));
+        reopenNotification(job.id, ref);
+        await runStep(to, job.id, ref, () => answerQuestion(job.id, action, pipeline, { expectedQuestion }));
         return;
       }
       case "done": {

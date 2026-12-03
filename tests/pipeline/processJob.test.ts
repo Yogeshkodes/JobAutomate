@@ -23,6 +23,7 @@ import {
   NO_RESUME_QUESTION,
   RECIPIENT_CONFIRM_PREFIX,
   RetryError,
+  StaleAnswerError,
   answerQuestion,
   processJob,
   retryJob,
@@ -733,6 +734,62 @@ describe("processJob", () => {
     const confirmed = await answerQuestion(job.id, "Yes, 7 years of React", t.deps);
     expect(confirmed.state).toBe("sent");
     expect(t.sender.sent).toHaveLength(1);
+  });
+
+  describe("expectedQuestion guard", () => {
+    const claim = (n: number) => ({
+      subject: "Application",
+      body: `I have ${n} years of React experience.`,
+      factsUsed: [],
+      unknownQuestion: null,
+    });
+
+    test("an answer for the question that is still open is applied as usual", async () => {
+      const t = setup();
+      t.ai.draftResult = claim(7);
+      const job = await t.submit();
+      const after = await answerQuestion(job.id, "yes", t.deps, { expectedQuestion: job.pendingQuestion ?? "" });
+      expect(after.state).toBe("sent");
+      expect(Object.values(loadProfile(t.paths)?.answers ?? {})).toEqual(["Confirmed: 7"]);
+    });
+
+    test("a queued answer for a question that was replaced is refused: nothing saved, nothing sent, no AI call", async () => {
+      const t = setup();
+      t.ai.draftResult = claim(7);
+      const job = await t.submit();
+      const first = job.pendingQuestion ?? "";
+      expect(t.ai.writeCalls).toBe(1);
+      t.ai.draftResult = claim(12);
+
+      // Both are queued before either runs: the first answer parks the job on a new fact-check question.
+      const [web, stale] = await Promise.allSettled([
+        answerQuestion(job.id, "no", t.deps),
+        answerQuestion(job.id, "yes", t.deps, { expectedQuestion: first }),
+      ]);
+      expect(web.status).toBe("fulfilled");
+      expect(stale.status).toBe("rejected");
+      expect(stale.status === "rejected" && stale.reason).toBeInstanceOf(StaleAnswerError);
+
+      const after = t.repo.get(job.id);
+      expect(after?.state).toBe("needs_input");
+      expect(after?.pendingQuestion).toContain("(12)");
+      expect(t.sender.sent).toHaveLength(0);
+      expect(t.ai.writeCalls).toBe(2);
+      // Only the web "no" was saved; the stale yes confirmed nothing.
+      expect(Object.values(loadProfile(t.paths)?.answers ?? {})).toEqual(["no"]);
+    });
+
+    test("a job that is no longer waiting gives StaleAnswerError when a question was expected", async () => {
+      const t = setup();
+      const sent = await t.submit();
+      await expect(answerQuestion(sent.id, "x", t.deps, { expectedQuestion: "Notice period?" })).rejects.toBeInstanceOf(
+        StaleAnswerError,
+      );
+      // Without the option the old plain error is unchanged.
+      const plain = await answerQuestion(sent.id, "x", t.deps).catch((err: unknown) => err);
+      expect(plain).toBeInstanceOf(Error);
+      expect(plain).not.toBeInstanceOf(StaleAnswerError);
+    });
   });
 
   test("daily cap reached leaves the job ready with reason daily_cap, retry sends once there is room", async () => {

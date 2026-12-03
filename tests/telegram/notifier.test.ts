@@ -46,11 +46,16 @@ afterEach(() => {
 
 class FakeAi implements Ai {
   draft: EmailDraft = { subject: "Application", body: "Hello, I would like to apply.", factsUsed: [], unknownQuestion: null };
+  writeCalls = 0;
+  /** While set, triage waits for it: holds the pipeline queue so later answers pile up behind it. */
+  gate: Promise<void> | null = null;
   constructor(public triageResult: Triage) {}
   async triage(): Promise<Triage> {
+    if (this.gate) await this.gate;
     return this.triageResult;
   }
   async writeEmail(): Promise<EmailDraft> {
+    this.writeCalls += 1;
     return this.draft;
   }
   async answerFormFields(): Promise<FormAnswers> {
@@ -467,6 +472,128 @@ describe("questions (D4)", () => {
     await press(h, q, buttonData(q)[0] ?? "");
     expect(h.client.answered.at(-1)?.text).toBe("That question is no longer open");
     expect(h.repo.get(job.id)?.state).toBe("needs_input");
+  });
+});
+
+describe("a stale answer queued behind other pipeline runs (I1)", () => {
+  const claim = (years: number): EmailDraft => ({
+    subject: "A",
+    body: `I have ${years} years of React experience.`,
+    factsUsed: [],
+    unknownQuestion: null,
+  });
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 25));
+
+  /** Holds the pipeline queue with another job's run; `release` lets it (and everything behind it) go. */
+  function holdQueue(h: H): { release(): Promise<void> } {
+    let open: () => void = () => undefined;
+    h.ai.gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const blocker = h.submit("Globex needs a Node developer. Mail jobs@globex.com");
+    return {
+      release: async () => {
+        // The blocker is dropped on fit, so it asks nothing and sends nothing.
+        h.ai.triageResult = triage({ fitScore: 0 });
+        open();
+        await blocker;
+      },
+    };
+  }
+
+  test("Yes pressed for fact-check Q1 while a queued web answer moves the job to Q2 confirms nothing and tells the user", async () => {
+    const h = harness();
+    h.ai.draft = claim(7);
+    const job = await h.submit();
+    const q1 = lastSent(h);
+    expect(buttonTexts(q1)).toEqual(["Yes", "No"]);
+    expect(h.ai.writeCalls).toBe(1);
+
+    const hold = holdQueue(h);
+    await tick();
+    h.ai.draft = claim(12);
+    const web = answerQuestion(job.id, "no", h.pipeline);
+    // Q1 is still the open question here, so the press is accepted and queued behind the web answer.
+    const pressed = press(h, q1, buttonData(q1)[0] ?? "");
+    await tick();
+    await hold.release();
+    await Promise.all([web, pressed]);
+
+    const after = h.repo.get(job.id);
+    expect(after?.state).toBe("needs_input");
+    expect(after?.pendingQuestion).toContain("(12)");
+    expect(h.ai.writeCalls).toBe(2);
+    expect((h.pipeline.sender as FakeSender).sent).toHaveLength(0);
+    const answers = loadProfile(h.paths)?.answers ?? {};
+    expect(Object.values(answers)).toEqual(["no"]);
+    expect(Object.values(answers).some((v) => v.startsWith(CONFIRMED_ANSWER_PREFIX))).toBe(false);
+    // The user saw the new question (once, with its own buttons) and was told the old one is closed.
+    expect(lastSent(h).text).toBe("That question is no longer open");
+    const q2 = h.client.sent.filter((s) => s.text.includes("(12)"));
+    expect(q2).toHaveLength(1);
+    expect(buttonTexts(q2[0] as Sent)).toEqual(["Yes", "No"]);
+  });
+
+  test("a text reply to plain Q1 queued behind a web answer that brings Q2 is not saved under Q2", async () => {
+    const h = harness();
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const job = await h.submit();
+    const q1 = lastSent(h);
+
+    const hold = holdQueue(h);
+    await tick();
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your expected CTC?" };
+    const web = answerQuestion(job.id, "30 days", h.pipeline);
+    const replied = reply(h, q1, "12 LPA");
+    await tick();
+    await hold.release();
+    await Promise.all([web, replied]);
+
+    const after = h.repo.get(job.id);
+    expect(after?.state).toBe("needs_input");
+    expect(after?.pendingQuestion).toBe("What is your expected CTC?");
+    expect(h.ai.writeCalls).toBe(2);
+    const answers = loadProfile(h.paths)?.answers ?? {};
+    expect(answers["what is your notice period?"]).toBe("30 days");
+    expect(answers["what is your expected ctc?"]).toBeUndefined();
+    expect(Object.values(answers)).not.toContain("12 LPA");
+    expect(lastSent(h).text).toBe("That question is no longer open");
+  });
+
+  test("the stale refusal keeps the new question's notification: it is not asked again", async () => {
+    const h = harness();
+    h.ai.draft = claim(7);
+    const job = await h.submit();
+    const q1 = lastSent(h);
+    const hold = holdQueue(h);
+    await tick();
+    h.ai.draft = claim(12);
+    const web = answerQuestion(job.id, "no", h.pipeline);
+    const pressed = press(h, q1, buttonData(q1)[0] ?? "");
+    await tick();
+    await hold.release();
+    await Promise.all([web, pressed]);
+
+    const before = h.client.sent.length;
+    await h.notifier.onStateChange(h.repo.get(job.id) as JobRow);
+    expect(h.client.sent).toHaveLength(before);
+  });
+
+  test("a stale Yes for an expired job still says the job expired", async () => {
+    const h = harness();
+    h.ai.draft = claim(7);
+    const job = await h.submit();
+    const q1 = lastSent(h);
+    const hold = holdQueue(h);
+    await tick();
+    const pressed = press(h, q1, buttonData(q1)[0] ?? "");
+    await tick();
+    h.repo.update(job.id, { state: "expired", reason: "no_answer_7d" });
+    await hold.release();
+    await pressed;
+    expect(lastSent(h).text).toBe("This job expired");
+    expect(h.repo.get(job.id)?.state).toBe("expired");
+    expect(loadProfile(h.paths)?.answers ?? {}).toEqual({});
   });
 });
 

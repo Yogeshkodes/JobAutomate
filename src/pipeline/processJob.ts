@@ -624,8 +624,33 @@ async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps)
   });
 }
 
-export function answerQuestion(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
-  return exclusiveRun(deps, () => answerQuestionNow(jobId, answer, deps));
+/**
+ * Thrown by answerQuestion when the caller named the question it answers (expectedQuestion) and the
+ * job is no longer parked on exactly that one. Nothing was saved and no pipeline step ran.
+ */
+export class StaleAnswerError extends Error {
+  constructor() {
+    super("That question is no longer open");
+    this.name = "StaleAnswerError";
+  }
+}
+
+export type AnswerOptions = {
+  /**
+   * The question text the answer was given for. Checked inside the pipeline queue, where an answer
+   * that waited behind other runs may find the job on a different question by now. Left out, the
+   * answer goes to whatever question is open (the job page form).
+   */
+  expectedQuestion?: string;
+};
+
+export function answerQuestion(
+  jobId: number,
+  answer: string,
+  deps: PipelineDeps,
+  opts: AnswerOptions = {},
+): Promise<JobRow> {
+  return exclusiveRun(deps, () => answerQuestionNow(jobId, answer, deps, opts));
 }
 
 /** After an answer: the asking channel runs again, and so does any other channel that was waiting. */
@@ -638,11 +663,18 @@ function resumePlan(data: PendingData | null, override?: Partial<ChannelPlan>): 
   return { email: reuse("email"), form: reuse("form"), ...override };
 }
 
-async function answerQuestionNow(jobId: number, answer: string, deps: PipelineDeps): Promise<JobRow> {
+async function answerQuestionNow(
+  jobId: number,
+  answer: string,
+  deps: PipelineDeps,
+  opts: AnswerOptions,
+): Promise<JobRow> {
   const job = mustGetJob(jobId, deps);
   if (job.state !== "needs_input" || job.pendingQuestion === null) {
+    if (opts.expectedQuestion !== undefined) throw new StaleAnswerError();
     throw new Error(`Job ${jobId} is not waiting for an answer`);
   }
+  if (opts.expectedQuestion !== undefined && opts.expectedQuestion !== job.pendingQuestion) throw new StaleAnswerError();
   const data = parsePendingData(job.pendingData);
   if (data?.kind === "recipient_confirm") {
     if (!isAffirmative(answer)) {
