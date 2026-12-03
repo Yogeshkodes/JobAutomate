@@ -1,6 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export type JobState = "new" | "dropped" | "needs_input" | "ready" | "sent" | "practiced" | "failed";
+export type Channel = "email" | "form";
+
+export type JobState =
+  | "new"
+  | "dropped"
+  | "needs_input"
+  | "needs_user"
+  | "ready"
+  | "sent"
+  | "practiced"
+  | "failed";
 
 export type JobRow = {
   id: number;
@@ -23,7 +33,7 @@ export type JobRow = {
 export type ApplicationRow = {
   id: number;
   jobId: number;
-  channel: "email";
+  channel: Channel;
   target: string;
   status: "sent" | "practiced" | "failed";
   payloadJson: string;
@@ -163,15 +173,17 @@ export class JobRepo {
   /**
    * True when any other job with this dedup key already has a sent application, or a practiced one
    * when `includePracticed` is set (practice mode is on). With practice mode off, a practice run
-   * must not block the real send.
+   * must not block the real send. With `channel` set, only applications made through that channel
+   * count; without it, any channel does (the Phase 1 behaviour).
    */
-  appliedElsewhere(key: string, excludeId: number, includePracticed: boolean): boolean {
+  appliedElsewhere(key: string, excludeId: number, includePracticed: boolean, channel?: Channel): boolean {
     const row = this.db
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
-         WHERE j.dedup_key = ? AND j.id != ? AND a.status IN (${countedStatuses(includePracticed)}) LIMIT 1`,
+         WHERE j.dedup_key = ? AND j.id != ? AND a.status IN (${countedStatuses(includePracticed)})
+         AND (? IS NULL OR a.channel = ?) LIMIT 1`,
       )
-      .get(key, excludeId);
+      .get(key, excludeId, channel ?? null, channel ?? null);
     return row !== undefined;
   }
 
@@ -202,7 +214,7 @@ export class JobRepo {
   }
 
   /** True when this company+role was already applied to at this target (sent, or practiced if `includePracticed`). */
-  hasApplication(dedupKey: string, channel: "email", target: string, includePracticed: boolean): boolean {
+  hasApplication(dedupKey: string, channel: Channel, target: string, includePracticed: boolean): boolean {
     const row = this.db
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
@@ -214,7 +226,7 @@ export class JobRepo {
   }
 
   /** Counts real sends (not practice runs or failures) inside the local calendar day of `now`. */
-  countSentToday(channel: "email", now: Date): number {
+  countSentToday(channel: Channel, now: Date): number {
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
     const row = this.db

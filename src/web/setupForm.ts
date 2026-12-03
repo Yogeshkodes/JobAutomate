@@ -31,6 +31,9 @@ export type SetupForm = {
   practiceMode: boolean;
   fitThreshold: string;
   dailyEmailCap: string;
+  dailyFormCap: string;
+  allowAccountCreation: boolean;
+  browserHeadless: boolean;
 };
 
 export type FieldErrors = Record<string, string>;
@@ -84,6 +87,9 @@ export function formFromStored(secrets: Secrets | null, profile: Profile | null,
     practiceMode: settings.practiceMode,
     fitThreshold: String(settings.fitThreshold),
     dailyEmailCap: String(settings.dailyCaps.email),
+    dailyFormCap: String(settings.dailyCaps.form),
+    allowAccountCreation: settings.allowAccountCreation,
+    browserHeadless: settings.browserHeadless,
   };
 }
 
@@ -146,6 +152,9 @@ export function readSetupBody(body: RawBody): SubmittedSetup {
       practiceMode: str(body, "practiceMode") !== "",
       fitThreshold: str(body, "fitThreshold").trim(),
       dailyEmailCap: str(body, "dailyEmailCap").trim(),
+      dailyFormCap: str(body, "dailyFormCap").trim(),
+      allowAccountCreation: str(body, "allowAccountCreation") !== "",
+      browserHeadless: str(body, "browserHeadless") !== "",
     },
   };
 }
@@ -154,7 +163,10 @@ const num = (s: string): number => (s.trim() === "" ? Number.NaN : Number(s));
 const optional = (s: string): string | undefined => (s.trim() === "" ? undefined : s.trim());
 const isBlank = (row: Record<string, string>): boolean => Object.values(row).every((v) => v.trim() === "");
 
-const FIELD_KEYS: Record<string, string> = { "dailyCaps.email": "dailyEmailCap" };
+const FIELD_KEYS: Record<string, string> = {
+  "dailyCaps.email": "dailyEmailCap",
+  "dailyCaps.form": "dailyFormCap",
+};
 
 function addIssues(errors: FieldErrors, issues: readonly { path: PropertyKey[]; message: string }[], prefix = ""): void {
   for (const issue of issues) {
@@ -250,7 +262,13 @@ export function parseSetup(
     ...existing.settings,
     practiceMode: form.practiceMode,
     fitThreshold: num(form.fitThreshold),
-    dailyCaps: { email: num(form.dailyEmailCap) },
+    // A blank form cap (for example from a page opened before this setting existed) keeps the stored value.
+    dailyCaps: {
+      email: num(form.dailyEmailCap),
+      form: form.dailyFormCap === "" ? existing.settings.dailyCaps.form : num(form.dailyFormCap),
+    },
+    allowAccountCreation: form.allowAccountCreation,
+    browserHeadless: form.browserHeadless,
   });
   if (!settings.success) {
     addIssues(errors, settings.error.issues.map((i) => ({ path: i.path, message: i.message })));

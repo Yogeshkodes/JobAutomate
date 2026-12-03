@@ -44,6 +44,20 @@ describe("resolvePaths", () => {
     expect(paths.profileFile).toBe(path.join(dir, "profile.json"));
     expect(paths.resumesDir).toBe(path.join(dir, "resumes"));
   });
+
+  test("creates the browser profile and screenshots dirs and names the vault files", () => {
+    const dir = path.join(tmp, "nested2", "data");
+    const paths = resolvePaths(dir);
+    expect(paths.browserProfileDir).toBe(path.join(dir, "browser-profile"));
+    expect(paths.screenshotsDir).toBe(path.join(dir, "screenshots"));
+    expect(fs.statSync(paths.browserProfileDir).isDirectory()).toBe(true);
+    expect(fs.statSync(paths.screenshotsDir).isDirectory()).toBe(true);
+    expect(paths.vaultKeyFile).toBe(path.join(dir, "vault.key"));
+    expect(paths.vaultFile).toBe(path.join(dir, "vault.json"));
+    // The vault files are created on first use, not here.
+    expect(fs.existsSync(paths.vaultKeyFile)).toBe(false);
+    expect(fs.existsSync(paths.vaultFile)).toBe(false);
+  });
 });
 
 describe("settings", () => {
@@ -51,9 +65,37 @@ describe("settings", () => {
     expect(loadSettings(resolvePaths(tmp))).toEqual({
       practiceMode: true,
       fitThreshold: 60,
-      dailyCaps: { email: 20 },
+      dailyCaps: { email: 20, form: 15 },
+      allowAccountCreation: false,
+      browserHeadless: false,
       models: { triage: "claude-haiku-5-5", writing: "claude-opus-5-5" },
     });
+  });
+
+  test("an old Phase 1 settings file loads with the form-channel defaults", () => {
+    fs.writeFileSync(
+      p.settingsFile,
+      JSON.stringify({
+        practiceMode: false,
+        fitThreshold: 70,
+        dailyCaps: { email: 5 },
+        models: { triage: "claude-haiku-5-5", writing: "claude-opus-5-5" },
+      }),
+    );
+    const s = loadSettings(p);
+    expect(s.dailyCaps).toEqual({ email: 5, form: 15 });
+    expect(s.allowAccountCreation).toBe(false);
+    expect(s.browserHeadless).toBe(false);
+    expect(s.practiceMode).toBe(false);
+  });
+
+  test("the form cap must be a non-negative whole number", () => {
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ dailyCaps: { form: -1 } }));
+    expect(() => loadSettings(p)).toThrow(/settings\.json/);
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ dailyCaps: { form: 2.5 } }));
+    expect(() => loadSettings(p)).toThrow(/settings\.json/);
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ dailyCaps: { form: 0 } }));
+    expect(loadSettings(p).dailyCaps.form).toBe(0);
   });
 
   test("loadSettings merges a partial file over defaults", () => {

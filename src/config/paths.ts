@@ -9,6 +9,12 @@ export type Paths = {
   settingsFile: string;
   profileFile: string;
   resumesDir: string;
+  /** Persistent Chromium profile used by the form channel. */
+  browserProfileDir: string;
+  screenshotsDir: string;
+  /** AES key for the login vault. Created on first use. */
+  vaultKeyFile: string;
+  vaultFile: string;
 };
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -21,7 +27,11 @@ function defaultDataDir(): string {
 export function resolvePaths(dataDir: string = defaultDataDir()): Paths {
   const resolved = path.resolve(dataDir);
   const resumesDir = path.join(resolved, "resumes");
+  const browserProfileDir = path.join(resolved, "browser-profile");
+  const screenshotsDir = path.join(resolved, "screenshots");
   fs.mkdirSync(resumesDir, { recursive: true });
+  fs.mkdirSync(browserProfileDir, { recursive: true });
+  fs.mkdirSync(screenshotsDir, { recursive: true });
   return {
     dataDir: resolved,
     dbFile: path.join(resolved, "jobautomate.sqlite"),
@@ -29,5 +39,9 @@ export function resolvePaths(dataDir: string = defaultDataDir()): Paths {
     settingsFile: path.join(resolved, "settings.json"),
     profileFile: path.join(resolved, "profile.json"),
     resumesDir,
+    browserProfileDir,
+    screenshotsDir,
+    vaultKeyFile: path.join(resolved, "vault.key"),
+    vaultFile: path.join(resolved, "vault.json"),
   };
 }

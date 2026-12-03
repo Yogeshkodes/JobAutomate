@@ -156,6 +156,45 @@ describe("JobRepo", () => {
 
     expect(repo.countSentToday("email", now)).toBe(2);
   });
+
+  test("countSentToday counts each channel separately", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    const now = new Date();
+    repo.recordApplication({ jobId: job.id, channel: "email", target: "a@b.com", status: "sent", payloadJson: "{}", error: null });
+    repo.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/jobs/1", status: "sent", payloadJson: "{}", error: null });
+    repo.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/jobs/2", status: "sent", payloadJson: "{}", error: null });
+    repo.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/jobs/3", status: "practiced", payloadJson: "{}", error: null });
+    expect(repo.countSentToday("form", now)).toBe(2);
+    expect(repo.countSentToday("email", now)).toBe(1);
+  });
+
+  test("hasApplication, and appliedElsewhere, work for the form channel", () => {
+    const { repo } = newRepo();
+    const job = repo.insertJob({ sourceKind: "url", sourceText: "x", sourceUrl: "https://acme.com/jobs/1" });
+    repo.update(job.id, { dedupKey: "acme|dev" });
+    const other = newJob(repo, "another");
+    repo.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/jobs/1", status: "practiced", payloadJson: "{}", error: null });
+
+    expect(repo.hasApplication("acme|dev", "form", "https://acme.com/jobs/1", true)).toBe(true);
+    expect(repo.hasApplication("acme|dev", "form", "https://acme.com/jobs/1", false)).toBe(false);
+    expect(repo.hasApplication("acme|dev", "form", "https://ACME.com/jobs/1", true)).toBe(true);
+    // The email channel does not see a form application.
+    expect(repo.hasApplication("acme|dev", "email", "https://acme.com/jobs/1", true)).toBe(false);
+    expect(repo.hasApplication("acme|dev", "form", "https://acme.com/jobs/2", true)).toBe(false);
+    expect(repo.appliedElsewhere("acme|dev", other.id, true)).toBe(true);
+    expect(repo.appliedElsewhere("acme|dev", other.id, false)).toBe(false);
+    expect(repo.appliedElsewhere("acme|dev", other.id, true, "form")).toBe(true);
+    expect(repo.appliedElsewhere("acme|dev", other.id, true, "email")).toBe(false);
+  });
+
+  test("a job can be moved to the needs_user state and read back", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    const updated = repo.update(job.id, { state: "needs_user", reason: "captcha" });
+    expect(updated.state).toBe("needs_user");
+    expect(repo.get(job.id)?.state).toBe("needs_user");
+  });
 });
 
 describe("openDb", () => {
@@ -170,8 +209,43 @@ describe("openDb", () => {
       const repo2 = new JobRepo(db2);
       expect(repo2.get(job.id)?.sourceUrl).toBe("https://e.com/j");
       const versions = db2.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
-      expect(versions.n).toBe(2);
+      expect(versions.n).toBe(3);
       db2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("migration 3 upgrades a Phase 1 database and keeps its rows", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-db-"));
+    const file = path.join(dir, "phase1.sqlite");
+    try {
+      const db1 = openDb(file);
+      const repo1 = new JobRepo(db1);
+      const job = repo1.insertJob({ sourceKind: "text", sourceText: "old post", sourceUrl: null });
+      repo1.update(job.id, { dedupKey: "acme|dev", state: "practiced" });
+      repo1.recordApplication({ jobId: job.id, channel: "email", target: "hr@acme.com", status: "practiced", payloadJson: "{}", error: null });
+      // Make it look like a database that was last opened by Phase 1 (schema version 2).
+      db1.exec("DELETE FROM schema_version WHERE version = 3");
+      db1.close();
+
+      const db2 = openDb(file);
+      const repo2 = new JobRepo(db2);
+      expect(repo2.get(job.id)).toMatchObject({ state: "practiced", dedupKey: "acme|dev" });
+      expect(repo2.applicationsFor(job.id)).toHaveLength(1);
+      const versions = db2.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
+      expect(versions.v).toBe(3);
+      // New state and channel values are accepted after the upgrade.
+      repo2.update(job.id, { state: "needs_user" });
+      repo2.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/j", status: "practiced", payloadJson: "{}", error: null });
+      expect(repo2.applicationsFor(job.id)).toHaveLength(2);
+      db2.close();
+
+      // Opening again does not re-run anything.
+      const db3 = openDb(file);
+      const n = db3.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
+      expect(n.n).toBe(3);
+      db3.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

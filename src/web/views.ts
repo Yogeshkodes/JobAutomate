@@ -151,6 +151,10 @@ ${textInput("skills", "Skills (comma separated)", form.skills, errors)}
 <input type="number" id="fitThreshold" name="fitThreshold" value="${e(form.fitThreshold)}">${fieldError(errors, "fitThreshold")}
 <label for="dailyEmailCap">Daily email cap</label>
 <input type="number" id="dailyEmailCap" name="dailyEmailCap" value="${e(form.dailyEmailCap)}">${fieldError(errors, "dailyEmailCap")}
+<label for="dailyFormCap">Daily application form cap</label>
+<input type="number" id="dailyFormCap" name="dailyFormCap" value="${e(form.dailyFormCap)}">${fieldError(errors, "dailyFormCap")}
+<label><input type="checkbox" name="allowAccountCreation" value="on"${form.allowAccountCreation ? " checked" : ""}> Allow creating accounts on career sites (new logins are stored encrypted on this computer)</label>
+<label><input type="checkbox" name="browserHeadless" value="on"${form.browserHeadless ? " checked" : ""}> Run the browser hidden (leave off to watch it fill in forms)</label>
 </fieldset>
 <button type="submit">Save</button>
 </form>

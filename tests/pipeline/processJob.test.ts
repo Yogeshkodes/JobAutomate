@@ -231,7 +231,7 @@ describe("practising before real sending", () => {
   });
 
   test("sending for real still obeys the daily cap and the fact check", async () => {
-    const t = setup({ settings: { practiceMode: true, dailyCaps: { email: 0 } } });
+    const t = setup({ settings: { practiceMode: true, dailyCaps: { ...DEFAULT_SETTINGS.dailyCaps, email: 0 } } });
     const practised = await t.submit();
     t.settings.practiceMode = false;
     const capped = await retryJob(practised.id, t.deps);
@@ -393,7 +393,7 @@ describe("processJob", () => {
   });
 
   test("practice runs ignore the daily cap", async () => {
-    const t = setup({ settings: { practiceMode: true, dailyCaps: { email: 0 } } });
+    const t = setup({ settings: { practiceMode: true, dailyCaps: { ...DEFAULT_SETTINGS.dailyCaps, email: 0 } } });
     const job = await t.submit();
     expect(job.state).toBe("practiced");
   });
@@ -672,7 +672,7 @@ describe("processJob", () => {
   });
 
   test("overlapping runs (double click, retry during the sweep) send only one email", async () => {
-    const t = setup({ settings: { dailyCaps: { email: 0 } } });
+    const t = setup({ settings: { dailyCaps: { ...DEFAULT_SETTINGS.dailyCaps, email: 0 } } });
     const parked = await t.submit();
     expect(parked.reason).toBe("daily_cap");
     t.settings.dailyCaps.email = 5;
@@ -715,7 +715,7 @@ describe("processJob", () => {
   });
 
   test("daily cap reached leaves the job ready with reason daily_cap, retry sends once there is room", async () => {
-    const t = setup({ settings: { dailyCaps: { email: 1 } } });
+    const t = setup({ settings: { dailyCaps: { ...DEFAULT_SETTINGS.dailyCaps, email: 1 } } });
     const first = await t.submit();
     expect(first.state).toBe("sent");
 
@@ -736,14 +736,14 @@ describe("processJob", () => {
     expect(stillCapped.state).toBe("ready");
     expect(stillCapped.reason).toBe("daily_cap");
 
-    t.settings.dailyCaps = { email: 5 };
+    t.settings.dailyCaps = { ...t.settings.dailyCaps, email: 5 };
     const retried = await retryJob(capped.id, t.deps);
     expect(retried.state).toBe("sent");
     expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com", "jobs@globex.com"]);
   });
 
   test("smtp auth failure marks failed, does not count toward the cap, retryJob sends", async () => {
-    const t = setup({ settings: { dailyCaps: { email: 1 } } });
+    const t = setup({ settings: { dailyCaps: { ...DEFAULT_SETTINGS.dailyCaps, email: 1 } } });
     const message = "Gmail rejected the login. Check the Gmail address and app password in settings.";
     t.sender.failWith = new EmailSendError("auth", message);
     const failed = await t.submit();

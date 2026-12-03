@@ -32,6 +32,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE jobs ADD COLUMN pending_data TEXT;
   ALTER TABLE jobs ADD COLUMN fact_check_rounds INTEGER NOT NULL DEFAULT 0;
   `,
+  // Phase 2: the "needs_user" job state and the "form" application channel need no schema change,
+  // because jobs.state and applications.channel are plain TEXT columns without CHECK constraints.
+  // The version bump marks databases that have been opened by Phase 2 code.
+  `SELECT 1;`,
 ];
 
 /** Opens (or creates) the database and applies any migrations that have not run yet. */

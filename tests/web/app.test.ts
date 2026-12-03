@@ -265,6 +265,56 @@ describe("routing and setup", () => {
     expect(loadSettings(paths).practiceMode).toBe(false);
   });
 
+  test("setup page shows the form-channel settings with their defaults", async () => {
+    const { app } = setup();
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toMatch(/name="dailyFormCap"[^>]*value="15"/);
+    expect(html).toMatch(/<input[^>]*name="allowAccountCreation"(?![^>]*checked)[^>]*>/);
+    expect(html).toMatch(/<input[^>]*name="browserHeadless"(?![^>]*checked)[^>]*>/);
+  });
+
+  test("POST /setup saves the form cap, account creation and headless settings", async () => {
+    const { app, paths } = setup();
+    const res = await post(app, "/setup", {
+      ...VALID_SETUP,
+      anthropicApiKey: "",
+      gmailAppPassword: "",
+      dailyFormCap: "7",
+      allowAccountCreation: "on",
+      browserHeadless: "on",
+    });
+    expect(res.status).toBe(302);
+    expect(loadSettings(paths)).toMatchObject({
+      dailyCaps: { email: 20, form: 7 },
+      allowAccountCreation: true,
+      browserHeadless: true,
+    });
+
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toMatch(/name="dailyFormCap"[^>]*value="7"/);
+    expect(html).toMatch(/<input[^>]*name="allowAccountCreation"[^>]*checked/);
+    expect(html).toMatch(/<input[^>]*name="browserHeadless"[^>]*checked/);
+
+    // Unchecked boxes turn the options off again.
+    await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "", dailyFormCap: "7" });
+    expect(loadSettings(paths)).toMatchObject({ allowAccountCreation: false, browserHeadless: false });
+  });
+
+  test("POST /setup rejects an invalid form cap with a field error and saves nothing", async () => {
+    const { app, paths } = setup();
+    const before = loadSettings(paths);
+    const res = await post(app, "/setup", {
+      ...VALID_SETUP,
+      anthropicApiKey: "",
+      gmailAppPassword: "",
+      dailyFormCap: "-3",
+    });
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html.match(/<div class="error">/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
+    expect(loadSettings(paths)).toEqual(before);
+  });
+
   test("setup page escapes stored profile text", async () => {
     const { app, paths } = setup();
     saveProfile(paths, { ...(loadProfile(paths) ?? emptyProfile()), summary: "<script>alert(1)</script>" });
@@ -708,7 +758,7 @@ describe("failed jobs", () => {
 
 describe("runDailySweep", () => {
   test("runDailySweep retries daily_cap jobs", async () => {
-    const { deps, repo, sender } = setup({ settings: { practiceMode: false, dailyCaps: { email: 0 } } });
+    const { deps, repo, sender } = setup({ settings: { practiceMode: false, dailyCaps: { ...DEFAULT_SETTINGS.dailyCaps, email: 0 } } });
     const job = repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null });
     await processJob(job.id, { kind: "text", text: POST, url: null }, deps);
     expect(repo.get(job.id)).toMatchObject({ state: "ready", reason: "daily_cap" });
@@ -718,7 +768,7 @@ describe("runDailySweep", () => {
     expect(await runDailySweep(deps)).toBe(1);
     expect(repo.get(job.id)).toMatchObject({ state: "ready", reason: "daily_cap" });
 
-    saveSettings(deps.paths, { ...DEFAULT_SETTINGS, practiceMode: false, dailyCaps: { email: 5 } });
+    saveSettings(deps.paths, { ...DEFAULT_SETTINGS, practiceMode: false, dailyCaps: { ...DEFAULT_SETTINGS.dailyCaps, email: 5 } });
     expect(await runDailySweep(deps)).toBe(1);
     expect(repo.get(job.id)?.state).toBe("sent");
     expect(sender.sent).toHaveLength(1);
