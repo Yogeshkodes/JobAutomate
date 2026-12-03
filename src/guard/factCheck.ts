@@ -18,6 +18,23 @@ function stripTrailingPunctuation(value: string): string {
   return value.replace(/[.,;:!?)\]]+$/, "");
 }
 
+const VALID_EMAIL_RE = /^[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$/;
+
+// Only addresses the post itself publishes may receive an email. Extracting whole
+// addresses from the text (rather than substring matching) stops "hr@acme.com"
+// from being accepted because the post says "xhr@acme.com" or "hr@acme.com.au".
+export function validRecipients(job: Triage, sourceText: string): string[] {
+  const published = new Set(
+    `${sourceText} ${job.postText}`.toLowerCase().match(EMAIL_RE) ?? [],
+  );
+  const result = new Set<string>();
+  for (const candidate of job.contactEmails) {
+    const email = candidate.trim().toLowerCase();
+    if (VALID_EMAIL_RE.test(email) && published.has(email)) result.add(email);
+  }
+  return [...result];
+}
+
 export interface FactCheckResult {
   ok: boolean;
   unsupported: string[];
