@@ -148,7 +148,7 @@ export class JobRepo {
     const row = this.db
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
-         WHERE j.dedup_key = ? AND a.channel = ? AND a.target = ? AND a.status IN ('sent', 'practiced')
+         WHERE j.dedup_key = ? AND a.channel = ? AND lower(a.target) = lower(?) AND a.status IN ('sent', 'practiced')
          LIMIT 1`,
       )
       .get(dedupKey, channel, target);

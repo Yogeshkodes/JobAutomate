@@ -81,6 +81,14 @@ describe("JobRepo", () => {
     expect(repo.hasApplication("p", "email", "hr@acme.com")).toBe(true);
   });
 
+  test("hasApplication ignores the case of the email address", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    repo.update(job.id, { dedupKey: "k" });
+    repo.recordApplication({ jobId: job.id, channel: "email", target: "hr@acme.com", status: "sent", payloadJson: "{}", error: null });
+    expect(repo.hasApplication("k", "email", "HR@Acme.com")).toBe(true);
+  });
+
   test("applicationsFor returns applications of one job", () => {
     const { repo } = newRepo();
     const a = newJob(repo);
