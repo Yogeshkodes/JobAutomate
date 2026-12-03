@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Apply with LinkedIn and a plain Submit</title></head>
+<body>
+  <h1>Apply for Backend Engineer</h1>
+  <!-- No type=submit control. Clicking "Apply with LinkedIn" is recorded as a POST to /linkedin-clicked. -->
+  <form method="post" action="/apply-with-linkedin.html" enctype="multipart/form-data" data-success="thanks.html">
+    <button type="button" onclick="fetch('/linkedin-clicked', { method: 'POST', body: new URLSearchParams({ clicked: 'linkedin' }) })">Apply with LinkedIn</button>
+
+    <label for="full_name">Full name</label>
+    <input id="full_name" name="full_name" type="text">
+
+    <label for="email">Email address</label>
+    <input id="email" name="email" type="email">
+
+    <label for="phone">Phone number</label>
+    <input id="phone" name="phone" type="tel">
+
+    <button type="button" onclick="this.form.submit()">Submit</button>
+  </form>
+</body>
+</html>

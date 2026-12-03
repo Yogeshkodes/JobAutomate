@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { Frame, Locator, Page } from "playwright";
+import type { Frame, Locator, Page, Route } from "playwright";
 import { extractFields, fieldSelector, type FieldDescriptor } from "./fields.js";
 import type { FieldPlan } from "./mapFields.js";
+import { FORM_MARK_ATTRIBUTE } from "./pageScripts.js";
 import type { FormHandle, FormOutcome } from "./types.js";
 
 const MAX_STEPS = 5;
@@ -19,6 +20,11 @@ const SUCCESS_URL = /thank|success|confirm/i;
 // Exact wording on purpose: "Continue with Google" is not a next-step button.
 const NEXT_BUTTON = /^\s*(next|continue)\s*(step)?\s*[>→»]*\s*$/i;
 const SUBMIT_BUTTON = /submit|apply|send application/i;
+// Third-party sign-in buttons that sit inside many application forms; never the way to send it.
+const THIRD_PARTY_BUTTON = /apply\s+with|linkedin|indeed|google|facebook|glassdoor/i;
+// Words that make a message about "submitted"/"received" a complaint, not a confirmation.
+const ERROR_WORDS =
+  /\b(?:errors?|invalid|fail(?:ed|ure|s)?|could\s?n[o']t|cannot|can't|unable|not\s+(?:be\s+)?(?:accepted|submitted|sent|received|valid|saved)|required|problem|wrong|try again|please\s+(?:enter|correct|fix|provide))\b/i;
 const SAFE_FORM_ID = /^[A-Za-z][\w-]*$/;
 
 export type FillOptions = {
@@ -36,9 +42,11 @@ type Scope = Locator | Frame;
  * Fills a form from a plan and, outside practice mode, submits it and works out what happened.
  *
  * This is the only place in the tool that clicks a submit control. The practice-mode return sits
- * before the only call that looks for one, so a practice run cannot reach it.
+ * before the only call that looks for one, and a practice run also aborts every request that is
+ * not a GET or HEAD (see `installWriteGuard`), so nothing the page does can send data.
  *
- * Never throws for page problems: they come back as an `error` outcome.
+ * Never throws for page problems: they come back as an `error` outcome, or as `unconfirmed` once
+ * the submit control has been clicked (the application may have gone through).
  */
 export async function fillAndSubmit(
   handle: FormHandle,
@@ -47,7 +55,11 @@ export async function fillAndSubmit(
   opts: FillOptions,
 ): Promise<FormOutcome> {
   const page = handle.frame.page();
+  const state: RunState = { clicked: false };
+  let guard: WriteGuard | null = null;
   try {
+    if (opts.practiceMode) guard = await installWriteGuard(page);
+
     if (plan.question !== null) {
       await takeScreenshot(page, opts.screenshotPath);
       return {
@@ -61,22 +73,117 @@ export async function fillAndSubmit(
     await takeScreenshot(page, opts.screenshotPath);
 
     if (opts.practiceMode) {
+      const blocked = guard?.blockedCount() ?? 0;
+      const blockedNote =
+        blocked > 0
+          ? ` ${blocked} request${blocked === 1 ? "" : "s"} that would have sent data ${blocked === 1 ? "was" : "were"} blocked.`
+          : "";
       return {
         kind: "practiced",
         screenshotPath: opts.screenshotPath,
-        detail: `Practice mode: the form was filled and not submitted.${stopNote ? ` ${stopNote}` : ""}`,
+        detail: `Practice mode: the form was filled and not submitted.${stopNote ? ` ${stopNote}` : ""}${blockedNote}`,
       };
     }
-    return await submitAndClassify(handle, opts);
+    return await submitAndClassify(handle, opts, state);
   } catch (err) {
+    if (state.clicked) return unconfirmedAfterClick(page, opts.screenshotPath, err);
     const shotNote = await bestEffortScreenshot(page, opts.screenshotPath);
+    if (err instanceof ReloadedAfterNext) {
+      return {
+        kind: "error",
+        screenshotPath: opts.screenshotPath,
+        detail: `${opts.practiceMode ? err.practiceMessage : err.realMessage}${shotNote}`,
+      };
+    }
     return {
       kind: "error",
       screenshotPath: opts.screenshotPath,
       detail: `The form could not be filled in or sent: ${describeError(err)}${shotNote}`,
     };
+  } finally {
+    await guard?.remove();
   }
 }
+
+type RunState = {
+  /** True from the moment the real submit click may have gone out. */
+  clicked: boolean;
+};
+
+class ReloadedAfterNext extends Error {
+  readonly practiceMessage =
+    "The page reloaded after Next, which this tool cannot follow yet. Nothing was sent.";
+  readonly realMessage =
+    "The page reloaded after Next, so the first page may already have been sent. Check the site before trying again.";
+  constructor() {
+    super("The page reloaded after Next.");
+  }
+}
+
+/** The submit click went out, so whatever fails now must not look like "nothing was sent". */
+async function unconfirmedAfterClick(
+  page: Page,
+  screenshotPath: string,
+  err: unknown,
+): Promise<FormOutcome> {
+  const afterPath = afterScreenshotPath(screenshotPath);
+  const saved = await takeScreenshot(page, afterPath).then(
+    () => true,
+    () => false,
+  );
+  return {
+    kind: "unconfirmed",
+    screenshotPath: saved ? afterPath : screenshotPath,
+    detail: `The submit button was clicked, but then something went wrong (${describeError(err)}). The application may have gone through; check the site before trying again.`,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Practice-mode write guard
+
+type WriteGuard = {
+  blockedCount(): number;
+  remove(): Promise<void>;
+};
+
+/**
+ * Aborts every request that is not a GET or HEAD until `remove()` is called. That covers native
+ * submits (even from an image input), posts made by scripts, and pages that upload the resume as
+ * soon as it is attached. The page route runs ahead of any other route; the context route covers
+ * popups, which do not inherit page routes.
+ */
+async function installWriteGuard(page: Page): Promise<WriteGuard> {
+  let blocked = 0;
+  const handler = async (route: Route): Promise<void> => {
+    const method = route.request().method().toUpperCase();
+    if (method === "GET" || method === "HEAD") {
+      await route.fallback().catch(ignoreClosedPage);
+      return;
+    }
+    blocked++;
+    await route.abort("blockedbyclient").catch(ignoreClosedPage);
+  };
+
+  const context = page.context();
+  await page.route("**/*", handler);
+  try {
+    await context.route("**/*", handler);
+  } catch (err) {
+    // Never leave the page route behind if the context route could not be installed.
+    await page.unroute("**/*", handler).catch(ignoreClosedPage);
+    throw err;
+  }
+  return {
+    blockedCount: () => blocked,
+    remove: async () => {
+      await page.unroute("**/*", handler).catch(ignoreClosedPage);
+      await context.unroute("**/*", handler).catch(ignoreClosedPage);
+    },
+  };
+}
+
+/** Routing calls fail once the page or context is gone; there is nothing left to guard then. */
+function ignoreClosedPage(): void {}
 
 // ---------------------------------------------------------------------------------------------
 // Filling
@@ -102,15 +209,15 @@ async function fillAllSteps(
     if (step === MAX_STEPS) break;
 
     const next = await findNextButton(handle);
-    if (!next) return null;
-    if (practiceMode && (await wouldSubmitForm(next))) {
-      return "It stopped at a Next button that submits the page, so later steps were not filled.";
+    if (!next) {
+      if (practiceMode && (await hasUnsafeNextControl(handle))) {
+        return "It stopped at a Next control it cannot safely click, so later steps were not filled.";
+      }
+      return null;
     }
     await next.click({ timeout: ACTION_TIMEOUT_MS });
     await handle.frame.waitForTimeout(NEXT_SETTLE_MS);
-    if ((await handle.form.count()) === 0) {
-      throw new Error("The page reloaded after Next, which this tool cannot follow yet.");
-    }
+    if ((await handle.form.count()) === 0) throw new ReloadedAfterNext();
   }
   return null;
 }
@@ -213,28 +320,45 @@ function mimeTypeFor(filename: string): string {
 // ---------------------------------------------------------------------------------------------
 // Buttons
 
+/**
+ * The only control that moves to the next step: a visible, enabled `<button type="button">` inside
+ * the form whose label says Next or Continue. Other controls that look like Next can submit the
+ * form or post a step (image inputs, `role=button` elements, links, buttons without a type), so
+ * they are never clicked.
+ */
 async function findNextButton(handle: FormHandle): Promise<Locator | null> {
-  return firstUsable(handle.form.getByRole("button", { name: NEXT_BUTTON }));
-}
-
-/** True for a button that would send the page's form to the server when clicked. */
-async function wouldSubmitForm(button: Locator): Promise<boolean> {
-  return button.evaluate(
-    new Function("el", 'return el.type === "submit" && el.form !== null;') as (el: unknown) => boolean,
-  );
-}
-
-/** The first visible, enabled match, or null. */
-async function firstUsable(candidates: Locator): Promise<Locator | null> {
-  for (const candidate of await candidates.all()) {
-    if ((await candidate.isVisible()) && (await candidate.isEnabled())) return candidate;
+  for (const candidate of await handle.form.locator('button[type="button"]').all()) {
+    if (!(await candidate.isVisible()) || !(await candidate.isEnabled())) continue;
+    if (NEXT_BUTTON.test(await labelOf(candidate))) return candidate;
   }
   return null;
 }
 
+/** True when the form holds a Next/Continue-looking control that findNextButton refused. */
+async function hasUnsafeNextControl(handle: FormHandle): Promise<boolean> {
+  for (const candidate of await handle.form.getByRole("button", { name: NEXT_BUTTON }).all()) {
+    if (await candidate.isVisible()) return true;
+  }
+  return false;
+}
+
+/** What a control says on it: its value (inputs), aria-label or text. */
+async function labelOf(control: Locator): Promise<string> {
+  return control.evaluate(
+    new Function(
+      "el",
+      'return el.getAttribute("aria-label") || el.value || el.textContent || "";',
+    ) as (el: unknown) => string,
+  );
+}
+
+type SubmitCandidate = { control: Locator; label: string; href: string | null; foreign: boolean };
+
 /**
  * Submit control of the form: a submit button or input inside it, a button elsewhere that names
- * the form with `form="<id>"`, or a button whose text says submit/apply/send application.
+ * the form with `form="<id>"`, or (when there is none of those) the last button whose text says
+ * submit/apply/send application. Third-party buttons ("Apply with LinkedIn"), links to another
+ * origin and Next/Continue controls are never chosen; null means nothing was safe to click.
  */
 async function findSubmitControl(handle: FormHandle): Promise<Locator | null> {
   const formId = await handle.form.getAttribute("id", { timeout: ACTION_TIMEOUT_MS });
@@ -244,29 +368,47 @@ async function findSubmitControl(handle: FormHandle): Promise<Locator | null> {
   if (formId && SAFE_FORM_ID.test(formId)) {
     scopes.push({
       scope: handle.frame,
-      selectors: [`button[form="${formId}"]`, `input[type=submit][form="${formId}"]`],
+      selectors: [
+        `button[form="${formId}"]:not([type]), button[form="${formId}"][type=submit]`,
+        `input[type=submit][form="${formId}"]`,
+      ],
     });
   }
 
   for (const { scope, selectors } of scopes) {
     for (const selector of selectors) {
-      const found = await firstSubmitLike(scope.locator(selector));
-      if (found) return found;
+      const found = (await usableCandidates(scope.locator(selector)))[0];
+      if (found) return found.control;
     }
   }
-  return firstSubmitLike(handle.form.getByRole("button", { name: SUBMIT_BUTTON }));
+  const named = await usableCandidates(handle.form.getByRole("button", { name: SUBMIT_BUTTON }));
+  return named.at(-1)?.control ?? null;
 }
 
-/** First usable control whose own label is not "Next"/"Continue". */
-async function firstSubmitLike(candidates: Locator): Promise<Locator | null> {
-  for (const candidate of await candidates.all()) {
-    if (!(await candidate.isVisible()) || !(await candidate.isEnabled())) continue;
-    const label = await candidate.evaluate(
-      new Function("el", 'return el.value || el.textContent || "";') as (el: unknown) => string,
+/** Visible, enabled controls that are not third-party, foreign-origin or Next/Continue controls. */
+async function usableCandidates(candidates: Locator): Promise<SubmitCandidate[]> {
+  const usable: SubmitCandidate[] = [];
+  for (const control of await candidates.all()) {
+    if (!(await control.isVisible()) || !(await control.isEnabled())) continue;
+    const info = await control.evaluate(
+      new Function(
+        "el",
+        `
+        const label = el.getAttribute("aria-label") || el.value || el.getAttribute("alt") || el.textContent || "";
+        const target = el.getAttribute("href") || el.getAttribute("formaction");
+        let foreign = false;
+        if (target) {
+          try { foreign = new URL(target, document.baseURI).origin !== location.origin; } catch { foreign = true; }
+        }
+        return { label: label.replace(/\\s+/g, " ").trim(), href: target, foreign };
+        `,
+      ) as (el: unknown) => { label: string; href: string | null; foreign: boolean },
     );
-    if (!NEXT_BUTTON.test(label)) return candidate;
+    if (NEXT_BUTTON.test(info.label)) continue;
+    if (info.foreign || THIRD_PARTY_BUTTON.test(info.label) || THIRD_PARTY_BUTTON.test(info.href ?? "")) continue;
+    usable.push({ control, ...info });
   }
-  return null;
+  return usable;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -274,45 +416,68 @@ async function firstSubmitLike(candidates: Locator): Promise<Locator | null> {
 
 type PageSignals = {
   text: string;
-  /** Visible error messages and aria-invalid controls. */
+  /** Visible error messages and aria-invalid controls that belong to the application form. */
   errors: number;
   errorText: string;
-  /** Visible controls the browser itself rejects (required but empty, wrong format). */
+  /** Visible controls of the application form that the browser itself rejects. */
   invalid: number;
+  /** The application form switches the browser's own checks off (novalidate). */
   noValidate: boolean;
 };
 
+// Runs inside the page. Errors and :invalid controls are read only from the marked application
+// form (and, for messages, anything outside other forms), so a footer newsletter form with an
+// empty required field is not mistaken for a problem with the application.
 const SIGNALS_SCRIPT = `() => {
+  const MARK = ${JSON.stringify(FORM_MARK_ATTRIBUTE)};
+  const SUCCESS = new RegExp(${JSON.stringify(SUCCESS_TEXT.source)}, "i");
+  const ERROR_WORD = new RegExp(${JSON.stringify(ERROR_WORDS.source)}, "i");
   const visible = (el) => (typeof el.checkVisibility === "function" ? el.checkVisibility({ visibilityProperty: true }) : true);
+  const form = document.querySelector("[" + MARK + '="1"]');
+  const inOtherForm = (el) => {
+    const owner = el.closest("form");
+    return form !== null && owner !== null && owner !== form && !owner.contains(form) && !form.contains(owner);
+  };
+  const isSuccessNote = (el) => {
+    if (el.closest('[role="alert"], [aria-live]') === null) return false;
+    const text = el.textContent || "";
+    return SUCCESS.test(text) && !ERROR_WORD.test(text);
+  };
   const messages = Array.from(document.querySelectorAll('[role="alert"], .error, .errors, .field-error, .validation-error, .invalid-feedback, [class*="error" i]'))
-    .filter((el) => visible(el) && (el.textContent || "").trim() !== "");
-  const flagged = Array.from(document.querySelectorAll('[aria-invalid="true"]')).filter(visible);
-  const invalid = Array.from(document.querySelectorAll("input:invalid, select:invalid, textarea:invalid"))
+    .filter((el) => visible(el) && (el.textContent || "").trim() !== "" && !inOtherForm(el) && !isSuccessNote(el));
+  const flagged = Array.from(document.querySelectorAll('[aria-invalid="true"]')).filter((el) => visible(el) && !inOtherForm(el));
+  const invalid = form === null ? [] : Array.from(form.querySelectorAll("input:invalid, select:invalid, textarea:invalid"))
     .filter((el) => visible(el) && !el.disabled && el.type !== "hidden");
+  const owner = form === null ? null : form.closest("form");
   return {
     text: document.body ? document.body.innerText.slice(0, 20000) : "",
     errors: messages.length + flagged.length,
     errorText: messages[0] ? messages[0].textContent.replace(/\\s+/g, " ").trim().slice(0, 200) : "",
     invalid: invalid.length,
-    noValidate: Array.from(document.forms).some((f) => f.noValidate),
+    noValidate: owner !== null && owner.noValidate,
   };
 }`;
 
 /** Reads the page the browser shows now; null while it is mid-navigation. */
 async function readSignals(handle: FormHandle): Promise<PageSignals | null> {
   const run = new Function(`return (${SIGNALS_SCRIPT})();`) as () => PageSignals;
-  const frames = [handle.frame, handle.frame.page().mainFrame()];
   const merged: PageSignals = { text: "", errors: 0, errorText: "", invalid: 0, noValidate: false };
   let read = false;
-  for (const frame of new Set(frames)) {
+
+  // The form's own frame decides about errors; the page text is also read from the top frame,
+  // because an embedded form often leaves its frame for a confirmation page.
+  const frames = new Set([handle.frame, handle.frame.page().mainFrame()]);
+  for (const frame of frames) {
     try {
       const signals = await frame.evaluate(run);
       read = true;
       merged.text += `\n${signals.text}`;
-      merged.errors += signals.errors;
-      merged.errorText ||= signals.errorText;
-      merged.invalid += signals.invalid;
-      merged.noValidate ||= signals.noValidate;
+      if (frame === handle.frame) {
+        merged.errors = signals.errors;
+        merged.errorText = signals.errorText;
+        merged.invalid = signals.invalid;
+        merged.noValidate = signals.noValidate;
+      }
     } catch {
       // The frame is navigating or gone; the next poll reads the new page.
     }
@@ -324,14 +489,18 @@ function currentUrls(handle: FormHandle): string {
   return `${handle.frame.url()}|${handle.frame.page().url()}`;
 }
 
-async function submitAndClassify(handle: FormHandle, opts: FillOptions): Promise<FormOutcome> {
+async function submitAndClassify(
+  handle: FormHandle,
+  opts: FillOptions,
+  state: RunState,
+): Promise<FormOutcome> {
   const page = handle.frame.page();
   const submit = await findSubmitControl(handle);
   if (!submit) {
     return {
       kind: "error",
       screenshotPath: opts.screenshotPath,
-      detail: "No submit button was found on the form, so nothing was sent.",
+      detail: "The form has no submit control the tool can safely click, so nothing was clicked or sent.",
     };
   }
 
@@ -339,13 +508,28 @@ async function submitAndClassify(handle: FormHandle, opts: FillOptions): Promise
   const before = await readSignals(handle);
   const successTextBefore = before !== null && SUCCESS_TEXT.test(before.text);
   const errorsBefore = before?.errors ?? 0;
+  // A submit control with formnovalidate skips the browser's checks, so :invalid means nothing.
+  const skipsValidation = await submit.evaluate(
+    new Function("el", 'return el.hasAttribute("formnovalidate");') as (el: unknown) => boolean,
+  );
 
-  await submit.click({ timeout: ACTION_TIMEOUT_MS });
+  // From here on the application may be on its way: every failure is "unconfirmed", never "error".
+  state.clicked = true;
+  try {
+    // noWaitAfter: the answer is read by the loop below, not by waiting inside the click.
+    await submit.click({ timeout: ACTION_TIMEOUT_MS, noWaitAfter: true });
+  } catch (err) {
+    // A click that failed before it went out (hidden, covered, detached) sent nothing.
+    if (!(await pageMoved(handle, urlsBefore))) {
+      state.clicked = false;
+      throw err;
+    }
+  }
 
   const deadline = Date.now() + (opts.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS);
   let verdict: Pick<FormOutcome, "kind" | "detail"> | null = null;
   while (verdict === null) {
-    verdict = await classify(handle, { urlsBefore, successTextBefore, errorsBefore });
+    verdict = await classify(handle, { urlsBefore, successTextBefore, errorsBefore, skipsValidation });
     if (verdict !== null || Date.now() >= deadline) break;
     await page.waitForTimeout(POLL_MS);
   }
@@ -367,18 +551,32 @@ async function submitAndClassify(handle: FormHandle, opts: FillOptions): Promise
   }
 }
 
+/** True when the page or form changed, or cannot be read: then the click may have gone out. */
+async function pageMoved(handle: FormHandle, urlsBefore: string): Promise<boolean> {
+  try {
+    return currentUrls(handle) !== urlsBefore || (await handle.form.count()) === 0;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * One look at the page after the click. Order matters: a success address is the strongest sign;
  * visible errors come before success words because "could not be submitted" also contains one.
  */
 async function classify(
   handle: FormHandle,
-  before: { urlsBefore: string; successTextBefore: boolean; errorsBefore: number },
+  before: {
+    urlsBefore: string;
+    successTextBefore: boolean;
+    errorsBefore: number;
+    skipsValidation: boolean;
+  },
 ): Promise<Pick<FormOutcome, "kind" | "detail"> | null> {
   const signals = await readSignals(handle);
   if (signals === null) return null;
 
-  let urlChanged = currentUrls(handle) !== before.urlsBefore;
+  const urlChanged = currentUrls(handle) !== before.urlsBefore;
   const page = handle.frame.page();
   if (urlChanged && [page.url(), handle.frame.url()].some((u) => SUCCESS_URL.test(safePath(u)))) {
     return { kind: "submitted", detail: `The site moved to ${safePath(page.url())}, which looks like a confirmation.` };
@@ -391,9 +589,8 @@ async function classify(
   } catch {
     return null;
   }
-  urlChanged ||= replaced;
 
-  if (!replaced && !signals.noValidate && signals.invalid > 0) {
+  if (!replaced && !signals.noValidate && !before.skipsValidation && signals.invalid > 0) {
     return {
       kind: "validation_error",
       detail: "The browser refused to send the form: a required field is empty or in the wrong format.",
@@ -403,6 +600,8 @@ async function classify(
     const shown = signals.errorText ? ` It said: "${signals.errorText}"` : "";
     return { kind: "validation_error", detail: `The site showed errors after sending.${shown}` };
   }
+  // Boilerplate such as "Thank you for your interest" must not count when the form only reloaded:
+  // without a new address the confirmation has to be text that was not there before.
   if (SUCCESS_TEXT.test(signals.text) && (urlChanged || !before.successTextBefore)) {
     return { kind: "submitted", detail: "The page now shows a confirmation message." };
   }

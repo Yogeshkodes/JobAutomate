@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Resume uploads on attach</title></head>
+<body>
+  <h1>Apply for Data Engineer</h1>
+  <form id="app" method="post" action="/eager-upload.html" enctype="multipart/form-data" data-success="thanks.html">
+    <label for="full_name">Full name</label>
+    <input id="full_name" name="full_name" type="text">
+
+    <label for="email">Email address</label>
+    <input id="email" name="email" type="email">
+
+    <label for="resume">Resume</label>
+    <input id="resume" name="resume" type="file">
+
+    <button type="submit">Submit application</button>
+  </form>
+  <script>
+    // Many career sites upload and parse the resume as soon as it is attached.
+    document.getElementById("resume").addEventListener("change", function () {
+      var body = new FormData();
+      body.append("resume", document.getElementById("resume").files[0]);
+      fetch("/eager-upload.html", { method: "POST", body: body }).catch(function () {});
+    });
+  </script>
+</body>
+</html>

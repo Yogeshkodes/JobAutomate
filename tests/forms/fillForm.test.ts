@@ -243,4 +243,163 @@ describe("fillAndSubmit", () => {
     expect(outcome.detail).toMatch(/work mode/i);
     expect(server.submissions).toEqual([]);
   });
+
+  describe("practice mode never sends anything", () => {
+    const threeFields = () => plan({ full_name: "Jane Doe", email: "jane@example.test", phone: "123" }, []);
+
+    it("does not click an image input named Next, because it would submit the form", async () => {
+      const handle = await open("/image-next.html");
+
+      const outcome = await fillAndSubmit(handle, threeFields(), resumeFile(), {
+        practiceMode: true,
+        screenshotPath: shotPath(),
+      });
+
+      expect(outcome.kind).toBe("practiced");
+      expect(outcome.detail).toMatch(/next/i);
+      expect(server.submissions).toEqual([]);
+      expect(page.url()).toBe(server.url("/image-next.html"));
+      expect(await page.locator("input[name=full_name]").inputValue()).toBe("Jane Doe");
+    });
+
+    it("does not click a role=button Next whose handler posts with fetch", async () => {
+      const handle = await open("/role-next.html");
+
+      const outcome = await fillAndSubmit(handle, threeFields(), resumeFile(), {
+        practiceMode: true,
+        screenshotPath: shotPath(),
+      });
+
+      expect(outcome.kind).toBe("practiced");
+      expect(server.submissions).toEqual([]);
+    });
+
+    it("aborts a fetch POST sent by a type=button Next and still stops with practiced", async () => {
+      const handle = await open("/fetch-next.html");
+
+      const outcome = await fillAndSubmit(
+        handle,
+        plan({ full_name: "Jane Doe", email: "jane@example.test", why: "Reliability matters." }),
+        resumeFile(),
+        { practiceMode: true, screenshotPath: shotPath() },
+      );
+
+      expect(outcome.kind).toBe("practiced");
+      expect(outcome.detail).toMatch(/1 request.*blocked/i);
+      expect(server.submissions).toEqual([]);
+      expect(await page.locator("textarea[name=why]").inputValue()).toBe("Reliability matters.");
+    });
+
+    it("aborts the resume upload a page starts as soon as the file is attached", async () => {
+      const handle = await open("/eager-upload.html");
+
+      const outcome = await fillAndSubmit(
+        handle,
+        plan({ full_name: "Jane Doe", email: "jane@example.test" }),
+        resumeFile(),
+        { practiceMode: true, screenshotPath: shotPath() },
+      );
+
+      expect(outcome.kind).toBe("practiced");
+      expect(outcome.detail).toMatch(/blocked/i);
+      expect(server.submissions).toEqual([]);
+      expect(await page.evaluate("document.querySelector('input[type=file]').files.length")).toBe(1);
+
+      // The guard is gone afterwards: a later write from the same page goes through.
+      await page.evaluate(() =>
+        fetch("/eager-upload.html", { method: "POST", body: new URLSearchParams({ later: "1" }) }),
+      );
+      expect(server.submissions).toHaveLength(1);
+    });
+  });
+
+  it("reports unconfirmed, not error, when something fails after the submit click", async () => {
+    const handle = await open("/rich-form.html");
+    // The page goes away as soon as the application is posted, so reading the answer fails.
+    page.on("request", (request) => {
+      if (request.method() === "POST") void page.close();
+    });
+
+    const outcome = await fillAndSubmit(handle, richPlan(), resumeFile(), {
+      practiceMode: false,
+      screenshotPath: shotPath(),
+      settleTimeoutMs: 1_500,
+    });
+
+    expect(outcome.kind).toBe("unconfirmed");
+    expect(outcome.detail).toMatch(/may have gone through/i);
+  });
+
+  it("says the first page may have been sent when a real-mode Next reloads the page", async () => {
+    const handle = await open("/next-reloads.html");
+
+    const outcome = await fillAndSubmit(handle, plan({ full_name: "Jane Doe" }, []), resumeFile(), {
+      practiceMode: false,
+      screenshotPath: shotPath(),
+    });
+
+    expect(outcome.kind).toBe("error");
+    expect(outcome.detail).toMatch(/may already have been sent/i);
+  });
+
+  describe("outcome signals", () => {
+    const threeFields = () => plan({ full_name: "Jane Doe", email: "jane@example.test", phone: "123" }, []);
+
+    it("ignores an empty required field in a footer newsletter form", async () => {
+      const handle = await open("/newsletter-footer.html");
+
+      const outcome = await fillAndSubmit(handle, threeFields(), resumeFile(), {
+        practiceMode: false,
+        screenshotPath: shotPath(),
+        settleTimeoutMs: 5_000,
+      });
+
+      expect(outcome.kind).toBe("submitted");
+      expect(server.submissions.map((s) => s.path)).toEqual(["/newsletter-footer.html"]);
+    });
+
+    it("does not treat a role=alert success message as an error", async () => {
+      const handle = await open("/alert-success.html");
+
+      const outcome = await fillAndSubmit(handle, threeFields(), resumeFile(), {
+        practiceMode: false,
+        screenshotPath: shotPath(),
+        settleTimeoutMs: 5_000,
+      });
+
+      expect(outcome.kind).toBe("submitted");
+      expect(server.submissions.map((s) => s.path)).toEqual(["/alert-success.html"]);
+    });
+  });
+
+  describe("submit control fallback", () => {
+    const threeFields = () => plan({ full_name: "Jane Doe", email: "jane@example.test", phone: "123" }, []);
+
+    it("skips Apply with LinkedIn and clicks the plain Submit button", async () => {
+      const handle = await open("/apply-with-linkedin.html");
+
+      const outcome = await fillAndSubmit(handle, threeFields(), resumeFile(), {
+        practiceMode: false,
+        screenshotPath: shotPath(),
+        settleTimeoutMs: 5_000,
+      });
+
+      expect(outcome.kind).toBe("submitted");
+      expect(server.submissions.map((s) => s.path)).toEqual(["/apply-with-linkedin.html"]);
+    });
+
+    it("clicks nothing when the only candidate is Apply with LinkedIn", async () => {
+      const handle = await open("/only-linkedin.html");
+
+      const outcome = await fillAndSubmit(handle, threeFields(), resumeFile(), {
+        practiceMode: false,
+        screenshotPath: shotPath(),
+        settleTimeoutMs: 1_000,
+      });
+
+      expect(outcome.kind).toBe("error");
+      expect(outcome.detail).toMatch(/no submit control/i);
+      expect(server.submissions).toEqual([]);
+    });
+  });
 });

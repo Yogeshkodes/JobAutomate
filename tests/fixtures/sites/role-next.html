@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Role button Next</title></head>
+<body>
+  <h1>Apply for Backend Engineer</h1>
+  <!-- "Next" is a div with role=button whose click saves the step with fetch. -->
+  <form method="post" action="/role-next.html" enctype="multipart/form-data" data-success="thanks.html">
+    <label for="full_name">Full name</label>
+    <input id="full_name" name="full_name" type="text">
+
+    <label for="email">Email address</label>
+    <input id="email" name="email" type="email">
+
+    <label for="phone">Phone number</label>
+    <input id="phone" name="phone" type="tel">
+
+    <div role="button" tabindex="0" id="next">Next</div>
+  </form>
+  <script>
+    document.getElementById("next").addEventListener("click", function () {
+      fetch("/role-next.html", { method: "POST", body: new FormData(document.forms[0]) });
+    });
+  </script>
+</body>
+</html>
