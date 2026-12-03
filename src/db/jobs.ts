@@ -1,0 +1,183 @@
+import type { DatabaseSync } from "node:sqlite";
+
+export type JobState = "new" | "dropped" | "needs_input" | "ready" | "sent" | "practiced" | "failed";
+
+export type JobRow = {
+  id: number;
+  sourceKind: "text" | "url" | "image";
+  sourceText: string;
+  sourceUrl: string | null;
+  dedupKey: string | null;
+  state: JobState;
+  reason: string | null;
+  triageJson: string | null;
+  pendingQuestion: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ApplicationRow = {
+  id: number;
+  jobId: number;
+  channel: "email";
+  target: string;
+  status: "sent" | "practiced" | "failed";
+  payloadJson: string;
+  error: string | null;
+  createdAt: string;
+};
+
+type JobPatch = Partial<Pick<JobRow, "state" | "reason" | "triageJson" | "pendingQuestion" | "dedupKey">>;
+
+const PATCH_COLUMNS: Record<keyof JobPatch, string> = {
+  state: "state",
+  reason: "reason",
+  triageJson: "triage_json",
+  pendingQuestion: "pending_question",
+  dedupKey: "dedup_key",
+};
+
+/** Same company + role written with different case, spacing or punctuation gives the same key. */
+export function makeDedupKey(company: string, role: string): string {
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  return `${norm(company)}|${norm(role)}`;
+}
+
+type Raw = Record<string, unknown>;
+
+function toJob(r: Raw): JobRow {
+  return {
+    id: r["id"] as number,
+    sourceKind: r["source_kind"] as JobRow["sourceKind"],
+    sourceText: r["source_text"] as string,
+    sourceUrl: r["source_url"] as string | null,
+    dedupKey: r["dedup_key"] as string | null,
+    state: r["state"] as JobState,
+    reason: r["reason"] as string | null,
+    triageJson: r["triage_json"] as string | null,
+    pendingQuestion: r["pending_question"] as string | null,
+    createdAt: r["created_at"] as string,
+    updatedAt: r["updated_at"] as string,
+  };
+}
+
+function toApplication(r: Raw): ApplicationRow {
+  return {
+    id: r["id"] as number,
+    jobId: r["job_id"] as number,
+    channel: r["channel"] as ApplicationRow["channel"],
+    target: r["target"] as string,
+    status: r["status"] as ApplicationRow["status"],
+    payloadJson: r["payload_json"] as string,
+    error: r["error"] as string | null,
+    createdAt: r["created_at"] as string,
+  };
+}
+
+export class JobRepo {
+  constructor(private readonly db: DatabaseSync) {}
+
+  insertJob(input: {
+    sourceKind: JobRow["sourceKind"];
+    sourceText: string;
+    sourceUrl: string | null;
+  }): JobRow {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO jobs (source_kind, source_text, source_url, state, created_at, updated_at)
+         VALUES (?, ?, ?, 'new', ?, ?)`,
+      )
+      .run(input.sourceKind, input.sourceText, input.sourceUrl, now, now);
+    return this.mustGet(Number(res.lastInsertRowid));
+  }
+
+  get(id: number): JobRow | null {
+    const row = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+    return row ? toJob(row) : null;
+  }
+
+  list(limit = 200): JobRow[] {
+    return this.db.prepare("SELECT * FROM jobs ORDER BY id DESC LIMIT ?").all(limit).map(toJob);
+  }
+
+  update(id: number, patch: JobPatch): JobRow {
+    const sets: string[] = [];
+    const values: (string | null)[] = [];
+    for (const key of Object.keys(PATCH_COLUMNS) as (keyof JobPatch)[]) {
+      const value = patch[key];
+      if (value !== undefined) {
+        sets.push(`${PATCH_COLUMNS[key]} = ?`);
+        values.push(value);
+      }
+    }
+    sets.push("updated_at = ?");
+    values.push(new Date().toISOString());
+    const res = this.db.prepare(`UPDATE jobs SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
+    if (res.changes === 0) throw new Error(`Job ${id} not found`);
+    return this.mustGet(id);
+  }
+
+  findByDedupKey(key: string, excludeId: number): JobRow | null {
+    const row = this.db
+      .prepare("SELECT * FROM jobs WHERE dedup_key = ? AND id != ? ORDER BY id ASC LIMIT 1")
+      .get(key, excludeId);
+    return row ? toJob(row) : null;
+  }
+
+  recordApplication(a: Omit<ApplicationRow, "id" | "createdAt">): ApplicationRow {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO applications (job_id, channel, target, status, payload_json, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(a.jobId, a.channel, a.target, a.status, a.payloadJson, a.error, now);
+    const row = this.db.prepare("SELECT * FROM applications WHERE id = ?").get(Number(res.lastInsertRowid));
+    if (!row) throw new Error("Application insert vanished");
+    return toApplication(row);
+  }
+
+  /** True when this company+role was already applied to at this target (sent or practiced). */
+  hasApplication(dedupKey: string, channel: "email", target: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
+         WHERE j.dedup_key = ? AND a.channel = ? AND a.target = ? AND a.status IN ('sent', 'practiced')
+         LIMIT 1`,
+      )
+      .get(dedupKey, channel, target);
+    return row !== undefined;
+  }
+
+  /** Counts real sends (not practice runs or failures) inside the local calendar day of `now`. */
+  countSentToday(channel: "email", now: Date): number {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM applications
+         WHERE channel = ? AND status = 'sent' AND created_at >= ? AND created_at < ?`,
+      )
+      .get(channel, start.toISOString(), end.toISOString()) as { n: number } | undefined;
+    return row?.n ?? 0;
+  }
+
+  applicationsFor(jobId: number): ApplicationRow[] {
+    return this.db
+      .prepare("SELECT * FROM applications WHERE job_id = ? ORDER BY id ASC")
+      .all(jobId)
+      .map(toApplication);
+  }
+
+  private mustGet(id: number): JobRow {
+    const job = this.get(id);
+    if (!job) throw new Error(`Job ${id} not found`);
+    return job;
+  }
+}
