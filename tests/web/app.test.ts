@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
-import type { Ai, EmailDraft, Triage } from "../../src/ai/types.js";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { SetupRequiredError, type Ai, type EmailDraft, type Triage } from "../../src/ai/types.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
@@ -565,6 +565,53 @@ describe("failed jobs", () => {
     expect(res.status).toBe(302);
     expect(repo.get(id)?.state).toBe("sent");
     expect(sender.sent).toHaveLength(1);
+  });
+
+  test("retrying a screenshot job that failed before triage shows the re-upload message, not a 500", async () => {
+    const { app, deps, repo } = setup();
+    const failingAi: Ai = {
+      triage: async () => {
+        throw new TypeError("outage");
+      },
+      writeEmail: async () => {
+        throw new TypeError("outage");
+      },
+    };
+    const file = new File([new Uint8Array([1, 2, 3])], "post.png", { type: "image/png" });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const created = await req(createApp({ ...deps, ai: failingAi }), "/jobs", {
+      method: "POST",
+      body: multipart({ text: "", screenshot: file }),
+    });
+    const location = created.headers.get("location") ?? "";
+    expect(repo.get(Number(location.split("/").pop()))?.state).toBe("failed");
+
+    const res = await post(app, `${location}/retry`, {});
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("Re-upload the screenshot");
+    logged.mockRestore();
+  });
+
+  test("a text job that failed before triage can be retried from the job page", async () => {
+    const { app, deps, repo } = setup();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failingAi: Ai = {
+      triage: async () => {
+        throw new SetupRequiredError();
+      },
+      writeEmail: async () => {
+        throw new SetupRequiredError();
+      },
+    };
+    const created = await post(createApp({ ...deps, ai: failingAi }), "/jobs", { text: POST });
+    const location = created.headers.get("location") ?? "";
+    const id = Number(location.split("/").pop());
+    expect(repo.get(id)).toMatchObject({ state: "failed", reason: "Finish setup first." });
+
+    const res = await post(app, `${location}/retry`, {});
+    expect(res.status).toBe(302);
+    expect(repo.get(id)?.state).toBe("practiced");
+    logged.mockRestore();
   });
 
   test("retrying a job that cannot be retried is a 400", async () => {

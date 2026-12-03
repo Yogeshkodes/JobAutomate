@@ -39,3 +39,11 @@ export class AiRefusalError extends Error {
     this.name = "AiRefusalError";
   }
 }
+
+/** Thrown by the stub AI and email sender until the API key and Gmail password are saved. */
+export class SetupRequiredError extends Error {
+  constructor(message = "Finish setup first") {
+    super(message);
+    this.name = "SetupRequiredError";
+  }
+}

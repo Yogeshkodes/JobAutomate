@@ -1,6 +1,13 @@
 import crypto from "node:crypto";
+import {
+  APIConnectionError,
+  APIError,
+  AuthenticationError,
+  PermissionDeniedError,
+  RateLimitError,
+} from "@anthropic-ai/sdk";
 import { z } from "zod";
-import { AiRefusalError, TriageSchema, type Ai, type EmailDraft, type Triage } from "../ai/types.js";
+import { AiRefusalError, SetupRequiredError, TriageSchema, type Ai, type EmailDraft, type Triage } from "../ai/types.js";
 import { EmailSendError, type EmailSender } from "../apply/emailSender.js";
 import type { Paths } from "../config/paths.js";
 import type { Settings } from "../config/settings.js";
@@ -124,8 +131,21 @@ function finish(deps: PipelineDeps, jobId: number, outcome: Outcome): JobRow {
 // (it could echo configuration). Known error types already have safe, hand-written messages.
 function failureReason(err: unknown): string {
   if (err instanceof AiRefusalError || err instanceof EmailSendError) return err.message;
+  if (err instanceof SetupRequiredError) return "Finish setup first.";
+  // Anthropic SDK errors carry the server's message text, so only the kind (class or status) is used.
+  if (err instanceof AuthenticationError) return "Claude rejected the API key. Check it on the setup page.";
+  if (err instanceof PermissionDeniedError) return "This API key is not allowed to use the model.";
+  if (err instanceof RateLimitError) return "Claude rate limit reached. Retry in a few minutes.";
+  // Timeouts are connection errors too.
+  if (err instanceof APIConnectionError) return "Could not reach Claude. Check the internet connection and retry.";
+  if (err instanceof APIError) return `Claude API error (status ${err.status}).`;
   const name = err instanceof Error ? err.name : typeof err;
-  console.error(`Pipeline step failed unexpectedly (${name}).`);
+  // The stack frames locate the failure; the message line is left out because it could echo configuration.
+  const frames = (err instanceof Error ? (err.stack ?? "") : "")
+    .split("\n")
+    .filter((line) => line.trimStart().startsWith("at "))
+    .slice(0, 6);
+  console.error(`Pipeline step failed unexpectedly (${name}).`, frames.join("\n"));
   return `Unexpected error (${name}). Check the server log.`;
 }
 
@@ -355,12 +375,28 @@ async function answerQuestionNow(jobId: number, answer: string, deps: PipelineDe
   return guarded(deps, jobId, () => deliver(cleared, storedTriage(cleared), deps));
 }
 
+/** A retry that cannot happen; the message is safe to show to the user. */
+export class RetryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RetryError";
+  }
+}
+
 export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   return exclusive(() => retryJobNow(jobId, deps));
 }
 
 async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   const job = mustGetJob(jobId, deps);
-  if (retryKind(job) === null) throw new Error(`Job ${jobId} cannot be retried from state ${job.state}`);
+  if (retryKind(job) === null) throw new RetryError(`Job ${jobId} cannot be retried from state ${job.state}`);
+
+  if (job.triageJson === null) {
+    // Failed before triage finished: there is nothing to resume from, so run the whole flow again.
+    if (job.sourceKind === "image") {
+      throw new RetryError("Re-upload the screenshot: the image is not stored, so this job cannot be retried.");
+    }
+    return processJobNow(jobId, { kind: "text", text: job.sourceText, url: job.sourceUrl }, deps);
+  }
   return guarded(deps, jobId, () => deliver(job, storedTriage(job), deps));
 }

@@ -10,6 +10,7 @@ import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../in
 import {
   NO_RESUME_QUESTION,
   answerQuestion,
+  RetryError,
   pendingKindOf,
   processJob,
   retryJob,
@@ -273,7 +274,12 @@ export function createApp(deps: AppDeps): Hono {
     const job = id === null ? null : deps.repo.get(id);
     if (!job) return c.text("Job not found.", 404);
     if (retryKind(job) === null) return jobPage(c, job, { error: "This job cannot be retried.", status: 400 });
-    await retryJob(job.id, deps);
+    try {
+      await retryJob(job.id, deps);
+    } catch (err) {
+      if (!(err instanceof RetryError)) throw err;
+      return jobPage(c, job, { error: err.message, status: 400 });
+    }
     return c.redirect(`/jobs/${job.id}`);
   });
 

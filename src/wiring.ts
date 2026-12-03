@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { createClaudeAi } from "./ai/claude.js";
-import type { Ai } from "./ai/types.js";
+import { SetupRequiredError, type Ai } from "./ai/types.js";
 import { createGmailSender, type EmailSender } from "./apply/emailSender.js";
 import type { Secrets } from "./config/secrets.js";
 import type { Settings } from "./config/settings.js";
@@ -46,7 +46,7 @@ export function createServices(
   factories: ServiceFactories = liveFactories,
 ): Services {
   const stub = async (): Promise<never> => {
-    throw new Error(SETUP_REQUIRED_MESSAGE);
+    throw new SetupRequiredError(SETUP_REQUIRED_MESSAGE);
   };
   let ai: Ai = { triage: stub, writeEmail: stub };
   let sender: EmailSender = { send: stub };

@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { APIConnectionError, APIConnectionTimeoutError, APIError } from "@anthropic-ai/sdk";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { AiRefusalError, type Ai, type EmailDraft, type Triage } from "../../src/ai/types.js";
+import { AiRefusalError, SetupRequiredError, type Ai, type EmailDraft, type Triage } from "../../src/ai/types.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
@@ -13,6 +14,7 @@ import {
   FACT_CHECK_QUESTION_PREFIX,
   NO_RESUME_QUESTION,
   RECIPIENT_CONFIRM_PREFIX,
+  RetryError,
   answerQuestion,
   processJob,
   retryJob,
@@ -43,8 +45,11 @@ class FakeAi implements Ai {
     this.triageResult = triage;
   }
 
-  async triage(): Promise<Triage> {
+  triageInputs: JobInput[] = [];
+
+  async triage(input?: JobInput): Promise<Triage> {
     this.triageCalls += 1;
+    if (input) this.triageInputs.push(input);
     if (this.triageResult instanceof Error) throw this.triageResult;
     return this.triageResult;
   }
@@ -189,6 +194,86 @@ describe("screenshot recipients", () => {
     const t = setup();
     expect((await t.submit()).state).toBe("sent");
   });
+});
+
+describe("failures before triage", () => {
+  test("a job whose triage failed can be retried and then runs the whole flow", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = setup();
+    t.ai.triageResult = new TypeError("temporary outage");
+    const failed = await t.submit();
+    expect(failed.state).toBe("failed");
+    expect(failed.triageJson).toBeNull();
+
+    t.ai.triageResult = baseTriage();
+    const retried = await retryJob(failed.id, t.deps);
+
+    expect(retried.state).toBe("sent");
+    expect(retried.reason).toBeNull();
+    expect(t.ai.triageCalls).toBe(2);
+    expect(retried.triageJson).not.toBeNull();
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
+    logged.mockRestore();
+  });
+
+  test("retrying a url job re-runs triage on the stored page text", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = setup();
+    t.ai.triageResult = new TypeError("temporary outage");
+    const job = t.repo.insertJob({ sourceKind: "url", sourceText: POST, sourceUrl: "https://acme.com/job" });
+    const failed = await processJob(job.id, { kind: "text", text: POST, url: "https://acme.com/job" }, t.deps);
+    expect(failed.state).toBe("failed");
+
+    t.ai.triageResult = baseTriage();
+    expect((await retryJob(failed.id, t.deps)).state).toBe("sent");
+    expect(t.ai.triageInputs.at(-1)).toEqual({ kind: "text", text: POST, url: "https://acme.com/job" });
+    logged.mockRestore();
+  });
+
+  test("a screenshot job that failed before triage asks for a new upload", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = setup();
+    t.ai.triageResult = new TypeError("temporary outage");
+    const failed = await submitImage(t);
+    expect(failed.state).toBe("failed");
+
+    await expect(retryJob(failed.id, t.deps)).rejects.toThrow(/Re-upload the screenshot/);
+    await expect(retryJob(failed.id, t.deps)).rejects.toBeInstanceOf(RetryError);
+    expect(t.ai.triageCalls).toBe(1);
+    logged.mockRestore();
+  });
+
+  test("pasting before setup is finished explains it and can be retried afterwards", async () => {
+    const t = setup();
+    t.ai.triageResult = new SetupRequiredError();
+    const failed = await t.submit();
+    expect(failed.state).toBe("failed");
+    expect(failed.reason).toBe("Finish setup first.");
+
+    t.ai.triageResult = baseTriage();
+    expect((await retryJob(failed.id, t.deps)).state).toBe("sent");
+  });
+
+  const cases: [string, () => Error, string][] = [
+    ["a rejected API key", () => APIError.generate(401, {}, "bad key sk-ant-secret-1", new Headers()), "Claude rejected the API key. Check it on the setup page."],
+    ["a key without model access", () => APIError.generate(403, {}, "no sk-ant-secret-1", new Headers()), "This API key is not allowed to use the model."],
+    ["a rate limit", () => APIError.generate(429, {}, "slow down sk-ant-secret-1", new Headers()), "Claude rate limit reached. Retry in a few minutes."],
+    ["a connection failure", () => new APIConnectionError({ message: "ECONNRESET sk-ant-secret-1" }), "Could not reach Claude. Check the internet connection and retry."],
+    ["a timeout", () => new APIConnectionTimeoutError({ message: "sk-ant-secret-1" }), "Could not reach Claude. Check the internet connection and retry."],
+    ["any other API error", () => APIError.generate(500, {}, "oops sk-ant-secret-1", new Headers()), "Claude API error (status 500)."],
+  ];
+  for (const [name, make, expected] of cases) {
+    test(`${name} gets a specific reason with no raw message`, async () => {
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+      const t = setup();
+      t.ai.triageResult = make();
+      const job = await t.submit();
+      expect(job.state).toBe("failed");
+      expect(job.reason).toBe(expected);
+      expect(JSON.stringify(logged.mock.calls)).not.toContain("secret");
+      logged.mockRestore();
+    });
+  }
 });
 
 describe("processJob", () => {

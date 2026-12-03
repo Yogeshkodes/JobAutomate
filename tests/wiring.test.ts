@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import type { Ai } from "../src/ai/types.js";
+import { SetupRequiredError, type Ai } from "../src/ai/types.js";
 import type { EmailSender } from "../src/apply/emailSender.js";
 import type { Secrets } from "../src/config/secrets.js";
 import { DEFAULT_SETTINGS } from "../src/config/settings.js";
@@ -47,6 +47,7 @@ describe("createServices", () => {
     const services = createServices(null, emptyProfile, () => DEFAULT_SETTINGS, factories);
 
     await expect(services.ai.triage(input, emptyProfile())).rejects.toThrow(SETUP_REQUIRED_MESSAGE);
+    await expect(services.ai.triage(input, emptyProfile())).rejects.toBeInstanceOf(SetupRequiredError);
     await expect(
       services.ai.writeEmail(
         {
