@@ -6,8 +6,8 @@ import { TriageSchema, type Triage } from "../ai/types.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../config/secrets.js";
 import { saveSettings } from "../config/settings.js";
 import type { ApplicationRow, JobRow } from "../db/jobs.js";
-import { IntakeError, isLinkedIn, normaliseIntake, type FetchFn, type JobInput } from "../intake/intake.js";
-import { formRetriesAfterUnconfirmed, formTarget } from "../pipeline/applyForm.js";
+import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../intake/intake.js";
+import { formRetriesAfterUnconfirmed, formTarget, pickApplyUrl } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
   answerQuestion,
@@ -78,17 +78,9 @@ function parseId(raw: string): number | null {
   return /^\d{1,12}$/.test(raw) ? Number(raw) : null;
 }
 
-/** The apply link the form channel uses: the first http(s) link that is not LinkedIn. */
+/** The apply link the form channel uses (same rule, same function). */
 function applyUrlOf(triage: Triage | null): URL | null {
-  for (const raw of triage?.applyUrls ?? []) {
-    try {
-      const url = new URL(raw.trim());
-      if ((url.protocol === "http:" || url.protocol === "https:") && !isLinkedIn(url)) return url;
-    } catch {
-      // Not a URL; try the next link.
-    }
-  }
-  return null;
+  return triage ? pickApplyUrl(triage.applyUrls) : null;
 }
 
 /**

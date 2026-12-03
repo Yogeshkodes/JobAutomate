@@ -79,8 +79,6 @@ const runMemoFields = {
   /** The channel that asked the pending question. Phase 1 questions all came from email. */
   channel: z.enum(["email", "form"]).optional(),
   channels: z.object({ email: ChannelMemoSchema.optional(), form: ChannelMemoSchema.optional() }).optional(),
-  /** Form attempts after the first unconfirmed submit (copied from the applications table). */
-  formRetries: z.number().int().min(0).optional(),
 };
 
 /**
@@ -114,10 +112,13 @@ export function pendingKindOf(job: JobRow): "fact_check" | "recipient_confirm" |
   return kind === "fact_check" || kind === "recipient_confirm" ? kind : null;
 }
 
-/** A failed channel the user may retry. Fact-check loops and a used unconfirmed retry are final. */
-function retryableChannel(name: ChannelName, memo: ChannelMemo | undefined, formRetries: number): boolean {
+/**
+ * A failed channel the general Retry button may re-run. Fact-check loops are final. An unconfirmed
+ * form submit is never re-run by it: only the separate "Retry form once" (retryFormOnce) may.
+ */
+function retryableChannel(name: ChannelName, memo: ChannelMemo | undefined): boolean {
   if (memo?.state !== "failed" || memo.reason === FACT_CHECK_UNRESOLVED) return false;
-  return !(name === "form" && memo.reason === UNCONFIRMED_SUBMIT && formRetries > 0);
+  return !(name === "form" && memo.reason === UNCONFIRMED_SUBMIT);
 }
 
 /**
@@ -134,10 +135,7 @@ export function retryKind(job: JobRow, practiceMode: boolean): "retry" | "send_f
   if (!data?.channels || !memos.some((m) => m?.state === "failed")) {
     return job.reason !== FACT_CHECK_UNRESOLVED ? "retry" : null;
   }
-  const formRetries = data.formRetries ?? 0;
-  const retryable =
-    retryableChannel("email", data.channels.email, formRetries) ||
-    retryableChannel("form", data.channels.form, formRetries);
+  const retryable = retryableChannel("email", data.channels.email) || retryableChannel("form", data.channels.form);
   return retryable ? "retry" : null;
 }
 
@@ -414,8 +412,7 @@ async function runChannels(
   const { state, reason } = aggregate(ran);
   const channels: NonNullable<PendingData["channels"]> = {};
   for (const r of ran) channels[r.name] = { state: r.result.state, reason: r.result.reason };
-  const formRetries = formRetriesAfterUnconfirmed(deps.repo.applicationsFor(job.id));
-  const memo = { channels, ...(formRetries !== null ? { formRetries } : {}) };
+  const memo = { channels };
 
   const asking = state === "needs_input" ? ran.find((r) => r.result.state === "needs_input") : undefined;
   if (!asking) return finish(deps, job.id, { state, reason, pendingData: { kind: "channels", ...memo } });
@@ -584,8 +581,15 @@ async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   const memos = parsePendingData(job.pendingData)?.channels;
   const again = (memo: ChannelMemo | undefined): "run" | ChannelMemo =>
     !memo || memo.state === "failed" || memo.state === "ready" || memo.state === "practiced" ? "run" : memo;
-  const plan: ChannelPlan = { email: again(memos?.email), form: again(memos?.form) };
-  // Only a failed job comes from the user's Retry button; the daily sweep handles daily_cap jobs.
-  const formOpts: FormChannelOptions = { allowUnconfirmedRetry: job.state === "failed" };
-  return guarded(deps, jobId, () => runChannels(job, storedTriage(job), deps, plan, formOpts));
+  // D4: once a form submit of this job was unconfirmed, this retry (the general button, the daily
+  // sweep) never touches the form again; only retryFormOnce may. Read from the applications table,
+  // so a lost memo cannot open the form either.
+  // A memo that would otherwise re-run (a form retry that hit the cap) goes back to unconfirmed, so
+  // the job shows "Retry form once" again instead of waiting on the sweep forever.
+  const unconfirmed = formRetriesAfterUnconfirmed(deps.repo.applicationsFor(jobId)) !== null;
+  const keptForm = (memo: ChannelMemo | undefined): ChannelMemo =>
+    memo && (memo.state === "failed" || again(memo) !== "run") ? memo : { state: "failed", reason: UNCONFIRMED_SUBMIT };
+  const form = unconfirmed ? keptForm(memos?.form) : again(memos?.form);
+  const plan: ChannelPlan = { email: again(memos?.email), form };
+  return guarded(deps, jobId, () => runChannels(job, storedTriage(job), deps, plan));
 }

@@ -35,8 +35,8 @@ export type ChannelResult = {
 
 export type FormChannelOptions = {
   /**
-   * True only for a retry the user asked for by hand. Without it the channel never touches a form
-   * whose last submit was unconfirmed, because the application may already have gone through.
+   * True only for the user's "Retry form once" (retryFormOnce). Without it the channel never touches
+   * a form whose submit was unconfirmed, because the application may already have gone through.
    */
   allowUnconfirmedRetry?: boolean;
 };
@@ -49,7 +49,7 @@ export function formTarget(url: URL): string {
 }
 
 /** The first apply link the browser may open: http(s) and not LinkedIn. */
-function pickApplyUrl(urls: string[]): URL | null {
+export function pickApplyUrl(urls: string[]): URL | null {
   for (const raw of urls) {
     let url: URL;
     try {
@@ -109,7 +109,11 @@ export async function applyViaForm(
   const target = formTarget(url);
   const dedupKey = job.dedupKey ?? dedupKeyFor(triage, job.sourceText);
 
-  if (deps.repo.hasApplication(dedupKey, "form", target, settings.practiceMode)) {
+  // An unconfirmed submit from another job counts like a sent one: it may well have gone through.
+  if (
+    deps.repo.hasApplication(dedupKey, "form", target, settings.practiceMode) ||
+    deps.repo.unconfirmedFormElsewhere(dedupKey, target, job.id)
+  ) {
     const own = deps.repo
       .applicationsFor(job.id)
       .filter((a) => a.channel === "form" && a.target.toLowerCase() === target);

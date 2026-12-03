@@ -1231,9 +1231,30 @@ describe("form channel: retry the form once", () => {
     expect((await post(app, "/jobs/999/retry-form", {})).status).toBe(404);
   });
 
-  test("the general Retry button stays separate from Retry form once", async () => {
-    const { app, repo } = setup();
+  test("when the form is the only failed channel, only Retry form once is offered", async () => {
+    const { deps, repo } = setup({ settings: { practiceMode: false } });
+    const opened = noBrowser();
+    const app = createApp({ ...deps, openPage: opened });
     const job = formJob(repo, { state: "failed", reason: "form: unconfirmed_submit", apps: [unconfirmed], pendingData: memo });
+    const html = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(html).toContain(`action="/jobs/${job.id}/retry-form"`);
+    expect(html).not.toContain(`action="/jobs/${job.id}/retry"`);
+    // Mark as done stays available after checking the site (D4).
+    expect(html).toContain(`action="/jobs/${job.id}/done"`);
+
+    expect((await post(app, `/jobs/${job.id}/retry`, {})).status).toBe(400);
+    expect(opened).not.toHaveBeenCalled();
+    expect(repo.applicationsFor(job.id)).toHaveLength(1);
+  });
+
+  test("with a failed email as well, the general Retry is offered next to Retry form once", async () => {
+    const { app, repo } = setup();
+    const job = formJob(repo, {
+      state: "failed",
+      reason: "email: Could not reach Gmail.; form: unconfirmed_submit",
+      apps: [unconfirmed],
+      pendingData: { ...memo, channels: { ...memo.channels, email: { state: "failed", reason: "Could not reach Gmail." } } },
+    });
     const html = await (await req(app, `/jobs/${job.id}`)).text();
     expect(html).toContain(`action="/jobs/${job.id}/retry-form"`);
     expect(html).toContain(`action="/jobs/${job.id}/retry"`);

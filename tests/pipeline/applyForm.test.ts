@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import { Vault } from "../../src/accounts/vault.js";
 import type { MailSource, VerificationMail } from "../../src/accounts/verification.js";
 import type { Ai, EmailDraft, FormAnswers, Triage } from "../../src/ai/types.js";
-import type { EmailSender, OutgoingEmail } from "../../src/apply/emailSender.js";
+import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { launchTestBrowser } from "../../src/browser/browser.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import type { Secrets } from "../../src/config/secrets.js";
@@ -21,6 +21,7 @@ import {
   answerQuestion,
   pendingKindOf,
   processJob,
+  retryFormOnce,
   retryJob,
   retryKind,
   RetryError,
@@ -85,7 +86,10 @@ class FakeAi implements Ai {
 
 class FakeSender implements EmailSender {
   sent: OutgoingEmail[] = [];
+  /** While true every send fails the way an SMTP outage does. */
+  failing = false;
   async send(mail: OutgoingEmail): Promise<{ messageId: string }> {
+    if (this.failing) throw new EmailSendError("network", "Could not reach Gmail.");
     this.sent.push(mail);
     return { messageId: `<msg-${this.sent.length}@test>` };
   }
@@ -555,17 +559,101 @@ describe("form channel", () => {
       expect(t.pages.opened).toBe(opened);
       expect(postsTo("/no-confirmation.html")).toHaveLength(1);
 
-      // One retry by hand.
-      expect(retryKind(t.repo.get(job.id) as JobRow, false)).toBe("retry");
-      const retried = await retryJob(job.id, t.deps);
+      // The general Retry never re-runs the form: it is not offered, and refuses if called.
+      expect(retryKind(t.repo.get(job.id) as JobRow, false)).toBeNull();
+      await expect(retryJob(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
+      expect(t.pages.opened).toBe(opened);
+      expect(postsTo("/no-confirmation.html")).toHaveLength(1);
+
+      // One retry by hand, through the form's own button.
+      const retried = await retryFormOnce(job.id, t.deps);
       expect(retried.state).toBe("failed");
       expect(retried.reason).toBe("form: unconfirmed_submit");
       expect(postsTo("/no-confirmation.html")).toHaveLength(2);
 
-      // No second one.
+      // No second one, by either path.
       expect(retryKind(retried, false)).toBeNull();
+      await expect(retryFormOnce(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
       await expect(retryJob(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
       expect(postsTo("/no-confirmation.html")).toHaveLength(2);
+    });
+
+    test("a real-mode Next that saved step one and then broke is unconfirmed: one form retry, then none", async () => {
+      const t = setup();
+      const site = "/next-posts-then-breaks.html";
+      const job = await t.submit(triageFor([server.url(site)]));
+
+      expect(job.state).toBe("failed");
+      expect(job.reason).toBe("form: unconfirmed_submit");
+      expect(postsTo(site)).toHaveLength(1);
+      expect(retryKind(job, false)).toBeNull();
+      await expect(retryJob(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
+      expect(postsTo(site)).toHaveLength(1);
+
+      await retryFormOnce(job.id, t.deps);
+      expect(postsTo(site)).toHaveLength(2);
+      await expect(retryFormOnce(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
+      expect(postsTo(site)).toHaveLength(2);
+    });
+
+    test("the same post pasted again as a new job never submits the form again", async () => {
+      const t = setup();
+      const first = await t.submit(triageFor([server.url("/no-confirmation.html")]));
+      expect(first.reason).toBe("form: unconfirmed_submit");
+      expect(postsTo("/no-confirmation.html")).toHaveLength(1);
+      const opened = t.pages.opened;
+
+      // Same company and role, other wording, apply link with another case and a query string.
+      const again = await t.submit(
+        triageFor([`${server.url("/NO-confirmation.html")}?utm_source=feed`]),
+        "Acme wants a Software Engineer, apply via the careers page.",
+      );
+      expect(again.state).toBe("dropped");
+      expect(again.reason).toContain("form: duplicate");
+      expect(t.pages.opened).toBe(opened);
+      expect(postsTo("/no-confirmation.html")).toHaveLength(1);
+      expect(t.formApps(again.id)).toHaveLength(0);
+
+      // Practice mode does not touch it either.
+      t.settings.practiceMode = true;
+      const practised = await t.submit(triageFor([server.url("/no-confirmation.html")]), "Acme: Software Engineer opening.");
+      expect(practised.state).toBe("dropped");
+      expect(t.pages.opened).toBe(opened);
+
+      // The one manual retry still belongs to the first job.
+      t.settings.practiceMode = false;
+      await retryFormOnce(first.id, t.deps);
+      expect(postsTo("/no-confirmation.html")).toHaveLength(2);
+    });
+
+    test("the general Retry after an email failure resends only the email, never the unconfirmed form", async () => {
+      const t = setup();
+      const text = "Acme is hiring a Software Engineer. Mail hr@acme.com or apply on our site.";
+      t.sender.failing = true;
+      const job = await t.submit(
+        triageFor([server.url("/no-confirmation.html")], { contactEmails: ["hr@acme.com"], postText: text }),
+        text,
+      );
+      expect(job.state).toBe("failed");
+      expect(job.reason).toBe("email: Could not reach Gmail.; form: unconfirmed_submit");
+      expect(postsTo("/no-confirmation.html")).toHaveLength(1);
+      expect(retryKind(job, false)).toBe("retry");
+
+      t.sender.failing = false;
+      const retried = await retryJob(job.id, t.deps);
+      expect(t.sender.sent).toHaveLength(1);
+      expect(t.pages.opened).toBe(1);
+      expect(postsTo("/no-confirmation.html")).toHaveLength(1);
+      expect(retried.state).toBe("failed");
+      expect(retried.reason).toBe("form: unconfirmed_submit");
+
+      // Only the form's own button is left, and it works once.
+      expect(retryKind(retried, false)).toBeNull();
+      const formRetried = await retryFormOnce(job.id, t.deps);
+      expect(postsTo("/no-confirmation.html")).toHaveLength(2);
+      expect(t.sender.sent).toHaveLength(1);
+      expect(formRetried.reason).toBe("form: unconfirmed_submit");
+      await expect(retryFormOnce(job.id, t.deps)).rejects.toBeInstanceOf(RetryError);
     });
 
     test("answering the email channel's question does not re-run an unconfirmed form", async () => {

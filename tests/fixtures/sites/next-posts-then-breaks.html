@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Next that saves step one, then a broken step two</title></head>
+<body>
+  <h1>Apply for Platform Engineer</h1>
+  <form id="app" method="post" action="/next-posts-then-breaks.html" enctype="multipart/form-data" data-success="thanks.html">
+    <div id="step-1">
+      <label for="full_name">Full name</label>
+      <input id="full_name" name="full_name" type="text">
+
+      <label for="email">Email address</label>
+      <input id="email" name="email" type="email">
+
+      <label for="phone">Phone number</label>
+      <input id="phone" name="phone" type="tel">
+
+      <button type="button" id="next">Next</button>
+    </div>
+
+    <!-- Step two has nothing the tool can click to send it: the run breaks after step one was saved. -->
+    <div id="step-2" style="display: none">
+      <label for="notes">Anything else?</label>
+      <textarea id="notes" name="notes"></textarea>
+    </div>
+  </form>
+  <script>
+    // Like many hiring sites, Next stores step one on the server (the application may exist now).
+    document.getElementById("next").addEventListener("click", function () {
+      var show = function () {
+        document.getElementById("step-1").style.display = "none";
+        document.getElementById("step-2").style.display = "block";
+      };
+      fetch("/next-posts-then-breaks.html", { method: "POST", body: new FormData(document.getElementById("app")) })
+        .catch(function () {})
+        .then(show);
+    });
+  </script>
+</body>
+</html>

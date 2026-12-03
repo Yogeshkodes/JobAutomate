@@ -338,8 +338,63 @@ describe("fillAndSubmit", () => {
       screenshotPath: shotPath(),
     });
 
-    expect(outcome.kind).toBe("error");
+    // Step one may be on the site now, so this must never look like "nothing was sent".
+    expect(outcome.kind).toBe("unconfirmed");
     expect(outcome.detail).toMatch(/may already have been sent/i);
+  });
+
+  it("is unconfirmed when a real-mode Next saved step one and the run then breaks", async () => {
+    const handle = await open("/next-posts-then-breaks.html");
+
+    const outcome = await fillAndSubmit(handle, plan({ full_name: "Jane Doe", email: "jane@example.test" }, []), resumeFile(), {
+      practiceMode: false,
+      screenshotPath: shotPath(),
+    });
+
+    expect(server.submissions.map((s) => s.path)).toEqual(["/next-posts-then-breaks.html"]);
+    expect(outcome.kind).toBe("unconfirmed");
+    expect(outcome.detail).toMatch(/Next/);
+    expect(outcome.detail).toMatch(/check the site/i);
+  });
+
+  it("is unconfirmed when a fill fails on a later step after a real-mode Next", async () => {
+    const handle = await open("/fetch-next.html");
+
+    // The resume input sits on step two; its file cannot be read, so the upload throws after Next.
+    const missingResume = { path: path.join(workDir, "missing-resume.pdf"), filename: RESUME_NAME };
+
+    const outcome = await fillAndSubmit(handle, plan({ full_name: "Jane Doe", email: "jane@example.test" }), missingResume, {
+      practiceMode: false,
+      screenshotPath: shotPath(),
+    });
+
+    expect(server.submissions.map((s) => s.path)).toEqual(["/fetch-next.html"]);
+    expect(outcome.kind).toBe("unconfirmed");
+  });
+
+  it("practice mode still just practises a page that breaks after Next (nothing could be sent)", async () => {
+    const handle = await open("/next-posts-then-breaks.html");
+
+    const outcome = await fillAndSubmit(handle, plan({ full_name: "Jane Doe", email: "jane@example.test" }, []), resumeFile(), {
+      practiceMode: true,
+      screenshotPath: shotPath(),
+    });
+
+    expect(server.submissions).toEqual([]);
+    expect(outcome.kind).toBe("practiced");
+  });
+
+  it("practice mode keeps a fill failure after Next an error: the guard blocked every write", async () => {
+    const handle = await open("/fetch-next.html");
+    const missingResume = { path: path.join(workDir, "missing-resume.pdf"), filename: RESUME_NAME };
+
+    const outcome = await fillAndSubmit(handle, plan({ full_name: "Jane Doe", email: "jane@example.test" }), missingResume, {
+      practiceMode: true,
+      screenshotPath: shotPath(),
+    });
+
+    expect(server.submissions).toEqual([]);
+    expect(outcome.kind).toBe("error");
   });
 
   describe("outcome signals", () => {

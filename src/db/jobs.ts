@@ -226,6 +226,25 @@ export class JobRepo {
   }
 
   /**
+   * True when another job with this dedup key has a form submit at this target that ended
+   * unconfirmed (status failed, payload outcome "unconfirmed"): it may well have gone through, so it
+   * blocks the form like a sent one. The job itself is left out; its one manual retry is decided
+   * by the form channel from its own rows.
+   */
+  unconfirmedFormElsewhere(dedupKey: string, target: string, excludeJobId: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
+         WHERE j.dedup_key = ? AND j.id != ? AND a.channel = 'form' AND lower(a.target) = lower(?)
+         AND a.status = 'failed'
+         AND CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json, '$.outcome') = 'unconfirmed' ELSE 0 END
+         LIMIT 1`,
+      )
+      .get(dedupKey, excludeJobId, target);
+    return row !== undefined;
+  }
+
+  /**
    * Counts real sends (not practice runs or failures) inside the local calendar day of `now`.
    * A row the user marked as done by hand ({ "markedByUser": true }) is not a send by the tool, so
    * it stays out of the daily cap; dedup (hasApplication, appliedElsewhere) still counts it.

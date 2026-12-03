@@ -207,6 +207,29 @@ describe("JobRepo", () => {
     expect(repo.appliedElsewhere("acme|dev", other.id, true, "email")).toBe(false);
   });
 
+  test("unconfirmedFormElsewhere sees a possibly sent form of another job with the same key and target", () => {
+    const { repo } = newRepo();
+    const first = newJob(repo, "first");
+    const second = newJob(repo, "second");
+    repo.update(first.id, { dedupKey: "acme|dev" });
+    repo.update(second.id, { dedupKey: "acme|dev" });
+    const rec = (status: "failed" | "sent", payloadJson: string, target = "https://acme.com/jobs/1", channel: "form" | "email" = "form") =>
+      repo.recordApplication({ jobId: first.id, channel, target, status, payloadJson, error: null });
+
+    rec("failed", JSON.stringify({ outcome: "error" }));
+    rec("failed", "not json at all");
+    rec("failed", JSON.stringify({ outcome: "unconfirmed" }), "hr@acme.com", "email");
+    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/jobs/1", second.id)).toBe(false);
+
+    rec("failed", JSON.stringify({ outcome: "unconfirmed" }));
+    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/jobs/1", second.id)).toBe(true);
+    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://ACME.com/jobs/1", second.id)).toBe(true);
+    // Its own job keeps the one manual retry; other targets and keys are not blocked.
+    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/jobs/1", first.id)).toBe(false);
+    expect(repo.unconfirmedFormElsewhere("acme|dev", "https://acme.com/jobs/2", second.id)).toBe(false);
+    expect(repo.unconfirmedFormElsewhere("acme|qa", "https://acme.com/jobs/1", second.id)).toBe(false);
+  });
+
   test("a job can be moved to the needs_user state and read back", () => {
     const { repo } = newRepo();
     const job = newJob(repo);

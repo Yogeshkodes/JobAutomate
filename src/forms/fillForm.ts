@@ -46,7 +46,8 @@ type Scope = Locator | Frame;
  * not a GET or HEAD (see `installWriteGuard`), so nothing the page does can send data.
  *
  * Never throws for page problems: they come back as an `error` outcome, or as `unconfirmed` once
- * the submit control has been clicked (the application may have gone through).
+ * the submit control, or in real mode a Next control, has been clicked (the application or its
+ * first step may have gone through).
  */
 export async function fillAndSubmit(
   handle: FormHandle,
@@ -55,7 +56,7 @@ export async function fillAndSubmit(
   opts: FillOptions,
 ): Promise<FormOutcome> {
   const page = handle.frame.page();
-  const state: RunState = { clicked: false };
+  const state: RunState = { clicked: false, nextClicked: false };
   let guard: WriteGuard | null = null;
   try {
     if (opts.practiceMode) guard = await installWriteGuard(page);
@@ -69,7 +70,7 @@ export async function fillAndSubmit(
       };
     }
 
-    const stopNote = await fillAllSteps(handle, plan, resumeFile, opts.practiceMode);
+    const stopNote = await fillAllSteps(handle, plan, resumeFile, opts.practiceMode, state);
     await takeScreenshot(page, opts.screenshotPath);
 
     if (opts.practiceMode) {
@@ -84,15 +85,20 @@ export async function fillAndSubmit(
         detail: `Practice mode: the form was filled and not submitted.${stopNote ? ` ${stopNote}` : ""}${blockedNote}`,
       };
     }
-    return await submitAndClassify(handle, opts, state);
+    const outcome = await submitAndClassify(handle, opts, state);
+    // An earlier step may already be on the site, so "nothing was sent" would be a lie.
+    if (outcome.kind === "error" && state.nextClicked) {
+      return { ...outcome, kind: "unconfirmed", detail: `${outcome.detail} ${AFTER_NEXT_NOTE}` };
+    }
+    return outcome;
   } catch (err) {
-    if (state.clicked) return unconfirmedAfterClick(page, opts.screenshotPath, err);
+    if (state.clicked || state.nextClicked) return unconfirmedAfterClick(page, opts.screenshotPath, err, state);
     const shotNote = await bestEffortScreenshot(page, opts.screenshotPath);
     if (err instanceof ReloadedAfterNext) {
       return {
         kind: "error",
         screenshotPath: opts.screenshotPath,
-        detail: `${opts.practiceMode ? err.practiceMessage : err.realMessage}${shotNote}`,
+        detail: `${err.practiceMessage}${shotNote}`,
       };
     }
     return {
@@ -108,34 +114,43 @@ export async function fillAndSubmit(
 type RunState = {
   /** True from the moment the real submit click may have gone out. */
   clicked: boolean;
+  /**
+   * True from the moment a real-mode Next click may have gone out. Many hiring sites store (or
+   * create the application from) a step when Next is clicked, so a failure after it is never
+   * "nothing was sent". Practice mode never sets it: its write guard blocks every step post.
+   */
+  nextClicked: boolean;
 };
+
+const AFTER_NEXT_NOTE =
+  "Next had already been clicked, so the first page may already have been sent. Check the site before trying again.";
 
 class ReloadedAfterNext extends Error {
   readonly practiceMessage =
     "The page reloaded after Next, which this tool cannot follow yet. Nothing was sent.";
-  readonly realMessage =
-    "The page reloaded after Next, so the first page may already have been sent. Check the site before trying again.";
   constructor() {
-    super("The page reloaded after Next.");
+    super("The page reloaded after Next, which this tool cannot follow yet");
   }
 }
 
-/** The submit click went out, so whatever fails now must not look like "nothing was sent". */
+/** A submit or real Next click went out, so whatever fails now must not look like "nothing was sent". */
 async function unconfirmedAfterClick(
   page: Page,
   screenshotPath: string,
   err: unknown,
+  state: RunState,
 ): Promise<FormOutcome> {
   const afterPath = afterScreenshotPath(screenshotPath);
   const saved = await takeScreenshot(page, afterPath).then(
     () => true,
     () => false,
   );
-  return {
-    kind: "unconfirmed",
-    screenshotPath: saved ? afterPath : screenshotPath,
-    detail: `The submit button was clicked, but then something went wrong (${describeError(err)}). The application may have gone through; check the site before trying again.`,
-  };
+  const detail = state.clicked
+    ? `The submit button was clicked, but then something went wrong (${describeError(err)}). The application may have gone through; check the site before trying again.`
+    : err instanceof ReloadedAfterNext
+      ? `${err.message}. ${AFTER_NEXT_NOTE}`
+      : `Something went wrong after Next (${describeError(err)}). ${AFTER_NEXT_NOTE}`;
+  return { kind: "unconfirmed", screenshotPath: saved ? afterPath : screenshotPath, detail };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -197,6 +212,7 @@ async function fillAllSteps(
   plan: FieldPlan,
   resumeFile: { path: string; filename: string },
   practiceMode: boolean,
+  state: RunState,
 ): Promise<string | null> {
   const done = new Set<string>();
 
@@ -215,11 +231,29 @@ async function fillAllSteps(
       }
       return null;
     }
-    await next.click({ timeout: ACTION_TIMEOUT_MS });
+    await clickNext(handle, next, practiceMode, state);
     await handle.frame.waitForTimeout(NEXT_SETTLE_MS);
     if ((await handle.form.count()) === 0) throw new ReloadedAfterNext();
   }
   return null;
+}
+
+/** Clicks Next. In real mode a click that may have gone out marks the run as past its first step. */
+async function clickNext(handle: FormHandle, next: Locator, practiceMode: boolean, state: RunState): Promise<void> {
+  if (practiceMode) {
+    await next.click({ timeout: ACTION_TIMEOUT_MS });
+    return;
+  }
+  const alreadyPast = state.nextClicked;
+  const urlsBefore = currentUrls(handle);
+  state.nextClicked = true;
+  try {
+    await next.click({ timeout: ACTION_TIMEOUT_MS });
+  } catch (err) {
+    // A click that failed before it went out (hidden, covered, detached) sent nothing.
+    if (!alreadyPast && !(await pageMoved(handle, urlsBefore))) state.nextClicked = false;
+    throw err;
+  }
 }
 
 async function fillVisibleFields(
