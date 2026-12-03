@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { factCheck } from "../../src/guard/factCheck.js";
+import { checkClaims, factCheck } from "../../src/guard/factCheck.js";
 import type { EmailDraft, Triage } from "../../src/ai/types.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 
@@ -214,5 +214,33 @@ describe("factCheck", () => {
   test("each unsupported item is reported once", () => {
     const r = factCheck({ ...draft, body: "18 and 18 and 18." }, profile, job);
     expect(r.unsupported.filter((u) => u === "18")).toHaveLength(1);
+  });
+});
+
+describe("checkClaims", () => {
+  test("passes text whose numbers, emails and links come from the profile or the post", () => {
+    const text = "I have 5 years of experience. Code: https://github.com/asharao. Mail hr@acme.com.";
+    expect(checkClaims(text, profile, job)).toEqual({ ok: true, unsupported: [] });
+  });
+
+  test("flags an invented number, email and link", () => {
+    const r = checkClaims("7 years, write me at x@evil.com or see evil.io/me", profile, job);
+    expect(r.ok).toBe(false);
+    expect(r.unsupported).toEqual(expect.arrayContaining(["7", "x@evil.com", "evil.io/me"]));
+  });
+
+  test("numbers come from the profile only, not from the post", () => {
+    expect(checkClaims("I have 3 years of experience", profile, job).unsupported).toEqual(["3"]);
+  });
+
+  test("digits in the role and company names are not claims, but do not excuse other numbers", () => {
+    const sde: Triage = { ...job, role: "SDE 2", company: "Web3 Labs" };
+    expect(checkClaims("Applying for SDE 2 at Web3 Labs", profile, sde)).toEqual({ ok: true, unsupported: [] });
+    expect(checkClaims("Applying for SDE 2 with 2 years of Kubernetes", profile, sde).unsupported).toEqual(["2"]);
+  });
+
+  test("factCheck still adds the factsUsed check on top of it", () => {
+    const r = factCheck({ ...draft, factsUsed: ["Led a team of ten"] }, profile, job);
+    expect(r).toEqual({ ok: false, unsupported: ["Led a team of ten"] });
   });
 });

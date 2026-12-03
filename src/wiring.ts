@@ -23,6 +23,8 @@ export const liveFactories: ServiceFactories = {
       triage: (input, profile) => createClaudeAi(client, getSettings()).triage(input, profile),
       writeEmail: (job, profile, resumeLabel) =>
         createClaudeAi(client, getSettings()).writeEmail(job, profile, resumeLabel),
+      answerFormFields: (fields, job, profile) =>
+        createClaudeAi(client, getSettings()).answerFormFields(fields, job, profile),
     };
   },
   makeSender: (secrets, fromName) => createGmailSender(secrets, fromName),
@@ -48,7 +50,7 @@ export function createServices(
   const stub = async (): Promise<never> => {
     throw new SetupRequiredError(SETUP_REQUIRED_MESSAGE);
   };
-  let ai: Ai = { triage: stub, writeEmail: stub };
+  let ai: Ai = { triage: stub, writeEmail: stub, answerFormFields: stub };
   let sender: EmailSender = { send: stub };
 
   const rebuild = (secrets: Secrets): void => {
@@ -61,6 +63,7 @@ export function createServices(
     ai: {
       triage: (input, profile) => ai.triage(input, profile),
       writeEmail: (job, profile, resumeLabel) => ai.writeEmail(job, profile, resumeLabel),
+      answerFormFields: (fields, job, profile) => ai.answerFormFields(fields, job, profile),
     },
     sender: { send: (mail) => sender.send(mail) },
     onSecretsChanged: rebuild,

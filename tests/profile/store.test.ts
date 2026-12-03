@@ -7,6 +7,7 @@ import type { Profile } from "../../src/profile/schema.js";
 import {
   addResume,
   loadProfile,
+  normaliseLabel,
   resumePath,
   saveAnswer,
   saveProfile,
@@ -95,5 +96,12 @@ describe("profile store", () => {
   test("saveAnswer stores under a normalised key", () => {
     expect(saveAnswer(p, "  Notice Period ", "30 days").answers["notice period"]).toBe("30 days");
     expect(loadProfile(p)?.answers["notice period"]).toBe("30 days");
+  });
+
+  test("normaliseLabel matches the key saveAnswer writes", () => {
+    expect(normaliseLabel("  Notice Period ")).toBe("notice period");
+    expect(Object.keys(saveAnswer(p, "  Notice Period ", "30 days").answers)).toContain(
+      normaliseLabel("  Notice Period "),
+    );
   });
 });

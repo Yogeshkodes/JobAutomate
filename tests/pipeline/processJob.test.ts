@@ -3,7 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { APIConnectionError, APIConnectionTimeoutError, APIError } from "@anthropic-ai/sdk";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { AiRefusalError, SetupRequiredError, type Ai, type EmailDraft, type Triage } from "../../src/ai/types.js";
+import {
+  AiRefusalError,
+  SetupRequiredError,
+  type Ai,
+  type EmailDraft,
+  type FormAnswers,
+  type Triage,
+} from "../../src/ai/types.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
@@ -59,6 +66,10 @@ class FakeAi implements Ai {
     this.writeCalls += 1;
     if (this.draftResult instanceof Error) throw this.draftResult;
     return this.draftResult;
+  }
+
+  async answerFormFields(): Promise<FormAnswers> {
+    throw new Error("answerFormFields is not used by the email pipeline");
   }
 }
 

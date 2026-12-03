@@ -41,11 +41,16 @@ export function resumePath(p: Paths, resumeId: string): string {
   return path.join(p.resumesDir, storedName(resume.id, resume.fileName));
 }
 
+/** The key a question or field label is saved and looked up under in `profile.answers`. */
+export function normaliseLabel(text: string): string {
+  return text.trim().toLowerCase();
+}
+
 export function saveAnswer(p: Paths, question: string, answer: string): Profile {
   const profile = loadProfile(p) ?? emptyProfile();
   const updated: Profile = {
     ...profile,
-    answers: { ...profile.answers, [question.trim().toLowerCase()]: answer },
+    answers: { ...profile.answers, [normaliseLabel(question)]: answer },
   };
   saveProfile(p, updated);
   return updated;

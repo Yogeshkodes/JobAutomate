@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { SetupRequiredError, type Ai, type EmailDraft, type Triage } from "../../src/ai/types.js";
+import { SetupRequiredError, type Ai, type EmailDraft, type FormAnswers, type Triage } from "../../src/ai/types.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
@@ -48,6 +48,10 @@ class FakeAi implements Ai {
 
   async writeEmail(): Promise<EmailDraft> {
     return this.draftResult;
+  }
+
+  async answerFormFields(): Promise<FormAnswers> {
+    return { answers: [] };
   }
 }
 
@@ -687,6 +691,9 @@ describe("failed jobs", () => {
       writeEmail: async () => {
         throw new TypeError("outage");
       },
+      answerFormFields: async () => {
+        throw new TypeError("outage");
+      },
     };
     const file = new File([new Uint8Array([1, 2, 3])], "post.png", { type: "image/png" });
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -711,6 +718,9 @@ describe("failed jobs", () => {
         throw new SetupRequiredError();
       },
       writeEmail: async () => {
+        throw new SetupRequiredError();
+      },
+      answerFormFields: async () => {
         throw new SetupRequiredError();
       },
     };

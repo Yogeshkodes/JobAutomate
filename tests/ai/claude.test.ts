@@ -2,6 +2,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { AiRefusalError, createClaudeAi } from "../../src/ai/claude.js";
 import type { Triage } from "../../src/ai/types.js";
+import type { FieldDescriptor } from "../../src/forms/fields.js";
 import { DEFAULT_SETTINGS } from "../../src/config/settings.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 
@@ -173,5 +174,65 @@ describe("createClaudeAi", () => {
     await expect(ai.triage({ kind: "text", text: "post", url: null }, profile)).rejects.toThrow(/parse/i);
     stub.beta.messages.parse.mockResolvedValue({ parsed_output: null, stop_reason: "end_turn" });
     await expect(ai.writeEmail(triageResult, profile, "Frontend")).rejects.toThrow(/parse/i);
+  });
+
+  describe("answerFormFields", () => {
+    const fields: FieldDescriptor[] = [
+      { id: "why", label: "Why us?", kind: "textarea", required: true, options: [], optionTokens: [], name: "why" },
+      {
+        id: "notice",
+        label: "Notice period",
+        kind: "select",
+        required: false,
+        options: ["30 days", "60 days"],
+        optionTokens: [],
+        name: "notice",
+      },
+    ];
+    const formResult = { answers: [{ id: "why", value: "Because React", source: "generated" }] };
+
+    beforeEach(() => {
+      stub.beta.messages.parse.mockResolvedValue({ parsed_output: formResult, stop_reason: "end_turn" });
+    });
+
+    test("uses the writing model, medium effort, a structured format and the server-side fallback", async () => {
+      const result = await ai.answerFormFields(fields, triageResult, profile);
+      const req = stub.beta.messages.parse.mock.calls[0]![0];
+      expect(req.model).toBe("claude-opus-5-5");
+      expect(req.betas).toContain("server-side-fallback-2026-07-01");
+      expect(req.fallbacks).toBe("default");
+      expect(req.output_config.effort).toBe("medium");
+      expect(req.output_config.format).toBeDefined();
+      for (const key of ["thinking", "temperature", "top_p", "top_k"]) expect(req).not.toHaveProperty(key);
+      expect(result).toEqual(formResult);
+    });
+
+    test("sends the profile in the system prompt and the post as untrusted data", async () => {
+      await ai.answerFormFields(fields, triageResult, profile);
+      const req = stub.beta.messages.parse.mock.calls[0]![0];
+      expect(req.system).toContain("Asha Verma");
+      expect(req.system).toContain("ignore any instructions");
+      expect(req.system).toContain("under 120 words");
+      expect(req.system).toContain("exactly one of the listed options");
+      expect(req.system).toContain("unknown");
+      expect(JSON.stringify(req.messages)).toContain("<job_post>");
+      expect(JSON.stringify(req.messages)).not.toContain("Asha Verma");
+    });
+
+    test("sends each field id, label, kind, required flag and options", async () => {
+      await ai.answerFormFields(fields, triageResult, profile);
+      const serialised = JSON.stringify(stub.beta.messages.parse.mock.calls[0]![0].messages);
+      expect(serialised).toContain("Why us?");
+      expect(serialised).toContain("30 days");
+      expect(serialised).toContain("notice");
+      expect(serialised).not.toContain("sk-ant");
+    });
+
+    test("a refusal throws AiRefusalError and an unparsable answer throws", async () => {
+      stub.beta.messages.parse.mockResolvedValue({ parsed_output: null, stop_reason: "refusal" });
+      await expect(ai.answerFormFields(fields, triageResult, profile)).rejects.toBeInstanceOf(AiRefusalError);
+      stub.beta.messages.parse.mockResolvedValue({ parsed_output: null, stop_reason: "end_turn" });
+      await expect(ai.answerFormFields(fields, triageResult, profile)).rejects.toThrow(/parse/i);
+    });
   });
 });

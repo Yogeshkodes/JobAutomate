@@ -153,10 +153,13 @@ function maskNames(text: string, names: string[]): string {
   return masked;
 }
 
-export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): FactCheckResult {
-  // Claims about the candidate (numbers, factsUsed) must come from the profile alone: a post
-  // that asks for "5+ years of React" states a requirement, not evidence the candidate has it.
-  // Emails and links may also come from the post, e.g. replying to the address it published.
+/**
+ * The number, email and link part of the fact check, for any text written about the candidate
+ * (an email, a form answer). Numbers must come from the profile alone: a post that asks for
+ * "5+ years of React" states a requirement, not evidence the candidate has it. Emails and links
+ * may also come from the post, e.g. replying to the address it published.
+ */
+export function checkClaims(text: string, profile: Profile, job: Triage): FactCheckResult {
   const profileText = normalise(profileFacts(profile));
   const profileNumbers = new Set((profileText.match(NUMBER_RE) ?? []).map(normaliseNumber));
   const contactCorpus = normalise(`${profileFacts(profile)} ${job.postText}`);
@@ -164,27 +167,36 @@ export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): Fac
   const corpusUrls = new Set(extractUrls(contactCorpus).map((u) => u.key));
   const unsupported = new Set<string>();
 
-  for (const fact of draft.factsUsed) {
-    if (!profileText.includes(normalise(fact))) unsupported.add(fact);
-  }
-
-  // The email must name the role and company ("SDE 2", "Web3 Labs"), so their digits are not
+  // The text must name the role and company ("SDE 2", "Web3 Labs"), so their digits are not
   // claims. They are blanked out where they appear, rather than whitelisted, so "SDE 2" in the
   // role cannot make an unrelated "2 years of Kubernetes" look supported.
-  const claimsText = maskNames(`${draft.subject} ${draft.body}`, [job.role, job.company]);
+  const claimsText = maskNames(text, [job.role, job.company]);
   for (const token of claimsText.match(NUMBER_RE) ?? []) {
     if (!profileNumbers.has(normaliseNumber(token))) unsupported.add(normaliseNumber(token));
   }
 
   // Whole-address / whole-link matching: "hr@acme.com" must not pass because the
   // corpus contains "xhr@acme.com", nor "github.com/asha" because of "github.com/asharao".
-  const text = `${draft.subject}\n${draft.body}`.toLowerCase();
-  for (const email of text.match(EMAIL_RE) ?? []) {
+  const lower = text.toLowerCase();
+  for (const email of lower.match(EMAIL_RE) ?? []) {
     if (!corpusEmails.has(email)) unsupported.add(email);
   }
-  for (const url of extractUrls(text)) {
+  for (const url of extractUrls(lower)) {
     if (!corpusUrls.has(url.key)) unsupported.add(url.asWritten);
   }
+
+  return { ok: unsupported.size === 0, unsupported: [...unsupported] };
+}
+
+export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): FactCheckResult {
+  const profileText = normalise(profileFacts(profile));
+  const unsupported = new Set<string>();
+
+  for (const fact of draft.factsUsed) {
+    if (!profileText.includes(normalise(fact))) unsupported.add(fact);
+  }
+  const claims = checkClaims(`${draft.subject}\n${draft.body}`, profile, job);
+  for (const item of claims.unsupported) unsupported.add(item);
 
   return { ok: unsupported.size === 0, unsupported: [...unsupported] };
 }

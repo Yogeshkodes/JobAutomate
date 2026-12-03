@@ -32,6 +32,7 @@ function fakeFactories() {
   const ai: Ai = {
     triage: vi.fn<Ai["triage"]>().mockRejectedValue(new Error("fake triage")),
     writeEmail: vi.fn<Ai["writeEmail"]>().mockRejectedValue(new Error("fake write")),
+    answerFormFields: vi.fn<Ai["answerFormFields"]>().mockRejectedValue(new Error("fake form")),
   };
   const sender: EmailSender = { send: vi.fn<EmailSender["send"]>().mockResolvedValue({ messageId: "<id>" }) };
   const factories: ServiceFactories = {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { FieldDescriptor } from "../forms/fields.js";
 import type { JobInput } from "../intake/intake.js";
 import type { Profile } from "../profile/schema.js";
 
@@ -28,9 +29,24 @@ export const EmailDraftSchema = z.object({
 });
 export type EmailDraft = z.infer<typeof EmailDraftSchema>;
 
+export const FormAnswersSchema = z.object({
+  answers: z.array(
+    z.object({
+      // The id of a field exactly as listed in the request.
+      id: z.string(),
+      // Empty when source is "unknown". For a select or radio, one of the listed options verbatim.
+      value: z.string(),
+      source: z.enum(["profile", "answer", "generated", "unknown"]),
+    }),
+  ),
+});
+export type FormAnswers = z.infer<typeof FormAnswersSchema>;
+
 export interface Ai {
   triage(input: JobInput, profile: Profile): Promise<Triage>;
   writeEmail(job: Triage, profile: Profile, resumeLabel: string): Promise<EmailDraft>;
+  /** Answers the fields of an application form from the profile; "unknown" where it cannot. */
+  answerFormFields(fields: FieldDescriptor[], job: Triage, profile: Profile): Promise<FormAnswers>;
 }
 
 export class AiRefusalError extends Error {
