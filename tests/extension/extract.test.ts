@@ -82,3 +82,12 @@ describe("extractPage", () => {
     expect(out).toEqual({ url: "", title: "", text: "" });
   });
 });
+
+describe("extractPage url cap", () => {
+  it("drops a url longer than the server accepts instead of failing the send", async () => {
+    const { extractPage, MAX_URL } = await import("../../extension/lib/extract.js");
+    const long = `https://example.com/job?${"a".repeat(MAX_URL)}`;
+    expect(extractPage({ bodyText: "post", url: long }).url).toBe("");
+    expect(extractPage({ bodyText: "post", url: "https://example.com/job" }).url).toBe("https://example.com/job");
+  });
+});

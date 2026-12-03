@@ -4,6 +4,7 @@
 export const MAX_TEXT = 50_000;
 /** Longest page title the server accepts. */
 export const MAX_TITLE = 500;
+export const MAX_URL = 2000;
 
 /**
  * Collapse runs of blanks to one space, trim every line, and allow at most one blank line in a row.
@@ -60,7 +61,9 @@ export function extractPage({ selection, bodyText, title, url } = {}) {
   const body = cap(collapseWhitespace(bodyText), MAX_TEXT);
   /** @type {IntakePayload} */
   const payload = {
-    url: typeof url === "string" ? url.trim() : "",
+    // The server rejects URLs over 2,000 characters; a longer one (tracking parameters) is dropped
+    // rather than failing the whole send, since the page text is what matters.
+    url: typeof url === "string" && url.trim().length <= MAX_URL ? url.trim() : "",
     title: cap(collapseWhitespace(title).replace(/\s+/g, " "), MAX_TITLE),
     text: body || selected,
   };
