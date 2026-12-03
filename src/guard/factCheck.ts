@@ -163,11 +163,11 @@ export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): Fac
 
   // Whole-address / whole-link matching: "hr@acme.com" must not pass because the
   // corpus contains "xhr@acme.com", nor "github.com/asha" because of "github.com/asharao".
-  const body = draft.body.toLowerCase();
-  for (const email of body.match(EMAIL_RE) ?? []) {
+  const text = `${draft.subject}\n${draft.body}`.toLowerCase();
+  for (const email of text.match(EMAIL_RE) ?? []) {
     if (!corpusEmails.has(email)) unsupported.add(email);
   }
-  for (const url of extractUrls(body)) {
+  for (const url of extractUrls(text)) {
     if (!corpusUrls.has(url.key)) unsupported.add(url.asWritten);
   }
 

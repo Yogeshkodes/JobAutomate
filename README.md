@@ -73,9 +73,20 @@ If you cannot find the option, Google lists these causes: 2-Step Verification is
 
 Official page: [Sign in with app passwords](https://support.google.com/accounts/answer/185833).
 
+## Adding a job
+
+Paste the post text, a link to a public job page, or upload a screenshot.
+
+- Links that redirect are not followed. If a link only bounces to another page, paste the text instead. LinkedIn links are never opened.
+- Pasted text over 50,000 characters is refused. Paste only the job description. Text read from a link is cut at 50,000 characters.
+- For a screenshot, the tool reads the email address from the image. Before the first real send it shows the address and asks you to confirm it matches the screenshot. Practice mode skips this question.
+- If the email mentions a number, link or fact that is not in your profile, the job waits and shows the sentence it came from. Answer **yes** to confirm the claim is true, or type what is true instead.
+
 ## Turn practice mode off
 
 On the setup page, untick **Practice mode** and save. From then on, jobs that pass every check are really sent. The jobs page shows a banner while practice mode is on.
+
+Jobs you practised stay recorded as practised. With practice mode off, open such a job and click **Send for real** to send it through the normal checks (daily cap, fact check, duplicates).
 
 ## Where your data lives
 

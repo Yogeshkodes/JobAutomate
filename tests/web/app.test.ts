@@ -442,6 +442,58 @@ describe("jobs", () => {
   });
 });
 
+describe("security headers", () => {
+  const EXPECTED: Record<string, string> = {
+    "content-security-policy":
+      "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+  };
+
+  test("every page carries the CSP, framing, sniffing and referrer headers", async () => {
+    const { app } = setup();
+    await post(app, "/jobs", { text: POST });
+    for (const url of ["/jobs", "/setup", "/jobs/1", "/jobs/999"]) {
+      const res = await req(app, url);
+      for (const [name, value] of Object.entries(EXPECTED)) {
+        expect(res.headers.get(name), `${url} ${name}`).toBe(value);
+      }
+    }
+  });
+
+  test("redirects and rejected requests carry them as well", async () => {
+    const { app } = setup();
+    const redirect = await post(app, "/jobs", { text: POST });
+    const wrongHost = await req(app, "/jobs", {}, "evil.example");
+    expect(wrongHost.status).toBe(403);
+    for (const res of [redirect, wrongHost]) {
+      for (const [name, value] of Object.entries(EXPECTED)) expect(res.headers.get(name)).toBe(value);
+    }
+  });
+
+  test("hostile text from the post and the AI is escaped on the job page", async () => {
+    const { app, ai } = setup();
+    const evil = `<script>alert(1)</script><img src=x onerror=alert(2)>`;
+    ai.triageResult = baseTriage({
+      company: evil,
+      role: evil,
+      fitReason: evil,
+      requirements: [evil],
+      contactEmails: ["hr@acme.com"],
+      applyUrls: ["javascript:alert(3)"],
+    });
+    ai.draftResult = { subject: evil, body: evil, factsUsed: [], unknownQuestion: null };
+    const created = await post(app, "/jobs", { text: `${POST} ${evil}` });
+    const html = await (await req(app, created.headers.get("location") ?? "")).text();
+
+    expect(html).not.toContain("<script>alert(1)");
+    expect(html).not.toContain("<img src=x");
+    expect(html).not.toContain('href="javascript:');
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+  });
+});
+
 describe("needs input", () => {
   test("POST /jobs/:id/answer resumes a needs_input job", async () => {
     const { app, ai, repo, paths } = setup();

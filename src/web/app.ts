@@ -37,6 +37,14 @@ const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingm
 // Some browsers send no type, or a generic one, for a file they do not recognise; the extension still has to match.
 const UNKNOWN_MIMES = new Set(["", "application/octet-stream"]);
 
+const SECURITY_HEADERS: Record<string, string> = {
+  "Content-Security-Policy":
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+};
+
 const LINKEDIN_MESSAGE =
   "LinkedIn links can't be opened by the tool. Paste the post text or upload a screenshot.";
 
@@ -81,6 +89,13 @@ export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
   const allowedHosts = new Set(deps.allowedHosts.map((h) => h.toLowerCase()));
   const allowedOrigins = new Set(deps.allowedHosts.map((h) => `http://${h.toLowerCase()}`));
+
+  // The pages only need inline CSS and same-origin forms. Denying everything else, and refusing to be
+  // framed, stops a hostile page from embedding /jobs/N and tricking a click on Retry or Delete.
+  app.use("*", async (c, next) => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.header(name, value);
+    await next();
+  });
 
   // DNS-rebinding guard: a page on another site can point its own name at 127.0.0.1, but cannot fake this header.
   app.use("*", async (c, next) => {

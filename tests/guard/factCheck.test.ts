@@ -174,6 +174,21 @@ describe("factCheck", () => {
     expect(r.unsupported).toContain("99");
   });
 
+  test("scans the subject for emails and links too", () => {
+    const r = factCheck(
+      { ...draft, subject: "Application - write to asha.rao@gmail.com or see asha.dev/work" },
+      profile,
+      job,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.unsupported).toEqual(expect.arrayContaining(["asha.rao@gmail.com", "asha.dev/work"]));
+  });
+
+  test("a subject with the post's email or a profile link is fine", () => {
+    const r = factCheck({ ...draft, subject: "Application to hr@acme.com, code at github.com/asharao" }, profile, job);
+    expect(r).toEqual({ ok: true, unsupported: [] });
+  });
+
   test("factsUsed matching ignores case and extra whitespace", () => {
     const r = factCheck({ ...draft, factsUsed: ["BACKEND   engineer with 5 years"] }, profile, job);
     expect(r).toEqual({ ok: true, unsupported: [] });
