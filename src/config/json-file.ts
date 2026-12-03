@@ -34,13 +34,18 @@ export function invalidFields(error: { issues: { path: PropertyKey[] }[] }): str
   return [...new Set(fields)].join(", ");
 }
 
+// Written to a temp file first and renamed over the target, so a crash mid-write never leaves a
+// truncated profile, settings, secrets or vault file (losing the vault would lose every site login).
 export function writeJsonFile(file: string, data: unknown, mode?: number): void {
   const body = `${JSON.stringify(data, null, 2)}\n`;
-  if (mode === undefined) {
-    fs.writeFileSync(file, body, "utf8");
-    return;
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, body, mode === undefined ? "utf8" : { encoding: "utf8", mode });
+    // `mode` only applies when a file is created; set it explicitly in case the temp file existed.
+    if (mode !== undefined) fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
   }
-  fs.writeFileSync(file, body, { encoding: "utf8", mode });
-  // `mode` only applies when the file is created, so tighten an existing file too.
-  fs.chmodSync(file, mode);
 }
