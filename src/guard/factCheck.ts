@@ -8,6 +8,11 @@ const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/gi;
 const URL_RE =
   /https?:\/\/[^\s<>"']+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:[/?#][^\s<>"']*)?/gi;
 
+/** Stable start of the question parked when a draft fails the fact check. */
+export const FACT_CHECK_QUESTION_PREFIX = "Please confirm these claims from the draft email:";
+/** Stored answer text for a claim the user confirmed; its values then count as profile facts. */
+export const CONFIRMED_ANSWER_PREFIX = "Confirmed: ";
+
 function normalise(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
@@ -51,14 +56,63 @@ function profileFacts(profile: Profile): string {
     if (typeof value === "string" || typeof value === "number") values.push(String(value));
     else if (Array.isArray(value)) value.forEach(walk);
     else if (value && typeof value === "object") {
-      // Only values are facts. Keys are field names or the user's saved questions, e.g. the
-      // answer key "please confirm: 7" must not make "7" look confirmed when the answer was "no".
+      // Only values are facts. Keys are field names or the user's saved questions.
       for (const inner of Object.values(value)) walk(inner);
     }
   };
-  const { resumes: _resumes, ...facts } = profile;
+  const { resumes: _resumes, answers, ...facts } = profile;
   walk(facts);
+  for (const [question, answer] of Object.entries(answers)) {
+    // An answer to a fact-check question only counts as a fact when the user confirmed the claim.
+    // "No, 3 years, not 7" mentions 7 but rejects it, so its digits must not make 7 look supported.
+    const rejectedClaim =
+      question.startsWith(FACT_CHECK_QUESTION_PREFIX.toLowerCase()) && !answer.startsWith(CONFIRMED_ANSWER_PREFIX);
+    if (!rejectedClaim) walk(answer);
+  }
   return values.join(" | ");
+}
+
+const MAX_QUESTION_CHARS = 1000;
+const MAX_SENTENCE_CHARS = 120;
+
+function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function sentencesOf(text: string): string[] {
+  return text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+}
+
+function mentions(sentence: string, item: string): boolean {
+  if (/^\d+(?:\.\d+)*$/.test(item)) {
+    return (sentence.match(NUMBER_RE) ?? []).some((token) => normaliseNumber(token) === item);
+  }
+  return normalise(sentence).includes(normalise(item));
+}
+
+/**
+ * The question shown when a draft fails the fact check: for each unsupported item, the draft
+ * sentence that contains it, so the user can tell what they are confirming. Plain text, <= 1000 chars.
+ */
+export function describeUnsupported(draft: EmailDraft, unsupported: string[]): string {
+  const sentences = sentencesOf(`${draft.subject}\n${draft.body}`);
+  const lines = unsupported.map((item) => {
+    const found = sentences.find((s) => mentions(s, item));
+    return { item, sentence: found === undefined || found === item ? null : clip(found, MAX_SENTENCE_CHARS) };
+  });
+  const render = (l: (typeof lines)[number]): string =>
+    l.sentence === null ? `- "${l.item}"` : `- "${l.sentence}" (${l.item})`;
+  const build = (): string => [FACT_CHECK_QUESTION_PREFIX, ...lines.map(render)].join("\n");
+
+  // Over the cap: drop the sentence context from the last lines first, then cut as a last resort.
+  for (let i = lines.length - 1; i >= 0 && build().length > MAX_QUESTION_CHARS; i--) {
+    const line = lines[i];
+    if (line) line.sentence = null;
+  }
+  return clip(build(), MAX_QUESTION_CHARS);
 }
 
 function canonicalUrl(raw: string): string {

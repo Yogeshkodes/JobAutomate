@@ -28,6 +28,10 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX idx_applications_job_id ON applications(job_id);
   `,
+  `
+  ALTER TABLE jobs ADD COLUMN pending_data TEXT;
+  ALTER TABLE jobs ADD COLUMN fact_check_rounds INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 /** Opens (or creates) the database and applies any migrations that have not run yet. */

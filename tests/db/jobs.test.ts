@@ -54,6 +54,17 @@ describe("JobRepo", () => {
     expect(() => repo.update(12345, { state: "dropped" })).toThrow();
   });
 
+  test("a new job has no pending data and zero fact-check rounds, both can be patched", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    expect(job.pendingData).toBeNull();
+    expect(job.factCheckRounds).toBe(0);
+    const updated = repo.update(job.id, { pendingData: '{"kind":"fact_check"}', factCheckRounds: 2 });
+    expect(updated.pendingData).toBe('{"kind":"fact_check"}');
+    expect(updated.factCheckRounds).toBe(2);
+    expect(repo.update(job.id, { pendingData: null }).pendingData).toBeNull();
+  });
+
   test("findByDedupKey finds an earlier job but not the job itself", () => {
     const { repo } = newRepo();
     const key = makeDedupKey("Acme", "React Dev");
@@ -140,7 +151,7 @@ describe("openDb", () => {
       const repo2 = new JobRepo(db2);
       expect(repo2.get(job.id)?.sourceUrl).toBe("https://e.com/j");
       const versions = db2.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
-      expect(versions.n).toBe(1);
+      expect(versions.n).toBe(2);
       db2.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

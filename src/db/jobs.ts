@@ -12,6 +12,10 @@ export type JobRow = {
   reason: string | null;
   triageJson: string | null;
   pendingQuestion: string | null;
+  /** Machine-readable details of the pending question (JSON, see pipeline/processJob.ts); null otherwise. */
+  pendingData: string | null;
+  /** How many times this job's draft email failed the fact check. Never reset. */
+  factCheckRounds: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -27,13 +31,17 @@ export type ApplicationRow = {
   createdAt: string;
 };
 
-type JobPatch = Partial<Pick<JobRow, "state" | "reason" | "triageJson" | "pendingQuestion" | "dedupKey">>;
+type JobPatch = Partial<
+  Pick<JobRow, "state" | "reason" | "triageJson" | "pendingQuestion" | "pendingData" | "factCheckRounds" | "dedupKey">
+>;
 
 const PATCH_COLUMNS: Record<keyof JobPatch, string> = {
   state: "state",
   reason: "reason",
   triageJson: "triage_json",
   pendingQuestion: "pending_question",
+  pendingData: "pending_data",
+  factCheckRounds: "fact_check_rounds",
   dedupKey: "dedup_key",
 };
 
@@ -73,6 +81,8 @@ function toJob(r: Raw): JobRow {
     reason: r["reason"] as string | null,
     triageJson: r["triage_json"] as string | null,
     pendingQuestion: r["pending_question"] as string | null,
+    pendingData: r["pending_data"] as string | null,
+    factCheckRounds: r["fact_check_rounds"] as number,
     createdAt: r["created_at"] as string,
     updatedAt: r["updated_at"] as string,
   };
@@ -120,7 +130,7 @@ export class JobRepo {
 
   update(id: number, patch: JobPatch): JobRow {
     const sets: string[] = [];
-    const values: (string | null)[] = [];
+    const values: (string | number | null)[] = [];
     for (const key of Object.keys(PATCH_COLUMNS) as (keyof JobPatch)[]) {
       const value = patch[key];
       if (value !== undefined) {

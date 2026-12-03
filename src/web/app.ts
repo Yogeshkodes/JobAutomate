@@ -10,8 +10,10 @@ import { IntakeError, normaliseIntake, type FetchFn, type JobInput } from "../in
 import {
   NO_RESUME_QUESTION,
   answerQuestion,
+  pendingKindOf,
   processJob,
   retryJob,
+  retryKind,
   type PipelineDeps,
 } from "../pipeline/processJob.js";
 import { addResume, loadProfile, resumePath, saveProfile } from "../profile/store.js";
@@ -147,6 +149,8 @@ export function createApp(deps: AppDeps): Hono {
         triage: readTriage(job),
         applications: deps.repo.applicationsFor(job.id),
         noResumeQuestion: NO_RESUME_QUESTION,
+        pendingKind: pendingKindOf(job),
+        canRetry: retryKind(job) !== null,
         ...(opts.error !== undefined ? { error: opts.error } : {}),
       }),
       opts.status ?? 200,
@@ -268,8 +272,7 @@ export function createApp(deps: AppDeps): Hono {
     const id = parseId(c.req.param("id"));
     const job = id === null ? null : deps.repo.get(id);
     if (!job) return c.text("Job not found.", 404);
-    const retryable = job.state === "failed" || (job.state === "ready" && job.reason === "daily_cap");
-    if (!retryable) return jobPage(c, job, { error: "This job cannot be retried.", status: 400 });
+    if (retryKind(job) === null) return jobPage(c, job, { error: "This job cannot be retried.", status: 400 });
     await retryJob(job.id, deps);
     return c.redirect(`/jobs/${job.id}`);
   });

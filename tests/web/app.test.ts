@@ -454,6 +454,47 @@ describe("needs input", () => {
     expect(loadProfile(paths)?.answers["what is your notice period?"]).toBe("30 days");
   });
 
+  test("a fact-check question shows the draft sentence (escaped) and a yes answer confirms the claim", async () => {
+    const { app, ai, repo, paths } = setup();
+    ai.draftResult = {
+      subject: "Hello",
+      body: "I have 7 <b>years</b> of React experience.",
+      factsUsed: [],
+      unknownQuestion: null,
+    };
+    const created = await post(app, "/jobs", { text: POST });
+    const location = created.headers.get("location") ?? "";
+    const id = Number(location.split("/").pop());
+    expect(repo.get(id)?.state).toBe("needs_input");
+
+    const page = await (await req(app, location)).text();
+    expect(page).toContain("Please confirm these claims from the draft email:");
+    expect(page).toContain("&quot;I have 7 &lt;b&gt;years&lt;/b&gt; of React experience.&quot; (7)");
+    expect(page).not.toContain("<b>years</b>");
+    expect(page).toContain('class="question"');
+    expect(page).toContain("Type yes");
+
+    const res = await post(app, `/jobs/${id}/answer`, { answer: "yes" });
+    expect(res.status).toBe(302);
+    expect(repo.get(id)?.state).toBe("practiced");
+    expect(Object.values(loadProfile(paths)?.answers ?? {})).toEqual(["Confirmed: 7"]);
+  });
+
+  test("a job that failed the fact check three times shows its reason and no retry button", async () => {
+    const { app, ai, repo } = setup();
+    ai.draftResult = { subject: "Hello", body: "I have 7 years of React.", factsUsed: [], unknownQuestion: null };
+    const created = await post(app, "/jobs", { text: POST });
+    const location = created.headers.get("location") ?? "";
+    const id = Number(location.split("/").pop());
+    await post(app, `/jobs/${id}/answer`, { answer: "no" });
+    await post(app, `/jobs/${id}/answer`, { answer: "no" });
+    expect(repo.get(id)).toMatchObject({ state: "failed", reason: "fact_check_unresolved" });
+
+    const page = await (await req(app, location)).text();
+    expect(page).toContain("fact_check_unresolved");
+    expect(page).not.toContain(`/jobs/${id}/retry`);
+  });
+
   test("a missing-resume question shows a /setup link and Retry instead of an answer form", async () => {
     const { app, ai, repo, paths } = setup({ resume: false });
     expect(ai).toBeDefined();

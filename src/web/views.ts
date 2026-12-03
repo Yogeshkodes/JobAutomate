@@ -33,6 +33,7 @@ pre{white-space:pre-wrap;background:#f6f6f6;padding:.6rem;border:1px solid #ddd}
 .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.5rem;margin-bottom:.5rem}
 .hint{color:#555;font-size:.9em}
 .state{font-weight:700}
+.question{white-space:pre-wrap}
 `;
 
 export function layout(title: string, body: string): string {
@@ -243,6 +244,9 @@ export function renderJob(view: {
   triage: Triage | null;
   applications: ApplicationRow[];
   noResumeQuestion: string;
+  /** Set when the job is parked on a yes/no confirmation instead of a free-text question. */
+  pendingKind: "fact_check" | null;
+  canRetry: boolean;
   error?: string;
 }): string {
   const { job, triage } = view;
@@ -266,12 +270,16 @@ export function renderJob(view: {
 <p><a href="/setup">Upload a resume on the Setup page</a>, then retry.</p>
 <form method="post" action="/jobs/${id}/answer"><button type="submit">Retry</button></form></div>`
         : `<div class="warn"><strong>The tool needs an answer:</strong>
-<p>${e(job.pendingQuestion)}</p>
+<p class="question">${e(job.pendingQuestion)}</p>
 <form method="post" action="/jobs/${id}/answer">
-<label for="answer">Your answer (saved to your profile for next time)</label>
+<label for="answer">${
+            view.pendingKind === "fact_check"
+              ? "Type yes if these claims are true. Anything else rejects them: say what is true instead, for example: no, 3 years"
+              : "Your answer (saved to your profile for next time)"
+          }</label>
 <input type="text" id="answer" name="answer" required>
 <p><button type="submit">Save answer and continue</button></p></form></div>`;
-  } else if (job.state === "failed" || (job.state === "ready" && job.reason === "daily_cap")) {
+  } else if (view.canRetry) {
     action = `<form method="post" action="/jobs/${id}/retry"><button type="submit">Retry</button></form>`;
   }
 

@@ -10,6 +10,7 @@ import { openDb } from "../../src/db/db.js";
 import { JobRepo } from "../../src/db/jobs.js";
 import type { JobInput } from "../../src/intake/intake.js";
 import {
+  FACT_CHECK_QUESTION_PREFIX,
   NO_RESUME_QUESTION,
   answerQuestion,
   processJob,
@@ -322,9 +323,117 @@ describe("processJob", () => {
     const job = await t.submit();
 
     expect(job.state).toBe("needs_input");
-    expect(job.pendingQuestion).toBe("Please confirm: 7");
+    expect(job.pendingQuestion).toBe(
+      `${FACT_CHECK_QUESTION_PREFIX}\n- "I have 7 years of React experience." (7)`,
+    );
+    expect(FACT_CHECK_QUESTION_PREFIX).toBe("Please confirm these claims from the draft email:");
     expect(t.sender.sent).toHaveLength(0);
     expect(t.repo.applicationsFor(job.id)).toHaveLength(0);
+  });
+
+  test("the fact-check question shows the sentence around each flagged item and stays under 1000 characters", async () => {
+    const t = setup();
+    const long = `I ${"really ".repeat(300)}know 9 things.`;
+    t.ai.draftResult = {
+      subject: "Application",
+      body: `Hello.\nI led 12 engineers at Globex. Also see asha.rao@gmail.com.\n${long}`,
+      factsUsed: ["Won an award"],
+      unknownQuestion: null,
+    };
+    const job = await t.submit();
+
+    const question = job.pendingQuestion ?? "";
+    expect(question.startsWith(FACT_CHECK_QUESTION_PREFIX)).toBe(true);
+    expect(question).toContain('- "I led 12 engineers at Globex." (12)');
+    expect(question).toContain('(asha.rao@gmail.com)');
+    expect(question).toContain('- "Won an award"');
+    expect(question.length).toBeLessThanOrEqual(1000);
+  });
+
+  test("with many flagged items the question drops sentence context to stay within 1000 characters", async () => {
+    const t = setup();
+    const body = Array.from({ length: 60 }, (_, i) => `I won award number ${100 + i} last year.`).join(" ");
+    t.ai.draftResult = { subject: "Application", body, factsUsed: [], unknownQuestion: null };
+    const job = await t.submit();
+
+    expect(job.state).toBe("needs_input");
+    expect((job.pendingQuestion ?? "").length).toBeLessThanOrEqual(1000);
+    expect(job.pendingQuestion).toContain('- "I won award number 100 last year." (100)');
+  });
+
+  test("answering yes to a fact-check question confirms the claim as a profile fact and sends", async () => {
+    const t = setup();
+    t.ai.draftResult = {
+      subject: "Application",
+      body: "I have 7 years of React experience.",
+      factsUsed: [],
+      unknownQuestion: null,
+    };
+    const job = await t.submit();
+    const after = await answerQuestion(job.id, " Yes ", t.deps);
+
+    expect(after.state).toBe("sent");
+    expect(after.pendingQuestion).toBeNull();
+    expect(t.sender.sent).toHaveLength(1);
+    expect(Object.values(loadProfile(t.paths)?.answers ?? {})).toEqual(["Confirmed: 7"]);
+  });
+
+  test("affirmative words are recognised, other words are not", async () => {
+    for (const [word, expected] of [
+      ["y", "sent"],
+      ["haan", "sent"],
+      ["Correct, that is right", "sent"],
+      ["yo", "needs_input"],
+      ["yesterday", "needs_input"],
+      ["no", "needs_input"],
+    ] as const) {
+      const t = setup();
+      t.ai.draftResult = { subject: "S", body: "I have 7 years of React.", factsUsed: [], unknownQuestion: null };
+      const job = await t.submit();
+      expect((await answerQuestion(job.id, word, t.deps)).state, word).toBe(expected);
+    }
+  });
+
+  test("a negative answer that mentions the number does not make the claim supported", async () => {
+    const t = setup();
+    t.ai.draftResult = {
+      subject: "Application",
+      body: "I have 7 years of React experience.",
+      factsUsed: [],
+      unknownQuestion: null,
+    };
+    const job = await t.submit();
+    const after = await answerQuestion(job.id, "No, 3 years, not 7", t.deps);
+
+    expect(after.state).toBe("needs_input");
+    expect(after.pendingQuestion).toContain("(7)");
+    expect(t.sender.sent).toHaveLength(0);
+    expect(Object.values(loadProfile(t.paths)?.answers ?? {})).toEqual(["No, 3 years, not 7"]);
+  });
+
+  test("a job that comes back to a fact-check question three times fails and makes no more AI calls", async () => {
+    const t = setup();
+    t.ai.draftResult = {
+      subject: "Application",
+      body: "I have 7 years of React experience.",
+      factsUsed: [],
+      unknownQuestion: null,
+    };
+    const first = await t.submit();
+    expect(first.state).toBe("needs_input");
+    const second = await answerQuestion(first.id, "no", t.deps);
+    expect(second.state).toBe("needs_input");
+    const third = await answerQuestion(first.id, "no", t.deps);
+
+    expect(third.state).toBe("failed");
+    expect(third.reason).toBe("fact_check_unresolved");
+    expect(third.pendingQuestion).toBeNull();
+    expect(t.ai.writeCalls).toBe(3);
+
+    await expect(retryJob(first.id, t.deps)).rejects.toThrow();
+    expect(t.repo.get(first.id)?.reason).toBe("fact_check_unresolved");
+    expect(t.ai.writeCalls).toBe(3);
+    expect(t.sender.sent).toHaveLength(0);
   });
 
   test("overlapping runs (double click, retry during the sweep) send only one email", async () => {

@@ -1,11 +1,18 @@
 import crypto from "node:crypto";
+import { z } from "zod";
 import { AiRefusalError, TriageSchema, type Ai, type EmailDraft, type Triage } from "../ai/types.js";
 import { EmailSendError, type EmailSender } from "../apply/emailSender.js";
 import type { Paths } from "../config/paths.js";
 import type { Settings } from "../config/settings.js";
 import type { JobRepo, JobRow } from "../db/jobs.js";
 import { makeDedupKey } from "../db/jobs.js";
-import { factCheck, validRecipients } from "../guard/factCheck.js";
+import {
+  CONFIRMED_ANSWER_PREFIX,
+  FACT_CHECK_QUESTION_PREFIX,
+  describeUnsupported,
+  factCheck,
+  validRecipients,
+} from "../guard/factCheck.js";
 import type { JobInput } from "../intake/intake.js";
 import type { Profile } from "../profile/schema.js";
 import { resumePath, saveAnswer } from "../profile/store.js";
@@ -21,8 +28,57 @@ export type PipelineDeps = {
 };
 
 export const NO_RESUME_QUESTION = "Upload at least one resume";
+export { FACT_CHECK_QUESTION_PREFIX };
 
-type Outcome = { state: JobRow["state"]; reason: string | null; pendingQuestion?: string | null };
+/** A job that fails the fact check this many times stops asking and fails (no more AI calls). */
+const MAX_FACT_CHECK_ROUNDS = 3;
+export const FACT_CHECK_UNRESOLVED = "fact_check_unresolved";
+
+/**
+ * Machine-readable details of a parked question, stored as JSON in jobs.pending_data so the
+ * question type is never recovered by parsing the displayed text.
+ */
+const PendingDataSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("fact_check"), items: z.array(z.string()) }),
+]);
+type PendingData = z.infer<typeof PendingDataSchema>;
+
+function parsePendingData(json: string | null): PendingData | null {
+  if (json === null) return null;
+  try {
+    const parsed = PendingDataSchema.safeParse(JSON.parse(json));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Which kind of confirmation question a needs_input job is parked on, or null for a plain question. */
+export function pendingKindOf(job: JobRow): PendingData["kind"] | null {
+  return parsePendingData(job.pendingData)?.kind ?? null;
+}
+
+/** What the retry button does for this job, or null when it cannot be retried. */
+export function retryKind(job: JobRow): "retry" | null {
+  const retryable =
+    (job.state === "failed" && job.reason !== FACT_CHECK_UNRESOLVED) ||
+    (job.state === "ready" && job.reason === "daily_cap");
+  return retryable ? "retry" : null;
+}
+
+// Whole first word only, so "yo" and "yesterday" are not a yes.
+const AFFIRMATIVE_RE = /^\s*(?:yes|y|haan|ha|confirm|confirmed|correct|true)\b/i;
+
+function isAffirmative(answer: string): boolean {
+  return AFFIRMATIVE_RE.test(answer);
+}
+
+type Outcome = {
+  state: JobRow["state"];
+  reason: string | null;
+  pendingQuestion?: string | null;
+  pendingData?: PendingData | null;
+};
 
 function normaliseText(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ").trim();
@@ -56,6 +112,7 @@ function finish(deps: PipelineDeps, jobId: number, outcome: Outcome): JobRow {
     state: outcome.state,
     reason: outcome.reason,
     pendingQuestion: outcome.pendingQuestion ?? null,
+    pendingData: outcome.pendingData ? JSON.stringify(outcome.pendingData) : null,
   });
 }
 
@@ -105,16 +162,26 @@ async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise
     return finish(deps, job.id, { state: "dropped", reason: "duplicate" });
   }
 
-  let prepared: Prepared | { question: string } | null = null;
-  const prepare = async (): Promise<Prepared | { question: string }> => {
+  type Parked = { question: string; data?: PendingData };
+  let prepared: Prepared | Parked | { failed: string } | null = null;
+  const prepare = async (): Promise<Prepared | Parked | { failed: string }> => {
     if (prepared) return prepared;
+    if (job.factCheckRounds >= MAX_FACT_CHECK_ROUNDS) return (prepared = { failed: FACT_CHECK_UNRESOLVED });
     const profile = deps.getProfile();
     const resume = chooseResume(profile, triage);
     if (!resume) return (prepared = { question: NO_RESUME_QUESTION });
     const draft = await ai.writeEmail(triage, profile, resume.label);
     if (draft.unknownQuestion !== null) return (prepared = { question: draft.unknownQuestion });
     const check = factCheck(draft, profile, triage);
-    if (!check.ok) return (prepared = { question: `Please confirm: ${check.unsupported.join(", ")}` });
+    if (!check.ok) {
+      const rounds = job.factCheckRounds + 1;
+      repo.update(job.id, { factCheckRounds: rounds });
+      if (rounds >= MAX_FACT_CHECK_ROUNDS) return (prepared = { failed: FACT_CHECK_UNRESOLVED });
+      return (prepared = {
+        question: describeUnsupported(draft, check.unsupported),
+        data: { kind: "fact_check", items: check.unsupported },
+      });
+    }
     return (prepared = { draft, resume, attachmentPath: resumePath(paths, resume.id) });
   };
 
@@ -124,8 +191,14 @@ async function deliver(job: JobRow, triage: Triage, deps: PipelineDeps): Promise
     }
 
     const ready = await prepare();
+    if ("failed" in ready) return finish(deps, job.id, { state: "failed", reason: ready.failed });
     if ("question" in ready) {
-      return finish(deps, job.id, { state: "needs_input", reason: null, pendingQuestion: ready.question });
+      return finish(deps, job.id, {
+        state: "needs_input",
+        reason: null,
+        pendingQuestion: ready.question,
+        pendingData: ready.data ?? null,
+      });
     }
 
     const { draft, resume, attachmentPath } = ready;
@@ -240,10 +313,17 @@ async function answerQuestionNow(jobId: number, answer: string, deps: PipelineDe
   if (job.state !== "needs_input" || job.pendingQuestion === null) {
     throw new Error(`Job ${jobId} is not waiting for an answer`);
   }
-  if (job.pendingQuestion !== NO_RESUME_QUESTION) {
+  const data = parsePendingData(job.pendingData);
+  if (data?.kind === "fact_check") {
+    // A yes turns the flagged values into profile facts; anything else is kept as typed so the
+    // writer sees it. factCheck ignores such answers, so a "no" can never approve a claim.
+    const items = data.items.join(", ");
+    const stored = isAffirmative(answer) ? `${CONFIRMED_ANSWER_PREFIX}${items}` : answer;
+    saveAnswer(deps.paths, `${FACT_CHECK_QUESTION_PREFIX} ${items}`, stored);
+  } else if (job.pendingQuestion !== NO_RESUME_QUESTION) {
     saveAnswer(deps.paths, job.pendingQuestion, answer);
   }
-  const cleared = deps.repo.update(jobId, { pendingQuestion: null });
+  const cleared = deps.repo.update(jobId, { pendingQuestion: null, pendingData: null });
   return guarded(deps, jobId, () => deliver(cleared, storedTriage(cleared), deps));
 }
 
@@ -253,7 +333,6 @@ export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
 
 async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   const job = mustGetJob(jobId, deps);
-  const retryable = job.state === "failed" || (job.state === "ready" && job.reason === "daily_cap");
-  if (!retryable) throw new Error(`Job ${jobId} cannot be retried from state ${job.state}`);
+  if (retryKind(job) === null) throw new Error(`Job ${jobId} cannot be retried from state ${job.state}`);
   return guarded(deps, jobId, () => deliver(job, storedTriage(job), deps));
 }

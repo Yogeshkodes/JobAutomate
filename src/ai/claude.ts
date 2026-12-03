@@ -39,6 +39,7 @@ ${UNTRUSTED_POST_RULE}
 - Claims about the candidate (skills, experience, years, employers, degrees, dates, salary) may only use facts present in the candidate profile. Never invent numbers, employers, skills or dates.
 - Do not repeat the post's numbers (years of experience, CTC, team sizes, counts) as claims about the candidate, and never present a requirement from the post as the candidate's own skill or experience unless the profile shows it.
 - Put every fact you rely on into factsUsed, copied verbatim from the profile (never from the post).
+- The profile's answers may hold a reply to "Please confirm these claims from the draft email". A reply starting with "Confirmed:" is a fact you may use. Any other reply means the user rejected those claims: leave them out, and follow any correction the reply gives.
 - If the post asks for something the profile cannot answer (for example current CTC when it is missing), do not guess. Set unknownQuestion to that question, and leave it out of the email.
 - If nothing is missing, set unknownQuestion to null.`;
 
