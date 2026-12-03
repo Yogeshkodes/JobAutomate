@@ -135,6 +135,14 @@ describe("createClaudeAi", () => {
     expect(serialised).not.toContain("sk-ant");
   });
 
+  test("the writing prompt limits candidate claims to profile facts and forbids echoing post numbers", async () => {
+    await ai.writeEmail(triageResult, profile, "Frontend");
+    const system: string = stub.beta.messages.parse.mock.calls[0]![0].system;
+    expect(system).toContain("only use facts present in the candidate profile");
+    expect(system).toContain("Do not repeat the post's numbers");
+    expect(system).not.toContain("or in the job post");
+  });
+
   test("a refusal stop_reason throws AiRefusalError", async () => {
     stub.messages.parse.mockResolvedValue({ parsed_output: null, stop_reason: "refusal" });
     await expect(ai.triage({ kind: "text", text: "post", url: null }, profile)).rejects.toBeInstanceOf(

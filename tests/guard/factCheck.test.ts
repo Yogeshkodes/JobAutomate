@@ -99,9 +99,38 @@ describe("factCheck", () => {
     expect(r.unsupported).toContain("Led a team of ten engineers");
   });
 
-  test("allows numbers that appear in the job post (e.g. '3+ years' asked)", () => {
-    const r = factCheck({ ...draft, body: "I note you ask for 3+ years of experience." }, profile, job);
-    expect(r).toEqual({ ok: true, unsupported: [] });
+  test("a number that only appears in the job post is not a fact about the candidate", () => {
+    const r = factCheck({ ...draft, body: "I bring 3+ years of experience." }, profile, job);
+    expect(r.ok).toBe(false);
+    expect(r.unsupported).toContain("3");
+  });
+
+  test("a factsUsed snippet copied from the job post is unsupported", () => {
+    const r = factCheck(
+      { ...draft, factsUsed: ["Backend Engineer with 3+ years of experience"] },
+      profile,
+      job,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.unsupported).toContain("Backend Engineer with 3+ years of experience");
+  });
+
+  test("mirroring a post requirement as the candidate's own experience is caught", () => {
+    const requirementsPost: Triage = {
+      ...job,
+      postText: "We need 5+ years of React and Kubernetes. Mail hr@acme.com",
+    };
+    const r = factCheck(
+      {
+        ...draft,
+        body: "I bring 8+ years of React and hands-on Kubernetes experience.",
+        factsUsed: ["8+ years of React"],
+      },
+      profile,
+      requirementsPost,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.unsupported).toEqual(expect.arrayContaining(["8", "8+ years of React"]));
   });
 
   test("flags an email address not in profile or post", () => {

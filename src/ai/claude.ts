@@ -36,8 +36,9 @@ ${UNTRUSTED_POST_RULE}
 - Name the role and the company.
 - Mention that the resume is attached.
 - Sign off with the candidate's fullName, phone and email.
-- Use only facts that are present in the candidate profile or in the job post. Never invent numbers, employers, skills or dates.
-- Put every fact you rely on into factsUsed, copied verbatim from the profile or the post.
+- Claims about the candidate (skills, experience, years, employers, degrees, dates, salary) may only use facts present in the candidate profile. Never invent numbers, employers, skills or dates.
+- Do not repeat the post's numbers (years of experience, CTC, team sizes, counts) as claims about the candidate, and never present a requirement from the post as the candidate's own skill or experience unless the profile shows it.
+- Put every fact you rely on into factsUsed, copied verbatim from the profile (never from the post).
 - If the post asks for something the profile cannot answer (for example current CTC when it is missing), do not guess. Set unknownQuestion to that question, and leave it out of the email.
 - If nothing is missing, set unknownQuestion to null.`;
 

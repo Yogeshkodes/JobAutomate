@@ -77,18 +77,22 @@ function extractUrls(text: string): { asWritten: string; key: string }[] {
 }
 
 export function factCheck(draft: EmailDraft, profile: Profile, job: Triage): FactCheckResult {
-  const corpus = normalise(`${profileFacts(profile)} ${job.postText}`);
-  const corpusNumbers = new Set((corpus.match(NUMBER_RE) ?? []).map(normaliseNumber));
-  const corpusEmails = new Set(corpus.match(EMAIL_RE) ?? []);
-  const corpusUrls = new Set(extractUrls(corpus).map((u) => u.key));
+  // Claims about the candidate (numbers, factsUsed) must come from the profile alone: a post
+  // that asks for "5+ years of React" states a requirement, not evidence the candidate has it.
+  // Emails and links may also come from the post, e.g. replying to the address it published.
+  const profileText = normalise(profileFacts(profile));
+  const profileNumbers = new Set((profileText.match(NUMBER_RE) ?? []).map(normaliseNumber));
+  const contactCorpus = normalise(`${profileFacts(profile)} ${job.postText}`);
+  const corpusEmails = new Set(contactCorpus.match(EMAIL_RE) ?? []);
+  const corpusUrls = new Set(extractUrls(contactCorpus).map((u) => u.key));
   const unsupported = new Set<string>();
 
   for (const fact of draft.factsUsed) {
-    if (!corpus.includes(normalise(fact))) unsupported.add(fact);
+    if (!profileText.includes(normalise(fact))) unsupported.add(fact);
   }
 
   for (const token of `${draft.subject} ${draft.body}`.match(NUMBER_RE) ?? []) {
-    if (!corpusNumbers.has(normaliseNumber(token))) unsupported.add(normaliseNumber(token));
+    if (!profileNumbers.has(normaliseNumber(token))) unsupported.add(normaliseNumber(token));
   }
 
   // Whole-address / whole-link matching: "hr@acme.com" must not pass because the
