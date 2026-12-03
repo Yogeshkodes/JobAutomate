@@ -29,6 +29,15 @@ describe("normaliseIntake", () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
+  test.each(["https://www.linkedin.com./posts/abc", "https://lnkd.in/abc123"])(
+    "LinkedIn variant %s is rejected without fetching",
+    async (url) => {
+      const fetchFn = vi.fn();
+      await expect(normaliseIntake({ text: url }, fetchFn)).rejects.toMatchObject({ code: "linkedin_url" });
+      expect(fetchFn).not.toHaveBeenCalled();
+    },
+  );
+
   test("a bare LinkedIn URL on the bare domain or a subdomain is rejected", async () => {
     const fetchFn = vi.fn();
     for (const url of ["https://linkedin.com/jobs/1", "http://in.linkedin.com/x", "HTTPS://WWW.LINKEDIN.COM/a"]) {
