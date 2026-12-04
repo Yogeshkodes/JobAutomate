@@ -191,6 +191,11 @@ describe("settings", () => {
     expect(accepts("workday", "acme.wd5.myworkdayjobs.com/acme/External")).toBe(true);
     expect(accepts("workday", "https://acme.wd5.myworkdayjobs.com/acme/External")).toBe(false);
     expect(accepts("workday", "../x")).toBe(false);
+    for (const kind of ["greenhouse", "lever", "ashby"]) {
+      expect(accepts(kind, "linkedin.com")).toBe(false);
+      expect(accepts(kind, "LinkedIn")).toBe(false);
+      expect(accepts(kind, "lnkd.in")).toBe(false);
+    }
     expect(accepts("workday", "linkedin.com/x")).toBe(false);
     expect(accepts("workday", "acme.wd5.myworkdayjobs.com/acme")).toBe(false);
     expect(accepts("greenhouse", "acme-corp")).toBe(true);
@@ -227,6 +232,8 @@ describe("settings", () => {
     expect(accepts({ name: "X", careersDomain: "not a host" })).toBe(false);
     expect(accepts({ name: "X", careersDomain: "careers.deloitte.com" })).toBe(true);
     expect(accepts({ name: "X" })).toBe(true);
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ search: { companies: [{ name: "X", enabled: true, careersDomain: "Careers.Deloitte.COM" }] } }));
+    expect(loadSettings(p).search.companies[0]?.careersDomain).toBe("careers.deloitte.com");
     expect(accepts({ name: "" })).toBe(false);
     expect(accepts({ name: "n".repeat(101) })).toBe(false);
   });

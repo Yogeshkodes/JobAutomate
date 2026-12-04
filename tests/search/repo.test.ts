@@ -108,6 +108,44 @@ describe("SearchRepo hits", () => {
     repo.updateHit(hit.id, { jobId: job.id });
     expect(repo.hitForJob(job.id)?.id).toBe(hit.id);
   });
+
+  test("a row with a broken listing is skipped, and a broken deferred row is marked failed", () => {
+    const { repo, db } = setup();
+    const bad = repo.recordHit(listing({ externalId: "bad" }), "deferred", "over_run_cap", "kbad");
+    const shapeless = repo.recordHit(listing({ externalId: "shapeless" }), "deferred", "over_run_cap", "ks");
+    repo.recordHit(listing({ externalId: "good" }), "deferred", "over_run_cap", "kgood");
+    db.prepare("UPDATE search_hits SET listing_json = ? WHERE id = ?").run("{not json", bad.id);
+    db.prepare("UPDATE search_hits SET listing_json = ? WHERE id = ?").run(JSON.stringify({ title: 5 }), shapeless.id);
+
+    expect(repo.recentHits(10).map((h) => h.externalId)).toEqual(["good"]);
+    expect(repo.deferredHits(10).map((h) => h.externalId)).toEqual(["good"]);
+    const states = db.prepare("SELECT external_id, status, reason FROM search_hits ORDER BY id").all();
+    expect(states).toEqual([
+      { external_id: "bad", status: "failed", reason: "bad_listing" },
+      { external_id: "shapeless", status: "failed", reason: "bad_listing" },
+      { external_id: "good", status: "deferred", reason: "over_run_cap" },
+    ]);
+    expect(repo.deferredHits(10).map((h) => h.externalId)).toEqual(["good"]);
+  });
+
+  test("hitForJob returns null for a broken row", () => {
+    const { repo, jobs, db } = setup();
+    const job = jobs.insertJob({ sourceKind: "url", sourceText: "x", sourceUrl: null, origin: "search" });
+    const hit = repo.recordHit(listing(), "admitted", null, "k");
+    repo.updateHit(hit.id, { jobId: job.id });
+    db.prepare("UPDATE search_hits SET listing_json = ? WHERE id = ?").run("null", hit.id);
+    expect(repo.hitForJob(job.id)).toBeNull();
+  });
+
+  test("updateHit moves updated_at only when the status changes", () => {
+    const { repo, db } = setup();
+    const hit = repo.recordHit(listing(), "admitted", null, "k");
+    const old = "2026-01-01T00:00:00.000Z";
+    db.prepare("UPDATE search_hits SET updated_at = ? WHERE id = ?").run(old, hit.id);
+    expect(repo.updateHit(hit.id, { reason: "note" }).updatedAt).toBe(old);
+    expect(repo.updateHit(hit.id, { status: "admitted" }).updatedAt).toBe(old);
+    expect(repo.updateHit(hit.id, { status: "failed" }).updatedAt > old).toBe(true);
+  });
 });
 
 describe("SearchRepo source state, validators, robots, meta", () => {

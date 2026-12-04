@@ -27,6 +27,8 @@ export const BoardSchema = z
   .superRefine((board, ctx) => {
     if (!BOARD_ID_PATTERNS[board.kind].test(board.id)) {
       ctx.addIssue({ code: "custom", path: ["id"], message: `Not a valid ${board.kind} board id` });
+    } else if (/linkedin|lnkd/i.test(board.id)) {
+      ctx.addIssue({ code: "custom", path: ["id"], message: "LinkedIn is not supported" });
     }
   });
 export type Board = z.infer<typeof BoardSchema>;
@@ -38,6 +40,7 @@ export const CompanyPrefSchema = z.object({
   enabled: z.boolean(),
   careersDomain: z
     .string()
+    .toLowerCase()
     .optional()
     .superRefine((domain, ctx) => {
       if (domain === undefined) return;

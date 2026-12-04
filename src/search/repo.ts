@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 import type { HitRow, HitStatus, Listing, SourceId, SourceState, SourceStatus } from "./types.js";
 
 type Raw = Record<string, unknown>;
@@ -8,12 +9,43 @@ type HitPatch = { status?: HitStatus; reason?: string | null; jobId?: number | n
 export type Validators = { etag: string | null; lastModified: string | null };
 export type RobotsEntry = { status: number; body: string | null; fetchedAt: string };
 
-function toHit(r: Raw): HitRow {
+// Loose on purpose: enough to keep a hand-edited or truncated row from crashing the runner or the Search page.
+const StoredListingSchema = z.looseObject({
+  source: z.string(),
+  sourceLabel: z.string(),
+  externalId: z.string(),
+  url: z.string(),
+  applyUrl: z.string().nullable(),
+  company: z.string(),
+  title: z.string(),
+  location: z.string().nullable(),
+  remote: z.boolean().nullable(),
+  postedAt: z.string().nullable(),
+  text: z.string(),
+  applyPolicy: z.enum(["any", "listing_only"]),
+});
+
+function parseListing(json: unknown): Listing | null {
+  if (typeof json !== "string") return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return null;
+  }
+  const parsed = StoredListingSchema.safeParse(value);
+  return parsed.success ? (parsed.data as Listing) : null;
+}
+
+/** Null when the stored listing is unreadable; callers skip such rows. */
+function toHit(r: Raw): HitRow | null {
+  const listing = parseListing(r["listing_json"]);
+  if (listing === null) return null;
   return {
     id: r["id"] as number,
     source: r["source"] as SourceId,
     externalId: r["external_id"] as string,
-    listing: JSON.parse(r["listing_json"] as string) as Listing,
+    listing,
     dedupKey: r["dedup_key"] as string,
     status: r["status"] as HitStatus,
     reason: r["reason"] as string | null,
@@ -77,6 +109,8 @@ export class SearchRepo {
 
   /** Changes only the fields present in the patch (a `null` reason or job id is written as NULL). */
   updateHit(id: number, patch: HitPatch): HitRow {
+    const current = this.db.prepare("SELECT status FROM search_hits WHERE id = ?").get(id);
+    if (!current) throw new Error(`Search hit ${id} not found`);
     const sets: string[] = [];
     const values: (string | number | null)[] = [];
     if (patch.status !== undefined) {
@@ -91,19 +125,32 @@ export class SearchRepo {
       sets.push("job_id = ?");
       values.push(patch.jobId);
     }
-    sets.push("updated_at = ?");
-    values.push(new Date().toISOString());
-    const res = this.db.prepare(`UPDATE search_hits SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
-    if (res.changes === 0) throw new Error(`Search hit ${id} not found`);
+    // updated_at means "when the status was last set": countSince relies on it for the daily cap.
+    if (patch.status !== undefined && patch.status !== current["status"]) {
+      sets.push("updated_at = ?");
+      values.push(new Date().toISOString());
+    }
+    if (sets.length > 0) this.db.prepare(`UPDATE search_hits SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
     return this.mustGetHit(id);
   }
 
-  /** Listings that were over a cap, oldest first, so they are admitted before newer finds. */
+  /**
+   * Listings that were over a cap, oldest first, so they are admitted before newer finds.
+   * A deferred row whose listing can't be read is marked failed so it never blocks the queue.
+   */
   deferredHits(limit: number): HitRow[] {
-    return this.db
-      .prepare("SELECT * FROM search_hits WHERE status = 'deferred' ORDER BY id ASC LIMIT ?")
-      .all(limit)
-      .map(toHit);
+    const out: HitRow[] = [];
+    const broken: number[] = [];
+    const rows = this.db.prepare("SELECT * FROM search_hits WHERE status = 'deferred' ORDER BY id ASC").iterate();
+    for (const row of rows) {
+      if (out.length >= limit) break;
+      const hit = toHit(row);
+      if (hit) out.push(hit);
+      else broken.push(row["id"] as number);
+    }
+    // Written after the read finishes, so the open cursor never sees its own table change.
+    for (const id of broken) this.markBroken(id);
+    return out;
   }
 
   /**
@@ -119,12 +166,24 @@ export class SearchRepo {
 
   /** Newest first. */
   recentHits(limit: number): HitRow[] {
-    return this.db.prepare("SELECT * FROM search_hits ORDER BY id DESC LIMIT ?").all(limit).map(toHit);
+    const out: HitRow[] = [];
+    for (const row of this.db.prepare("SELECT * FROM search_hits ORDER BY id DESC").iterate()) {
+      if (out.length >= limit) break;
+      const hit = toHit(row);
+      if (hit) out.push(hit);
+    }
+    return out;
   }
 
   hitForJob(jobId: number): HitRow | null {
     const row = this.db.prepare("SELECT * FROM search_hits WHERE job_id = ? ORDER BY id ASC LIMIT 1").get(jobId);
     return row ? toHit(row) : null;
+  }
+
+  private markBroken(id: number): void {
+    this.db
+      .prepare("UPDATE search_hits SET status = 'failed', reason = 'bad_listing', updated_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), id);
   }
 
   sourceState(id: SourceId): SourceState | null {
@@ -192,6 +251,8 @@ export class SearchRepo {
   private mustGetHit(id: number): HitRow {
     const row = this.db.prepare("SELECT * FROM search_hits WHERE id = ?").get(id);
     if (!row) throw new Error(`Search hit ${id} not found`);
-    return toHit(row);
+    const hit = toHit(row);
+    if (!hit) throw new Error(`Search hit ${id} has an unreadable listing`);
+    return hit;
   }
 }
