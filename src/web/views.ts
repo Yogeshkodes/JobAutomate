@@ -1,5 +1,6 @@
 import type { Triage } from "../ai/types.js";
 import type { ApplicationRow, JobRow } from "../db/jobs.js";
+import { isSecretLabel } from "../pipeline/secretLabel.js";
 import type { Profile } from "../profile/schema.js";
 import type { FieldErrors, SetupForm } from "./setupForm.js";
 
@@ -358,9 +359,6 @@ function readFills(payload: Record<string, unknown>): Fill[] {
   return fills;
 }
 
-// Passwords are never stored with the answers; this only keeps one off the page if it ever were.
-const SECRET_LABEL = /password|passcode|passphrase/i;
-
 function screenshotName(payload: Record<string, unknown>): string | null {
   const name = textField(payload, "screenshotPath").split(/[\\/]/).pop() ?? "";
   return /^\d+-\d+(-after)?\.png$/.test(name) ? name : null;
@@ -375,7 +373,7 @@ function renderFormApplication(a: ApplicationRow, p: Record<string, unknown>): s
   }
   const fills = readFills(p);
   const rows = fills
-    .map((f) => `<tr><td>${e(f.label)}</td>\n<td>${SECRET_LABEL.test(f.label) ? "(hidden)" : e(f.value)}</td></tr>`)
+    .map((f) => `<tr><td>${e(f.label)}</td>\n<td>${isSecretLabel(f.label) ? "(hidden)" : e(f.value)}</td></tr>`)
     .join("");
   const shot = screenshotName(p);
   const outcome = textField(p, "outcome");
@@ -473,6 +471,8 @@ const PORTAL_REASON_HELP: Record<string, string> = {
     "The extension reported on this job while it was not waiting for a portal application, so the tool stopped. Apply on Naukri yourself, or press Retry if it is offered.",
   portal_url_rejected:
     "The page address is not one the extension may open (only pages on www.naukri.com are allowed), so nothing was opened. Apply on Naukri yourself.",
+  portal_runner_error:
+    "The browser extension could not finish its work on the Naukri page (it was switched off, the page loaded too slowly, the page moved to another address, or it lost contact with the app), so it stopped. Check that the extension is on, then open the Naukri tab and finish the application yourself and press Mark as done.",
   portal_task_closed:
     "The portal task ended without finishing, usually because the browser extension was not running. Keep the browser open with the extension on, then press Retry.",
   portal_waiting_for_other_question:
@@ -488,7 +488,7 @@ const PORTAL_REASON_HELP: Record<string, string> = {
 };
 
 /** The portal line for a code. A timeout or restart reads differently when the user was the one being waited for. */
-function portalHelp(code: string, state: string): string | undefined {
+export function portalHelp(code: string, state: string): string | undefined {
   if (code === "portal_timeout") {
     return state === "needs_user"
       ? "The tool waited for you to finish on Naukri, but the time ran out. Finish the application in the Naukri tab JobAutomate opened, then press Mark as done below."
@@ -502,7 +502,7 @@ function portalHelp(code: string, state: string): string | undefined {
   return PORTAL_REASON_HELP[code];
 }
 
-const PORTAL_FALLBACK_HELP = "The tool stopped on the Naukri page and needs you to finish the application there.";
+export const PORTAL_FALLBACK_HELP = "The tool stopped on the Naukri page and needs you to finish the application there.";
 
 function reasonHelp(reason: string | null, state = ""): string {
   if (!reason) return "";
@@ -525,7 +525,7 @@ function preparedAnswers(applications: ApplicationRow[], channel: "form" | "port
   const latest = channel === "form" ? rows.at(-1) : rows.reverse().find((a) => readFills(parsePayload(a.payloadJson)).length > 0);
   if (!latest) return "";
   return readFills(parsePayload(latest.payloadJson))
-    .filter((f) => !SECRET_LABEL.test(f.label))
+    .filter((f) => !isSecretLabel(f.label))
     .map((f) => `${f.label}: ${f.value}`)
     .join("\n");
 }
@@ -619,7 +619,7 @@ function renderPortalApplication(a: ApplicationRow, p: Record<string, unknown>):
     )
     .join("");
   const fillRows = fills
-    .map((f) => `<tr><td>${e(f.label)}</td><td>${SECRET_LABEL.test(f.label) ? "(hidden)" : e(f.value)}</td></tr>`)
+    .map((f) => `<tr><td>${e(f.label)}</td><td>${isSecretLabel(f.label) ? "(hidden)" : e(f.value)}</td></tr>`)
     .join("");
   const sections: string[] = [];
   if (questionRows) {

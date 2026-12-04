@@ -17,6 +17,7 @@ import {
   canRetryFormOnce,
   canRetryPortalOnce,
   channelMemosOf,
+  handoverChannel,
   markFormDone,
   RetryError,
   pendingKindOf,
@@ -275,10 +276,10 @@ export function createApp(deps: AppDeps): Hono {
     const retryPortalAllowed = canRetryPortalOnce(job, applications, false);
     const retryPortalHeldBack = !retryPortalAllowed ? null : practiceMode ? "practice" : !portalActive(deps) ? "off" : null;
     // The same rule "Mark as done" uses to pick the channel: the portal, when only the portal handed the job over.
-    const memos = channelMemosOf(job);
+    const portalMemo = channelMemosOf(job).portal;
     const portalHandoff: PortalHandoff | null =
-      job.state === "needs_user" && memos.portal?.state === "needs_user" && memos.form?.state !== "needs_user"
-        ? { reason: memos.portal.reason, url: memos.portal.url !== "" ? memos.portal.url : null }
+      job.state === "needs_user" && portalMemo !== undefined && handoverChannel(job, applications) === "portal"
+        ? { reason: portalMemo.reason, url: portalMemo.url !== "" ? portalMemo.url : null }
         : null;
     return c.html(
       renderJob({

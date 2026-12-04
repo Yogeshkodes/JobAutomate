@@ -392,6 +392,16 @@ describe("decidePortalAction: page states", () => {
     ["something odd", "portal_unknown_page"],
     ["fill_failed", "portal_fill_failed"],
     ["page_changed", "portal_page_changed"],
+    ["unrecognised_page", "portal_unknown_page"],
+    ["unreadable_observation", "portal_unknown_page"],
+    ["too_many_questions", "portal_unknown_page"],
+    ["runner_disabled", "portal_runner_error"],
+    ["page_load_timeout", "portal_runner_error"],
+    ["origin_changed", "portal_runner_error"],
+    ["report_failed", "portal_runner_error"],
+    ["task_timeout", "portal_runner_error"],
+    ["unexpected_error", "portal_runner_error"],
+    ["toString", "portal_unknown_page"],
   ])("unknown page (note %s): needs the user with %s", async (note, reason) => {
     const t = setup();
     const job = t.newJob();

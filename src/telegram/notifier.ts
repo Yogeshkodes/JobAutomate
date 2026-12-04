@@ -5,7 +5,7 @@ import { z } from "zod";
 import { TriageSchema, type Triage } from "../ai/types.js";
 import type { Secrets } from "../config/secrets.js";
 import { waitingSince, type ApplicationRow, type JobRow } from "../db/jobs.js";
-import { UNCONFIRMED_SUBMIT, pickApplyUrl } from "../pipeline/applyForm.js";
+import { pickApplyUrl } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
   PipelineClosedError,
@@ -18,6 +18,7 @@ import {
   channelMemosOf,
   chooseResume,
   expireJob,
+  handoverChannel,
   markFormDone,
   pendingKindOf,
   retryFormOnce,
@@ -25,7 +26,8 @@ import {
   type PipelineDeps,
   type PortalMemo,
 } from "../pipeline/processJob.js";
-import { portalActive, unconfirmedPortalRows } from "../pipeline/portal.js";
+import { portalActive } from "../pipeline/portal.js";
+import { isSecretLabel } from "../pipeline/secretLabel.js";
 import type { Profile } from "../profile/schema.js";
 import { resumePath } from "../profile/store.js";
 import { formatSummary, type Notifier } from "./bot.js";
@@ -81,7 +83,6 @@ const MAX_QUESTION_CHARS = 1500;
 const MAX_ANSWER_LINES = 40;
 const MAX_LABEL_CHARS = 80;
 const MAX_VALUE_CHARS = 300;
-const PASSWORD_LABEL = /password/i;
 
 const CALLBACK_DATA = /^a:(\d{1,15}):(yes|no|done|retryform|retryportal):([A-Za-z0-9_-]{1,32})$/;
 type Action = "yes" | "no" | "done" | "retryform" | "retryportal";
@@ -124,6 +125,8 @@ const PORTAL_WHY: Record<string, string> = {
   portal_off: "Portal applications are switched off in Setup, so nothing was queued for Naukri.",
   portal_job_not_ready: "The extension reported on this job while it was not waiting for a portal application.",
   portal_url_rejected: "The page address is not one the extension may open (only www.naukri.com pages are).",
+  portal_runner_error:
+    "The browser extension could not finish its work on the Naukri page (it was switched off, the page loaded too slowly, the page moved, or it lost contact with the app), so it stopped.",
   portal_task_closed: "The portal task ended without finishing, usually because the browser extension was not running.",
   portal_waiting_for_other_question: "Another question for this job has to be answered first.",
   decision_error: "The tool hit an unexpected error on the Naukri page and stopped.",
@@ -158,31 +161,22 @@ function portalResultOf(job: JobRow): PortalMemo | null {
 
 /**
  * The portal memo when the portal is the channel that handed the job over, by the rule "Mark as
- * done" uses to pick its channel: a needs_user job whose form is not the one waiting, or a failed
- * job with a portal submit that may have gone out (unless the form's unconfirmed submit is the cause).
+ * done" uses to pick its channel (handoverChannel). Only the states a hand-off is sent for count.
  */
 function portalHandoffOf(job: JobRow, applications: ApplicationRow[]): PortalMemo | null {
-  const memos = channelMemosOf(job);
-  const portal = memos.portal;
-  if (portal === undefined) return null;
-  if (job.state === "needs_user") {
-    return portal.state === "needs_user" && memos.form?.state !== "needs_user" ? portal : null;
-  }
-  if (job.state !== "failed" || portal.state !== "failed" || unconfirmedPortalRows(applications).length === 0) return null;
-  return memos.form?.state === "failed" && memos.form.reason === UNCONFIRMED_SUBMIT ? null : portal;
+  if (job.state !== "needs_user" && job.state !== "failed") return null;
+  const portal = channelMemosOf(job).portal;
+  return portal !== undefined && handoverChannel(job, applications) === "portal" ? portal : null;
 }
 
-/** The base outcome summary plus the Naukri result, placed above the job page line. */
+/** The intake summary (it already has the Naukri line), plus the portal's plain-English why when it failed. */
 function outcomeText(job: JobRow): string {
   const lines = formatSummary(job).split("\n");
   const portal = channelMemosOf(job).portal;
-  if (portal === undefined) return lines.join("\n");
-  const code = portal.reason ?? "";
-  const extra = [`Naukri: ${clip(portal.state, 30)}${code ? ` (${clip(code, 120)})` : ""}`];
-  const why = code === "" ? undefined : portalWhy(code, portal.state);
-  if (portal.state === "failed" && why !== undefined) extra.push(`Why: ${why}`);
+  const why = portal?.reason ? portalWhy(portal.reason, portal.state) : undefined;
+  if (portal?.state !== "failed" || why === undefined) return lines.join("\n");
   const pageLine = lines.findLastIndex((l) => l.startsWith("Job page:"));
-  lines.splice(pageLine === -1 ? lines.length : pageLine, 0, ...extra);
+  lines.splice(pageLine === -1 ? lines.length : pageLine, 0, `Why: ${why}`);
   return lines.join("\n");
 }
 
@@ -378,7 +372,7 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
       const parsed = FillsPayloadSchema.safeParse(payload);
       if (!parsed.success) continue;
       if (channel === "portal" && parsed.data.fills.length === 0) continue;
-      return parsed.data.fills.filter((f) => !PASSWORD_LABEL.test(f.label));
+      return parsed.data.fills.filter((f) => !isSecretLabel(f.label));
     }
     return [];
   }

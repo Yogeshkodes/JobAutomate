@@ -14,6 +14,7 @@ import { channelMemosOf, type PipelineDeps } from "../../src/pipeline/processJob
 import { PortalTaskRepo } from "../../src/portal/tasks.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 import { addResume, loadProfile, saveProfile } from "../../src/profile/store.js";
+import { formatSummary } from "../../src/telegram/bot.js";
 import { type Button, type TelegramClient, type TelegramUpdate } from "../../src/telegram/client.js";
 import { createNotifier, type TelegramNotifier } from "../../src/telegram/notifier.js";
 import { createTelegramState, type MessageRef, type TelegramState } from "../../src/telegram/state.js";
@@ -222,6 +223,7 @@ const PORTAL_CODES = [
   "portal_off",
   "portal_job_not_ready",
   "portal_url_rejected",
+  "portal_runner_error",
   "unconfirmed_submit",
   "fact_check_unresolved",
 ];
@@ -261,6 +263,39 @@ describe("portal hand-off", () => {
     // Not sent twice for the same hand-off.
     await h.notifier.onStateChange(job);
     expect(h.client.sent).toHaveLength(1);
+  });
+
+  test("passcode and passphrase labels are left out of the prepared answers, like password labels", async () => {
+    const h = harness();
+    const job = handoffJob(h, "portal_unknown_page", [
+      {
+        status: "failed",
+        payload: {
+          url: NAUKRI,
+          mode: "assisted",
+          fills: [
+            { label: "Notice period", value: "Immediate" },
+            { label: "Security Passcode", value: "passcode-secret-1" },
+            { label: "Account passphrase", value: "passphrase-secret-2" },
+          ],
+          outcome: "stopped",
+        },
+      },
+    ]);
+    await h.notifier.onStateChange(job);
+    const text = lastSent(h).text;
+    expect(text).toContain("Notice period: Immediate");
+    expect(text).not.toMatch(/passcode|passphrase/i);
+    expect(text).not.toContain("secret-1");
+    expect(text).not.toContain("secret-2");
+  });
+
+  test("a runner failure is explained as an extension problem, not an unfamiliar page", async () => {
+    const h = harness();
+    await h.notifier.onStateChange(handoffJob(h, "portal_runner_error"));
+    const why = /^Why: (.*)$/m.exec(lastSent(h).text)?.[1] ?? "";
+    expect(why).toContain("browser extension could not finish");
+    expect(why).not.toContain("did not look like anything");
   });
 
   test("an assisted wait that timed out says: finish the application in the Naukri tab JobAutomate opened", async () => {
@@ -450,6 +485,25 @@ describe("portal outcomes", () => {
 
     await h.notifier.onStateChange(job);
     expect(h.client.sent).toHaveLength(1);
+  });
+
+  test("the outcome message has the same Naukri line as the intake summary, once, above the Why line", async () => {
+    const h = harness();
+    const job = portalJob(h, {
+      state: "failed",
+      reason: "portal: portal_interrupted",
+      memo: { state: "failed", reason: "portal_interrupted" },
+    });
+    await h.notifier.onStateChange(job);
+    const text = lastSent(h).text;
+    const lines = text.split("\n");
+    const summaryLine = formatSummary(job)
+      .split("\n")
+      .find((l) => l.startsWith("Naukri:"));
+    expect(summaryLine).toBe("Naukri: failed (portal_interrupted)");
+    expect(lines.filter((l) => l.startsWith("Naukri:"))).toEqual([summaryLine]);
+    expect(lines.findIndex((l) => l.startsWith("Naukri:"))).toBeLessThan(lines.findIndex((l) => l.startsWith("Why:")));
+    expect(lines.findIndex((l) => l.startsWith("Why:"))).toBeLessThan(lines.findIndex((l) => l.startsWith("Job page:")));
   });
 
   test("a failed portal task says why in plain words", async () => {

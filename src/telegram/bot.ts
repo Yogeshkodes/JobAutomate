@@ -112,7 +112,7 @@ function clip(value: string, max: number): string {
 const ChannelMemo = z.looseObject({ state: z.string(), reason: z.string().nullable().optional() });
 // Only the channel memo is read here; processJob.ts owns the full shape of pending_data.
 const PendingChannelsSchema = z.looseObject({
-  channels: z.looseObject({ email: ChannelMemo.optional(), form: ChannelMemo.optional() }).optional(),
+  channels: z.looseObject({ email: ChannelMemo.optional(), form: ChannelMemo.optional(), portal: ChannelMemo.optional() }).optional(),
 });
 
 function parseJson(json: string | null): unknown {
@@ -145,10 +145,10 @@ export function formatSummary(job: JobRow): string {
 
   const reason = job.reason === null ? "" : job.reason.startsWith("low_fit:") ? "low_fit" : clip(job.reason, 120);
   // With per-channel lines those carry the reasons; the job's own reason only adds to the picture without them.
-  const showReason = reason !== "" && (memos?.email === undefined && memos?.form === undefined);
+  const showReason = reason !== "" && memos?.email === undefined && memos?.form === undefined && memos?.portal === undefined;
   lines.push(`Status: ${job.state}${showReason ? ` (${reason})` : ""}`);
 
-  for (const [label, memo] of [["Email", memos?.email], ["Form", memos?.form]] as const) {
+  for (const [label, memo] of [["Email", memos?.email], ["Form", memos?.form], ["Naukri", memos?.portal]] as const) {
     if (memo === undefined) continue;
     const why = memo.reason ? ` (${clip(memo.reason, 120)})` : "";
     lines.push(`${label}: ${clip(memo.state, 30)}${why}`);

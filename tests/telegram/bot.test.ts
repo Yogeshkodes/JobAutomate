@@ -952,6 +952,42 @@ describe("formatSummary", () => {
     expect(s).not.toContain("purple-monkey-dishwasher");
   });
 
+  test("a Naukri job shows its portal state next to the email line, and the job reason is not repeated", () => {
+    const s = formatSummary(
+      job({
+        state: "ready",
+        reason: "portal_queued",
+        pendingData: JSON.stringify({
+          kind: "channels",
+          channels: {
+            email: { state: "skipped", reason: "no_valid_recipient" },
+            portal: { state: "ready", reason: "portal_queued", url: "https://www.naukri.com/job-listings-x-1" },
+          },
+        }),
+      }),
+    );
+    const lines = s.split("\n");
+    expect(lines).toContain("Email: skipped (no_valid_recipient)");
+    expect(lines).toContain("Naukri: ready (portal_queued)");
+    expect(lines).toContain("Status: ready");
+    expect(lines.indexOf("Email: skipped (no_valid_recipient)")).toBeLessThan(lines.indexOf("Naukri: ready (portal_queued)"));
+    expect(lines.indexOf("Naukri: ready (portal_queued)")).toBeLessThan(lines.indexOf("Job page: /jobs/7"));
+    expect(s).not.toContain("https://www.naukri.com");
+  });
+
+  test("a job with only a portal memo shows one Naukri line and no duplicate job reason", () => {
+    const s = formatSummary(
+      job({
+        state: "failed",
+        reason: "portal: portal_interrupted",
+        pendingData: JSON.stringify({ kind: "channels", channels: { portal: { state: "failed", reason: "portal_interrupted", url: "" } } }),
+      }),
+    );
+    expect(s.split("\n").filter((l) => l.startsWith("Naukri:"))).toEqual(["Naukri: failed (portal_interrupted)"]);
+    expect(s).toContain("Status: failed");
+    expect(s).not.toContain("portal: portal_interrupted");
+  });
+
   test("a dropped low-fit job shows the short reason code, not the model's explanation", () => {
     const s = formatSummary(job({ state: "dropped", reason: "low_fit: Too junior because of purple-monkey-dishwasher", pendingData: null }));
     expect(s).toMatch(/dropped/i);

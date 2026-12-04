@@ -991,8 +991,11 @@ function portalAwaitsCheck(job: JobRow, applications: ApplicationRow[]): boolean
   return parsePendingData(job.pendingData)?.channels?.portal?.state === "failed" && unconfirmedPortalRows(applications).length > 0;
 }
 
-/** Which channel "Mark as done" records: the one that handed the job over, the form when unsure (Phase 2). */
-function markDoneChannel(job: JobRow, applications: ApplicationRow[]): "form" | "portal" {
+/**
+ * Which channel handed the job over: the one "Mark as done" records, the form when unsure (Phase 2).
+ * The job page and the Telegram hand-off use this same rule to show the portal hand-off.
+ */
+export function handoverChannel(job: JobRow, applications: ApplicationRow[]): "form" | "portal" {
   const channels = parsePendingData(job.pendingData)?.channels;
   if (job.state === "needs_user") {
     return channels?.form?.state !== "needs_user" && channels?.portal?.state === "needs_user" ? "portal" : "form";
@@ -1032,7 +1035,7 @@ export function markFormDone(jobId: number, deps: PipelineDeps): Promise<JobRow>
     const job = mustGetJob(jobId, deps);
     const applications = deps.repo.applicationsFor(jobId);
     if (!canMarkDone(job, applications)) throw new RetryError("This job is not waiting for you.");
-    const channel = markDoneChannel(job, applications);
+    const channel = handoverChannel(job, applications);
     const current = parsePendingData(job.pendingData)?.channels ?? {};
     const done = { state: "sent" as const, reason: "done_by_user" };
     const portalUrl = channel === "portal" ? (current.portal?.url ?? portalUrlOfJob(job)) : null;

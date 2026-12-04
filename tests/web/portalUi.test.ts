@@ -16,6 +16,7 @@ import { PortalTaskRepo } from "../../src/portal/tasks.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 import { addResume, loadProfile, saveProfile } from "../../src/profile/store.js";
 import { createApp } from "../../src/web/app.js";
+import { PORTAL_FALLBACK_HELP, escapeHtml, portalHelp } from "../../src/web/views.js";
 
 const HOST = "127.0.0.1:4477";
 const POST = "Acme is hiring a React Developer. Send your CV to hr@acme.com.";
@@ -182,6 +183,7 @@ const PORTAL_CODES = [
   "portal_off",
   "portal_job_not_ready",
   "portal_url_rejected",
+  "portal_runner_error",
   "unconfirmed_submit",
   "fact_check_unresolved",
   "duplicate",
@@ -391,25 +393,66 @@ describe("portal channel: waiting for the extension", () => {
 });
 
 describe("portal channel: hand-off (needs_user)", () => {
-  test("every portal reason gets a plain-English line in the hand-off box", async () => {
+  test("every portal reason gets its own exact help text in the hand-off box, never the fallback", async () => {
     const { app, repo } = setup();
     for (const code of PORTAL_CODES) {
+      const help = portalHelp(code, "needs_user");
+      expect(help, `${code} has an entry`).toBeDefined();
       const job = portalJob(repo, {
         state: "needs_user",
         reason: `portal: ${code}`,
         portalMemo: { state: "needs_user", reason: code },
       });
-      const html = await (await req(app, `/jobs/${job.id}`)).text();
-      expect(handoffBox(html), code).toMatch(/<p>[^<]{25,}<\/p>/);
+      const box = handoffBox(await (await req(app, `/jobs/${job.id}`)).text());
+      expect(box, code).toContain(`<p>${escapeHtml(help ?? "")}</p>`);
+      expect(box, code).not.toContain(escapeHtml(PORTAL_FALLBACK_HELP));
     }
   });
 
-  test("a failed job with a portal reason also gets its plain-English line", async () => {
+  test("a code the tool does not know gets the fallback sentence in the hand-off box", async () => {
+    const { app, repo } = setup();
+    const job = portalJob(repo, {
+      state: "needs_user",
+      reason: "portal: portal_made_up",
+      portalMemo: { state: "needs_user", reason: "portal_made_up" },
+    });
+    const box = handoffBox(await (await req(app, `/jobs/${job.id}`)).text());
+    expect(box).toContain(`<p>${escapeHtml(PORTAL_FALLBACK_HELP)}</p>`);
+  });
+
+  test("known codes read as their own plain sentences (literal spot checks)", async () => {
+    const { app, repo } = setup();
+    const expected: [string, string][] = [
+      ["portal_login_required", "Naukri wants you to log in first."],
+      ["portal_unconfirmed", "did not see Naukri confirm the application"],
+      ["portal_file_upload", "asks for a file upload"],
+      ["portal_runner_error", "browser extension could not finish"],
+    ];
+    for (const [code, phrase] of expected) {
+      const job = portalJob(repo, { state: "needs_user", reason: `portal: ${code}`, portalMemo: { state: "needs_user", reason: code } });
+      const box = handoffBox(await (await req(app, `/jobs/${job.id}`)).text());
+      expect(box, code).toContain(phrase);
+    }
+  });
+
+  test("a timeout or restart reads differently when the user was the one waited for", () => {
+    for (const code of ["portal_timeout", "portal_interrupted"]) {
+      const waiting = portalHelp(code, "needs_user");
+      const failed = portalHelp(code, "failed");
+      expect(waiting, code).toContain("Naukri tab JobAutomate opened");
+      expect(failed, code).toBeDefined();
+      expect(failed, code).not.toBe(waiting);
+    }
+  });
+
+  test("a failed job with a portal reason shows that code's exact help text on the page", async () => {
     const { app, repo } = setup();
     for (const code of PORTAL_CODES) {
+      const help = portalHelp(code, "failed");
+      expect(help, `${code} has an entry`).toBeDefined();
       const job = portalJob(repo, { state: "failed", reason: `portal: ${code}`, portalMemo: { state: "failed", reason: code } });
       const html = await (await req(app, `/jobs/${job.id}`)).text();
-      expect(html, code).toMatch(/<p>[^<]{25,}<\/p>/);
+      expect(html, code).toContain(`<p>${escapeHtml(help ?? "")}</p>`);
     }
   });
 

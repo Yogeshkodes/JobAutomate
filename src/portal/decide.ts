@@ -61,11 +61,28 @@ export const MAX_AUTO_ACTIONS = 60;
 /** Hosts of the portals the extension works on (D1); a "company site" link back to one is no hand-off. */
 const PORTAL_HOST_RE = /(^|\.)naukri\.com$/i;
 
-/** `unknown` notes from the adapter that name what went wrong, and the reason the job is handed over with. */
+/**
+ * `unknown` notes that name what went wrong, and the reason the job is handed over with. A note not
+ * listed here (an unrecognised or unreadable page, or anything new) is shown as `portal_unknown_page`.
+ * The runner's own failures (extension switched off, page load or task timeout, tab moved to another
+ * origin, no contact with the app, unexpected error) are not about the page, so they share one reason.
+ */
 const UNKNOWN_NOTE_REASONS: Record<string, string> = {
   fill_failed: "portal_fill_failed",
   page_changed: "portal_page_changed",
+  runner_disabled: "portal_runner_error",
+  page_load_timeout: "portal_runner_error",
+  origin_changed: "portal_runner_error",
+  report_failed: "portal_runner_error",
+  task_timeout: "portal_runner_error",
+  unexpected_error: "portal_runner_error",
 };
+
+function unknownReasonFor(note: string | undefined): string {
+  return note !== undefined && Object.hasOwn(UNKNOWN_NOTE_REASONS, note)
+    ? (UNKNOWN_NOTE_REASONS[note] ?? "portal_unknown_page")
+    : "portal_unknown_page";
+}
 
 /**
  * What a decision remembers about a task between two reports, in this process only. Losing it (an
@@ -236,7 +253,7 @@ async function decideObserved(ctx: Ctx, observation: PortalObservation): Promise
     case "login":
       return stopForUser(ctx, observation, "portal_login_required");
     case "unknown":
-      return stopForUser(ctx, observation, UNKNOWN_NOTE_REASONS[observation.note ?? ""] ?? "portal_unknown_page");
+      return stopForUser(ctx, observation, unknownReasonFor(observation.note));
     case "confirmation":
       return recordSent(ctx, observation.byUser === true);
     case "questions":
