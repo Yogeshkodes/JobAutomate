@@ -126,6 +126,28 @@ ${regenerate}
 </fieldset>`;
 }
 
+/** Shown on the setup page above the portal settings. Plain text; escaped when rendered. */
+export const PORTAL_RISK_TEXT = [
+  "Applying through a job portal such as Naukri with automation may break the terms of use of the portal and can get your account restricted.",
+  "Assisted (the default) fills in what it can and stops before the final click, so you finish each application yourself.",
+  "Auto submits applications by itself, so it uses a low daily cap and slow pacing. Keep both low.",
+  "The browser with the JobAutomate extension must stay open while this runs.",
+];
+
+function portalSection(form: SetupForm, errors: FieldErrors): string {
+  const option = (value: string, label: string): string =>
+    `<option value="${e(value)}"${form.portalApplyMode === value ? " selected" : ""}>${e(label)}</option>`;
+  return `<fieldset><legend>Portal applications</legend>
+<div class="warn">${PORTAL_RISK_TEXT.map((line) => `<p>${e(line)}</p>`).join("")}</div>
+<label for="portalApplyMode">Portal apply mode</label>
+<select id="portalApplyMode" name="portalApplyMode">${option("off", "Off (never touch a portal)")}${option("assisted", "Assisted (you click the final button)")}${option("auto", "Auto (submits by itself)")}</select>${fieldError(errors, "portalApplyMode")}
+<label for="dailyPortalCap">Daily portal cap</label>
+<input type="number" id="dailyPortalCap" name="dailyPortalCap" value="${e(form.dailyPortalCap)}">${fieldError(errors, "dailyPortalCap")}
+<label for="portalPacingSeconds">Seconds between two portal applications (at least 45)</label>
+<input type="number" id="portalPacingSeconds" name="portalPacingSeconds" value="${e(form.portalPacingSeconds)}">${fieldError(errors, "portalPacingSeconds")}
+</fieldset>`;
+}
+
 export function renderSetup(view: SetupView): string {
   const { form, errors } = view;
   const summary = Object.keys(errors).length
@@ -199,6 +221,7 @@ ${textInput("skills", "Skills (comma separated)", form.skills, errors)}
 <label><input type="checkbox" name="allowAccountCreation" value="on"${form.allowAccountCreation ? " checked" : ""}> Allow creating accounts on career sites (new logins are stored encrypted on this computer)</label>
 <label><input type="checkbox" name="browserHeadless" value="on"${form.browserHeadless ? " checked" : ""}> Run the browser hidden (leave off to watch it fill in forms)</label>
 </fieldset>
+${portalSection(form, errors)}
 <button type="submit">Save</button>
 </form>
 <form id="unpair-form" method="post" action="/telegram/unpair"></form>

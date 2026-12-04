@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export type Channel = "email" | "form";
+export type Channel = "email" | "form" | "portal";
 
 export type JobState =
   | "new"
@@ -327,6 +327,25 @@ export class JobRepo {
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
          WHERE j.dedup_key = ? AND a.channel = 'form' AND a.status IN (${countedStatuses(includePracticed)})
+         LIMIT 1`,
+      )
+      .get(dedupKey);
+    return row !== undefined;
+  }
+
+  /**
+   * True when any job with this dedup key has a portal application that blocks a new one: sent,
+   * still submitting, or failed unconfirmed (it may have gone through, and a portal task is never
+   * re-run by itself); a practiced one counts only when `includePracticed` is set. The job itself is
+   * included on purpose: unlike forms, a portal application has no automatic or one-time retry.
+   */
+  hasPortalApplication(dedupKey: string, includePracticed: boolean): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
+         WHERE j.dedup_key = ? AND a.channel = 'portal'
+         AND (a.status IN (${countedStatuses(includePracticed)}) OR a.status = 'submitting' OR (a.status = 'failed'
+           AND CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json, '$.outcome') = 'unconfirmed' ELSE 0 END))
          LIMIT 1`,
       )
       .get(dedupKey);

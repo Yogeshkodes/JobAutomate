@@ -32,6 +32,10 @@ export type SetupForm = {
   fitThreshold: string;
   dailyEmailCap: string;
   dailyFormCap: string;
+  /** "off" | "assisted" | "auto" as submitted; anything else is rejected by the settings schema. */
+  portalApplyMode: string;
+  dailyPortalCap: string;
+  portalPacingSeconds: string;
   allowAccountCreation: boolean;
   browserHeadless: boolean;
 };
@@ -88,6 +92,9 @@ export function formFromStored(secrets: Secrets | null, profile: Profile | null,
     fitThreshold: String(settings.fitThreshold),
     dailyEmailCap: String(settings.dailyCaps.email),
     dailyFormCap: String(settings.dailyCaps.form),
+    portalApplyMode: settings.portalApplyMode,
+    dailyPortalCap: String(settings.dailyCaps.portal),
+    portalPacingSeconds: String(settings.portalPacingSeconds),
     allowAccountCreation: settings.allowAccountCreation,
     browserHeadless: settings.browserHeadless,
   };
@@ -154,6 +161,9 @@ export function readSetupBody(body: RawBody): SubmittedSetup {
       fitThreshold: str(body, "fitThreshold").trim(),
       dailyEmailCap: str(body, "dailyEmailCap").trim(),
       dailyFormCap: str(body, "dailyFormCap").trim(),
+      portalApplyMode: str(body, "portalApplyMode").trim(),
+      dailyPortalCap: str(body, "dailyPortalCap").trim(),
+      portalPacingSeconds: str(body, "portalPacingSeconds").trim(),
       allowAccountCreation: str(body, "allowAccountCreation") !== "",
       browserHeadless: str(body, "browserHeadless") !== "",
     },
@@ -167,6 +177,7 @@ const isBlank = (row: Record<string, string>): boolean => Object.values(row).eve
 const FIELD_KEYS: Record<string, string> = {
   "dailyCaps.email": "dailyEmailCap",
   "dailyCaps.form": "dailyFormCap",
+  "dailyCaps.portal": "dailyPortalCap",
 };
 
 function addIssues(errors: FieldErrors, issues: readonly { path: PropertyKey[]; message: string }[], prefix = ""): void {
@@ -275,7 +286,12 @@ export function parseSetup(
     dailyCaps: {
       email: num(form.dailyEmailCap),
       form: form.dailyFormCap === "" ? existing.settings.dailyCaps.form : num(form.dailyFormCap),
+      portal: form.dailyPortalCap === "" ? existing.settings.dailyCaps.portal : num(form.dailyPortalCap),
     },
+    // Blank portal fields (a page opened before they existed) keep the stored values.
+    portalApplyMode: form.portalApplyMode === "" ? existing.settings.portalApplyMode : form.portalApplyMode,
+    portalPacingSeconds:
+      form.portalPacingSeconds === "" ? existing.settings.portalPacingSeconds : num(form.portalPacingSeconds),
     allowAccountCreation: form.allowAccountCreation,
     browserHeadless: form.browserHeadless,
   });

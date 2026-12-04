@@ -51,6 +51,23 @@ const MIGRATIONS: Migration[] = [
     addColumnIfMissing(db, "jobs", "reminded_at", "TEXT");
     addColumnIfMissing(db, "jobs", "state_changed_at", "TEXT");
   },
+  // Phase 4: one row per browser-extension portal task. The "portal" application channel needs no
+  // change (applications.channel is a plain TEXT column).
+  `
+  CREATE TABLE IF NOT EXISTS portal_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs(id),
+    url TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    step TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'failed', 'timeout')),
+    created_at TEXT NOT NULL,
+    deadline_at TEXT NOT NULL,
+    last_action_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_portal_tasks_job_id ON portal_tasks(job_id);
+  CREATE INDEX IF NOT EXISTS idx_portal_tasks_status ON portal_tasks(status);
+  `,
 ];
 
 /** Opens (or creates) the database and applies any migrations that have not run yet. */

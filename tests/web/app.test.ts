@@ -497,6 +497,73 @@ describe("routing and setup", () => {
     expect(loadSettings(paths)).toMatchObject({ allowAccountCreation: false, browserHeadless: false });
   });
 
+  test("setup page has a Portal applications section with the risk text and the defaults", async () => {
+    const { app } = setup();
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toContain("<legend>Portal applications</legend>");
+    expect(html).toContain("may break the terms of use of the portal");
+    expect(html).toContain("get your account restricted");
+    expect(html).toContain("must stay open");
+    expect(html).toMatch(/<option value="assisted" selected>/);
+    expect(html).toMatch(/<option value="off"(?! selected)/);
+    expect(html).toMatch(/<option value="auto"(?! selected)/);
+    expect(html).toMatch(/name="dailyPortalCap"[^>]*value="20"/);
+    expect(html).toMatch(/name="portalPacingSeconds"[^>]*value="90"/);
+  });
+
+  test("POST /setup saves the portal mode, cap and pacing, and the page shows them again", async () => {
+    const { app, paths } = setup();
+    const res = await post(app, "/setup", {
+      ...VALID_SETUP,
+      anthropicApiKey: "",
+      gmailAppPassword: "",
+      portalApplyMode: "auto",
+      dailyPortalCap: "5",
+      portalPacingSeconds: "120",
+    });
+    expect(res.status).toBe(302);
+    expect(loadSettings(paths)).toMatchObject({
+      portalApplyMode: "auto",
+      portalPacingSeconds: 120,
+      dailyCaps: { portal: 5 },
+    });
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toMatch(/<option value="auto" selected>/);
+    expect(html).toMatch(/name="dailyPortalCap"[^>]*value="5"/);
+    expect(html).toMatch(/name="portalPacingSeconds"[^>]*value="120"/);
+  });
+
+  test("a setup form without the portal fields keeps the stored portal settings", async () => {
+    const { app, paths } = setup();
+    saveSettings(paths, {
+      ...loadSettings(paths),
+      portalApplyMode: "off",
+      portalPacingSeconds: 200,
+      dailyCaps: { ...loadSettings(paths).dailyCaps, portal: 3 },
+    });
+    const res = await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "" });
+    expect(res.status).toBe(302);
+    expect(loadSettings(paths)).toMatchObject({ portalApplyMode: "off", portalPacingSeconds: 200, dailyCaps: { portal: 3 } });
+  });
+
+  test("POST /setup rejects bad portal values with field errors and saves nothing", async () => {
+    const { app, paths } = setup();
+    const before = loadSettings(paths);
+    const badValues: Record<string, string>[] = [
+      { portalPacingSeconds: "30" },
+      { portalPacingSeconds: "abc" },
+      { dailyPortalCap: "-1" },
+      { portalApplyMode: "yolo" },
+    ];
+    for (const bad of badValues) {
+      const res = await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "", ...bad });
+      expect(res.status).toBe(400);
+      const html = await res.text();
+      expect(html.match(/<div class="error">/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
+      expect(loadSettings(paths)).toEqual(before);
+    }
+  });
+
   test("POST /setup rejects an invalid form cap with a field error and saves nothing", async () => {
     const { app, paths } = setup();
     const before = loadSettings(paths);

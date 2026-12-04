@@ -229,6 +229,54 @@ describe("JobRepo", () => {
     expect(repo.unconfirmedFormElsewhere("acme|qa", second.id)).toBe(false);
   });
 
+  test("the portal channel has its own dedup and daily count", () => {
+    const { repo } = newRepo();
+    const job = repo.insertJob({ sourceKind: "url", sourceText: "x", sourceUrl: "https://www.naukri.com/job-listings-1" });
+    repo.update(job.id, { dedupKey: "acme|dev" });
+    const other = newJob(repo, "another");
+    const rec = (status: "sent" | "practiced" | "failed" | "submitting", payloadJson = "{}", channel: "portal" | "form" | "email" = "portal") =>
+      repo.recordApplication({ jobId: job.id, channel, target: "https://www.naukri.com/job-listings-1", status, payloadJson, error: null });
+
+    rec("practiced");
+    expect(repo.hasApplication("acme|dev", "portal", "https://www.naukri.com/job-listings-1", true)).toBe(true);
+    expect(repo.hasApplication("acme|dev", "portal", "https://www.naukri.com/job-listings-1", false)).toBe(false);
+    expect(repo.hasApplication("acme|dev", "form", "https://www.naukri.com/job-listings-1", true)).toBe(false);
+    expect(repo.appliedElsewhere("acme|dev", other.id, true, "portal")).toBe(true);
+    expect(repo.appliedElsewhere("acme|dev", other.id, false, "portal")).toBe(false);
+    expect(repo.appliedElsewhere("acme|dev", other.id, true, "form")).toBe(false);
+
+    rec("sent");
+    rec("sent", JSON.stringify({ markedByUser: true }));
+    rec("sent", "{}", "form");
+    expect(repo.countSentToday("portal", new Date())).toBe(1);
+    expect(repo.countSentToday("form", new Date())).toBe(1);
+    expect(repo.hasApplication("acme|dev", "portal", "https://www.naukri.com/job-listings-1", false)).toBe(true);
+  });
+
+  test("hasPortalApplication blocks on sent, submitting and unconfirmed rows, and on practiced ones only in practice mode", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo, "first");
+    repo.update(job.id, { dedupKey: "acme|dev" });
+    const rec = (status: "sent" | "practiced" | "failed" | "submitting", payloadJson = "{}", channel: "portal" | "form" = "portal") =>
+      repo.recordApplication({ jobId: job.id, channel, target: "https://www.naukri.com/j/1", status, payloadJson, error: null });
+
+    expect(repo.hasPortalApplication("acme|dev", true)).toBe(false);
+    rec("failed", JSON.stringify({ outcome: "error" }));
+    rec("failed", "not json");
+    rec("sent", "{}", "form");
+    expect(repo.hasPortalApplication("acme|dev", true)).toBe(false);
+
+    rec("practiced");
+    expect(repo.hasPortalApplication("acme|dev", true)).toBe(true);
+    expect(repo.hasPortalApplication("acme|dev", false)).toBe(false);
+
+    const sub = rec("submitting");
+    expect(repo.hasPortalApplication("acme|dev", false)).toBe(true);
+    repo.updateApplication(sub.id, { status: "failed", payloadJson: JSON.stringify({ outcome: "unconfirmed" }) });
+    expect(repo.hasPortalApplication("acme|dev", false)).toBe(true);
+    expect(repo.hasPortalApplication("acme|qa", true)).toBe(false);
+  });
+
   test("hasFormApplication keys on company and role only, not on the apply address", () => {
     const { repo } = newRepo();
     const job = newJob(repo, "first");
@@ -268,7 +316,7 @@ describe("openDb", () => {
       const repo2 = new JobRepo(db2);
       expect(repo2.get(job.id)?.sourceUrl).toBe("https://e.com/j");
       const versions = db2.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
-      expect(versions.n).toBe(4);
+      expect(versions.n).toBe(5);
       db2.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -293,7 +341,7 @@ describe("openDb", () => {
       expect(repo2.get(job.id)).toMatchObject({ state: "practiced", dedupKey: "acme|dev" });
       expect(repo2.applicationsFor(job.id)).toHaveLength(1);
       const versions = db2.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
-      expect(versions.v).toBe(4);
+      expect(versions.v).toBe(5);
       // New state and channel values are accepted after the upgrade.
       repo2.update(job.id, { state: "needs_user" });
       repo2.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/j", status: "practiced", payloadJson: "{}", error: null });
@@ -303,7 +351,7 @@ describe("openDb", () => {
       // Opening again does not re-run anything.
       const db3 = openDb(file);
       const n = db3.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
-      expect(n.n).toBe(4);
+      expect(n.n).toBe(5);
       db3.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -519,7 +567,7 @@ describe("migration 4", () => {
     const db = openDb(file);
     expect(columns(db)).toEqual(expect.arrayContaining(["reminded_at", "state_changed_at"]));
     const version = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
-    expect(version.v).toBe(4);
+    expect(version.v).toBe(5);
     const repo = new JobRepo(db);
     const old = repo.list()[0];
     expect(old?.sourceText).toBe("old post");
@@ -551,6 +599,97 @@ describe("migration 4", () => {
     const db = openDb(file);
     expect(columns(db).filter((c) => c === "reminded_at")).toHaveLength(1);
     expect(columns(db)).toContain("state_changed_at");
+    db.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+});
+
+describe("migration 5 (portal_tasks)", () => {
+  const PHASE3_SCHEMA = `
+    CREATE TABLE jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, source_kind TEXT NOT NULL, source_text TEXT NOT NULL,
+      source_url TEXT, dedup_key TEXT, state TEXT NOT NULL DEFAULT 'new', reason TEXT, triage_json TEXT,
+      pending_question TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      pending_data TEXT, fact_check_rounds INTEGER NOT NULL DEFAULT 0, reminded_at TEXT, state_changed_at TEXT
+    );
+    CREATE TABLE applications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id), channel TEXT NOT NULL,
+      target TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL
+    );
+    CREATE TABLE schema_version (version INTEGER NOT NULL);
+    INSERT INTO schema_version (version) VALUES (1), (2), (3), (4);
+    INSERT INTO jobs (source_kind, source_text, state, created_at, updated_at)
+      VALUES ('text', 'old post', 'sent', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+    INSERT INTO applications (job_id, channel, target, status, payload_json, created_at)
+      VALUES (1, 'form', 'https://acme.com/j', 'sent', '{}', '2026-12-02T00:00:00.000Z');
+  `;
+
+  function phase3Db(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-db-"));
+    const file = path.join(dir, "phase3.sqlite");
+    const old = new DatabaseSync(file);
+    old.exec(PHASE3_SCHEMA);
+    old.close();
+    return file;
+  }
+
+  const taskColumns = (db: DatabaseSync): string[] =>
+    (db.prepare("PRAGMA table_info(portal_tasks)").all() as { name: string }[]).map((c) => c.name);
+
+  test("a Phase 3 database gains the portal_tasks table and keeps its rows", () => {
+    const file = phase3Db();
+    const db = openDb(file);
+    expect(taskColumns(db)).toEqual(
+      ["id", "job_id", "url", "mode", "step", "status", "created_at", "deadline_at", "last_action_at"],
+    );
+    const version = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
+    expect(version.v).toBe(5);
+    const repo = new JobRepo(db);
+    expect(repo.list()[0]?.sourceText).toBe("old post");
+    expect(repo.applicationsFor(1)).toHaveLength(1);
+    // The new channel is accepted next to the old rows.
+    repo.recordApplication({ jobId: 1, channel: "portal", target: "https://www.naukri.com/j/1", status: "practiced", payloadJson: "{}", error: null });
+    expect(repo.applicationsFor(1)).toHaveLength(2);
+    db.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+
+  test("a task row can be stored, and only the four statuses are accepted", () => {
+    const file = phase3Db();
+    const db = openDb(file);
+    const insert = db.prepare(
+      `INSERT INTO portal_tasks (job_id, url, mode, step, status, created_at, deadline_at, last_action_at)
+       VALUES (1, ?, 'assisted', 'start', ?, '2026-12-04T10:00:00.000Z', '2026-12-04T10:03:00.000Z', NULL)`,
+    );
+    for (const status of ["open", "done", "failed", "timeout"]) insert.run("https://www.naukri.com/j/1", status);
+    expect(() => insert.run("https://www.naukri.com/j/1", "bogus")).toThrow();
+    const n = db.prepare("SELECT COUNT(*) AS n FROM portal_tasks").get() as { n: number };
+    expect(n.n).toBe(4);
+    // A task must belong to a real job.
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO portal_tasks (job_id, url, mode, step, status, created_at, deadline_at) VALUES (99, 'u', 'auto', 's', 'open', 'a', 'b')`,
+        )
+        .run(),
+    ).toThrow();
+    db.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+
+  test("opening again does not fail or re-run the migration, and keeps the tasks", () => {
+    const file = phase3Db();
+    const first = openDb(file);
+    first
+      .prepare(
+        `INSERT INTO portal_tasks (job_id, url, mode, step, status, created_at, deadline_at) VALUES (1, 'u', 'auto', 's', 'open', 'a', 'b')`,
+      )
+      .run();
+    first.close();
+    const db = openDb(file);
+    const rows = db.prepare("SELECT COUNT(*) AS n FROM schema_version WHERE version = 5").get() as { n: number };
+    expect(rows.n).toBe(1);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM portal_tasks").get() as { n: number }).n).toBe(1);
     db.close();
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
   });

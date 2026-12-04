@@ -72,7 +72,9 @@ describe("settings", () => {
     expect(loadSettings(resolvePaths(tmp))).toEqual({
       practiceMode: true,
       fitThreshold: 60,
-      dailyCaps: { email: 20, form: 15 },
+      dailyCaps: { email: 20, form: 15, portal: 20 },
+      portalApplyMode: "assisted",
+      portalPacingSeconds: 90,
       allowAccountCreation: false,
       browserHeadless: false,
       models: { triage: "claude-haiku-5-5", writing: "claude-opus-5-5" },
@@ -90,7 +92,7 @@ describe("settings", () => {
       }),
     );
     const s = loadSettings(p);
-    expect(s.dailyCaps).toEqual({ email: 5, form: 15 });
+    expect(s.dailyCaps).toEqual({ email: 5, form: 15, portal: 20 });
     expect(s.allowAccountCreation).toBe(false);
     expect(s.browserHeadless).toBe(false);
     expect(s.practiceMode).toBe(false);
@@ -103,6 +105,45 @@ describe("settings", () => {
     expect(() => loadSettings(p)).toThrow(/settings\.json/);
     fs.writeFileSync(p.settingsFile, JSON.stringify({ dailyCaps: { form: 0 } }));
     expect(loadSettings(p).dailyCaps.form).toBe(0);
+  });
+
+  test("an old Phase 3 settings file loads with the portal defaults", () => {
+    fs.writeFileSync(
+      p.settingsFile,
+      JSON.stringify({ practiceMode: false, dailyCaps: { email: 5, form: 7 }, allowAccountCreation: true }),
+    );
+    const s = loadSettings(p);
+    expect(s.dailyCaps).toEqual({ email: 5, form: 7, portal: 20 });
+    expect(s.portalApplyMode).toBe("assisted");
+    expect(s.portalPacingSeconds).toBe(90);
+    expect(s.allowAccountCreation).toBe(true);
+  });
+
+  test("portalApplyMode only accepts off, assisted or auto", () => {
+    for (const mode of ["off", "assisted", "auto"]) {
+      fs.writeFileSync(p.settingsFile, JSON.stringify({ portalApplyMode: mode }));
+      expect(loadSettings(p).portalApplyMode).toBe(mode);
+    }
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ portalApplyMode: "yolo" }));
+    expect(() => loadSettings(p)).toThrow(/settings\.json/);
+  });
+
+  test("the portal cap must be a non-negative whole number", () => {
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ dailyCaps: { portal: -1 } }));
+    expect(() => loadSettings(p)).toThrow(/settings\.json/);
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ dailyCaps: { portal: 1.5 } }));
+    expect(() => loadSettings(p)).toThrow(/settings\.json/);
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ dailyCaps: { portal: 0 } }));
+    expect(loadSettings(p).dailyCaps.portal).toBe(0);
+  });
+
+  test("portal pacing must be a whole number of at least 45 seconds", () => {
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ portalPacingSeconds: 44 }));
+    expect(() => loadSettings(p)).toThrow(/settings\.json/);
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ portalPacingSeconds: 60.5 }));
+    expect(() => loadSettings(p)).toThrow(/settings\.json/);
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ portalPacingSeconds: 45 }));
+    expect(loadSettings(p).portalPacingSeconds).toBe(45);
   });
 
   test("loadSettings merges a partial file over defaults", () => {

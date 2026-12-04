@@ -11,8 +11,13 @@ export const SettingsSchema = z.object({
     .object({
       email: z.number().int().min(0).default(20),
       form: z.number().int().min(0).default(15),
+      portal: z.number().int().min(0).default(20),
     })
-    .default({ email: 20, form: 15 }),
+    .default({ email: 20, form: 15, portal: 20 }),
+  /** off: never touch a portal; assisted: fill in, the user clicks the final button; auto: submits by itself. */
+  portalApplyMode: z.enum(["off", "assisted", "auto"]).default("assisted"),
+  /** Minimum gap between two portal applications. Slow on purpose: fast, regular clicks get accounts restricted. */
+  portalPacingSeconds: z.number().int().min(45).default(90),
   allowAccountCreation: z.boolean().default(false),
   browserHeadless: z.boolean().default(false),
   models: z
