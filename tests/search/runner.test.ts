@@ -19,7 +19,7 @@ import type { ReadPageResult } from "../../src/search/readPage.js";
 import { SearchRepo } from "../../src/search/repo.js";
 import { admitListing, runSearch, type SearchDeps } from "../../src/search/runner.js";
 import type { Listing, SourceId } from "../../src/search/types.js";
-import type { JobSearchAi, WebFind, WebSearchPlan } from "../../src/search/webSearch.js";
+import { WebSearchError, type JobSearchAi, type WebFind, type WebSearchPlan } from "../../src/search/webSearch.js";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -843,5 +843,16 @@ describe("web search", () => {
     const s = t.searchRepo.sourceState("websearch");
     expect(s?.lastDetail).toBe("setup_required");
     expect(s?.consecutiveFailures).toBe(1);
+  });
+
+  test("searches billed before a failure still count toward today's budget", async () => {
+    const t = setup({ search: { webSearch: { enabled: true, maxSearchesPerDay: 10, generalSearchesPerRun: 3 } } });
+    t.webSearch.error = new WebSearchError(new Error("boom"), 2);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await run(t);
+    errors.mockRestore();
+    const c = t.state.clock;
+    const day = `${c.getFullYear()}-${String(c.getMonth() + 1).padStart(2, "0")}-${String(c.getDate()).padStart(2, "0")}`;
+    expect(t.searchRepo.meta(`websearch_used:${day}`)).toBe("2");
   });
 });

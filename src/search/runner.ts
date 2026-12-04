@@ -12,7 +12,7 @@ import type { SearchRepo } from "./repo.js";
 import { deriveSearchTerms, type SearchTerms } from "./terms.js";
 import { listingToJobInput } from "./text.js";
 import type { HitRow, Listing, SourceId, SourceState, SourceStatus } from "./types.js";
-import { planWebSearch, webFindToListing, type JobSearchAi } from "./webSearch.js";
+import { planWebSearch, searchesUsedBy, webFindToListing, type JobSearchAi } from "./webSearch.js";
 
 export type SearchDeps = {
   pipeline: PipelineDeps;
@@ -407,6 +407,9 @@ async function runWebSearch(ctx: RunContext, manual: boolean): Promise<SourceRun
     for (const find of finds) count(counts, await handleListing(webFindToListing(find, ""), ctx, null));
   } catch (err) {
     if (err instanceof PipelineClosedError) throw err;
+    // Searches billed before the failure still count, so the daily budget is never under-counted.
+    const billed = searchesUsedBy(err);
+    if (billed > 0) deps.search.setMeta(usedKey, String(usedToday + billed));
     status = "error";
     detail = err instanceof SetupRequiredError ? "setup_required" : errorClass(err);
     console.error(`Web search failed (${errorClass(err)}).`);
