@@ -13,6 +13,17 @@
  * - Anything unknown stops the task: a question nobody can answer → `needs_input`, a page the app
  *   does not recognise or a failed fill → `needs_user`. Nothing is submitted after such a report.
  *
+ * One submit per task. A task has at most one write-ahead (`submitting`) row, and it is never
+ * re-armed. Two actions touch it:
+ *   - `click_apply` writes it (record before the click), without a `submitted` mark. Naukri may treat
+ *     the click as a direct apply, so the next report may be the confirmation, or the questions.
+ *   - the first `submit` marks it `submitted` (writing it first when the questions showed before any
+ *     click). From then on the confirmation is the only report that can lead anywhere but a stop:
+ *     the same questions again (a validation error), different questions, the Apply or Applied
+ *     button, an unknown page, a login page, all end the task as an unconfirmed submit
+ *     (`portal: unconfirmed_submit`) and never a second submit.
+ * The mark is stored on the row itself, so a restart in between keeps it.
+ *
  * Pacing between two portal applications is enforced where tasks are handed out
  * (`PortalTaskRepo.nextOpen`, one task at a time), so a decision never starts a second application
  * while another one runs.
@@ -193,6 +204,10 @@ async function decideForTask(
   const job = deps.repo.get(task.jobId);
   if (job === null) return { action: { type: "stop", reason: "job_missing" } };
   const ownRow = ownSubmittingRow(deps, job.id, task.id);
+  // The submit has gone out: only the confirmation may go on, everything else is an unconfirmed submit.
+  if (ownRow !== null && isSubmitted(ownRow) && observation.kind !== "confirmation") {
+    return unconfirmedSubmit(deps, job, task, ownRow, "no_confirmation_after_submit");
+  }
   const target = targetOf(task.url);
   const triage = parseTriage(job);
   if (mode === "off" || triage === null) {
@@ -293,6 +308,7 @@ async function autoQuestions(ctx: Ctx, shown: FieldDescriptor[]): Promise<Decisi
       if (blocked) return blocked;
       writeAhead(ctx);
     }
+    markSubmitted(ctx);
     ctx.notes.answered = null;
     return { action: { type: "submit" } };
   }
@@ -450,6 +466,19 @@ function writeAhead(ctx: Ctx): void {
   });
 }
 
+/** The row of a task whose `submit` action has been handed out: the page may have sent the application. */
+function isSubmitted(row: ApplicationRow): boolean {
+  return payloadOf(row)["submitted"] === true;
+}
+
+/** Marks the write-ahead row before `submit` is returned; the mark is never removed. */
+function markSubmitted(ctx: Ctx): void {
+  if (ctx.ownRow === null) throw new Error("A submit needs its write-ahead row.");
+  ctx.ownRow = ctx.deps.repo.updateApplication(ctx.ownRow.id, {
+    payloadJson: JSON.stringify({ ...payloadOf(ctx.ownRow), submitted: true }),
+  });
+}
+
 /** Keeps the answers given on the write-ahead row, so the job page shows what was sent. */
 function noteFills(ctx: Ctx, shown: FieldDescriptor[], fills: { id: string; value: string }[]): void {
   if (ctx.ownRow === null || fills.length === 0) return;
@@ -464,9 +493,10 @@ function noteFills(ctx: Ctx, shown: FieldDescriptor[], fills: { id: string; valu
 
 /**
  * Ends this task's write-ahead row when the task stops before a confirmation. With the
- * questionnaire still open nothing has gone out yet, so the row is just stopped. After any other
- * page (a click with no clear result, a failed fill) it may have gone through: unconfirmed, which
- * blocks the role from being applied to again until the user looks.
+ * questionnaire still open and no submit handed out, nothing has gone out yet, so the row is just
+ * stopped. After a submit, or after any other page (a click with no clear result, a failed fill),
+ * it may have gone through: unconfirmed, which blocks the role from being applied to again until
+ * the user looks.
  */
 function closeOwnRow(
   deps: PortalDecideDeps,
@@ -475,12 +505,67 @@ function closeOwnRow(
   reason: string,
 ): void {
   if (row === null) return;
-  const open = observation.kind === "questions";
+  const open = observation.kind === "questions" && !isSubmitted(row);
   deps.repo.updateApplication(row.id, {
     status: "failed",
     payloadJson: JSON.stringify({ ...payloadOf(row), outcome: open ? "stopped" : "unconfirmed", detail: reason }),
     error: open ? reason : UNCONFIRMED_SUBMIT,
   });
+}
+
+/** The reason a job carries when a portal submit may have gone out and nobody saw the result. */
+const PORTAL_UNCONFIRMED_SUBMIT = `portal: ${UNCONFIRMED_SUBMIT}`;
+
+/** Closes `row` as an unconfirmed submit and fails its job. Used by the decision and by the API's stops. */
+function unconfirmedSubmit(
+  deps: PipelineDeps,
+  job: JobRow,
+  task: PortalTaskRow,
+  row: ApplicationRow,
+  detail: string,
+): Decision {
+  deps.repo.updateApplication(row.id, {
+    status: "failed",
+    payloadJson: JSON.stringify({ ...payloadOf(row), outcome: "unconfirmed", detail }),
+    error: UNCONFIRMED_SUBMIT,
+  });
+  return {
+    action: { type: "stop", reason: "portal_unconfirmed" },
+    job: writeOutcome(deps, job, task, {
+      state: "failed",
+      reason: UNCONFIRMED_SUBMIT,
+      jobReason: PORTAL_UNCONFIRMED_SUBMIT,
+    }),
+  };
+}
+
+/** The task's open write-ahead row, or null. */
+export function openSubmitOf(deps: Pick<PipelineDeps, "repo">, task: PortalTaskRow): ApplicationRow | null {
+  return ownSubmittingRow(deps, task.jobId, task.id);
+}
+
+/**
+ * For a task that ends without a decision (portal apply switched off, a failed decision, a timeout):
+ * an open `submitting` row means a click may have gone out, so the row becomes an unconfirmed submit
+ * and the job fails as `portal: unconfirmed_submit`. Runs in the pipeline queue, like a decision.
+ * Returns whether there was an open row.
+ */
+export async function closeOpenSubmit(
+  task: PortalTaskRow,
+  detail: string,
+  deps: PipelineDeps & { memory?: PortalMemory },
+): Promise<boolean> {
+  const job = await exclusive(async () => {
+    const row = openSubmitOf(deps, task);
+    const current = deps.repo.get(task.jobId);
+    if (row === null || current === null) return null;
+    const { job: failed } = unconfirmedSubmit(deps, current, task, row, detail);
+    return failed ?? null;
+  });
+  (deps.memory ?? sharedMemory).forget(task.id);
+  if (job === null) return false;
+  await tellStateChange(deps, job);
+  return true;
 }
 
 type Planned = { fills: { id: string; value: string }[] } | { decision: Decision };
@@ -557,6 +642,8 @@ function toUser(deps: PortalDecideDeps, job: JobRow, task: PortalTaskRow, reason
 type Outcome = {
   state: JobState;
   reason: string | null;
+  /** The reason shown on the job when it differs from the portal's own (`reason`). */
+  jobReason?: string;
   question?: string;
   pending?: { kind: "fact_check"; items: string[] } | { kind: "question" };
 };
@@ -570,7 +657,7 @@ function settle(ctx: Ctx, outcome: Outcome): JobRow {
  * Stores the portal outcome on the job. What the email and form channels recorded is kept; the
  * portal's own result (with the job page link the user may need) goes next to it as `portal`.
  */
-function writeOutcome(deps: PortalDecideDeps, job: JobRow, task: PortalTaskRow, outcome: Outcome): JobRow {
+function writeOutcome(deps: PipelineDeps, job: JobRow, task: PortalTaskRow, outcome: Outcome): JobRow {
   const memo = {
     channels: channelMemosOf(job),
     portal: { state: outcome.state, reason: outcome.reason, url: task.url },
@@ -579,7 +666,7 @@ function writeOutcome(deps: PortalDecideDeps, job: JobRow, task: PortalTaskRow, 
   const pendingData = waiting ? { ...(outcome.pending ?? { kind: "question" }), ...memo } : { kind: "channels", ...memo };
   return deps.repo.update(job.id, {
     state: outcome.state,
-    reason: outcome.reason,
+    reason: outcome.jobReason ?? outcome.reason,
     pendingQuestion: waiting ? (outcome.question ?? null) : null,
     pendingData: JSON.stringify(pendingData),
   });
@@ -593,7 +680,7 @@ function waitForUser(fields: { id: string; value: string }[]): PortalAction {
   return { type: "answer", fields, awaitUser: true };
 }
 
-function ownSubmittingRow(deps: PortalDecideDeps, jobId: number, taskId: number): ApplicationRow | null {
+function ownSubmittingRow(deps: Pick<PipelineDeps, "repo">, jobId: number, taskId: number): ApplicationRow | null {
   const rows = deps.repo
     .applicationsFor(jobId)
     .filter((a) => a.channel === "portal" && a.status === "submitting" && payloadOf(a)["taskId"] === taskId);

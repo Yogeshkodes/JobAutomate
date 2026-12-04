@@ -582,6 +582,113 @@ describe("POST /api/portal/report", () => {
     expect(logged).not.toContain("hr@acme.com");
   });
 
+  describe("a task stopped without decide leaves no open submit behind", () => {
+    type Harness = ReturnType<typeof setup>;
+
+    /** A task whose click may have gone out: its `submitting` row exists, as decide writes it. */
+    function withOpenSubmit(h: Harness) {
+      const task = h.addTask(URL1, "auto");
+      h.repo.recordApplication({
+        jobId: task.jobId,
+        channel: "portal",
+        target: URL1,
+        status: "submitting",
+        payloadJson: JSON.stringify({ taskId: task.id, url: URL1, mode: "auto", fills: [] }),
+        error: null,
+      });
+      return task;
+    }
+
+    function expectClosedAsUnconfirmed(h: Harness, jobId: number) {
+      const rows = h.repo.applicationsFor(jobId).filter((a) => a.channel === "portal");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ status: "failed", error: "unconfirmed_submit" });
+      expect(JSON.parse(rows[0]?.payloadJson ?? "{}")).toMatchObject({ outcome: "unconfirmed" });
+      expect(h.repo.get(jobId)).toMatchObject({ state: "failed", reason: "portal: unconfirmed_submit" });
+    }
+
+    test("portal mode switched off: the open row becomes unconfirmed and the job fails portal: unconfirmed_submit", async () => {
+      const h = setup();
+      const task = withOpenSubmit(h);
+      const mine = await lease(h.app);
+      saveSettings(h.paths, { ...DEFAULT_SETTINGS, portalApplyMode: "off" });
+
+      const res = await report(h.app, { ...mine, observation: LOGIN });
+      expect(await res.json()).toEqual({ action: { type: "stop", reason: "portal_off" } });
+      expect(h.tasks.get(task.id)?.status).toBe("failed");
+      expectClosedAsUnconfirmed(h, task.jobId);
+    });
+
+    test("portal mode off with no submit row changes no job", async () => {
+      const h = setup();
+      const task = h.addTask(URL1, "auto");
+      const before = h.repo.get(task.jobId);
+      const mine = await lease(h.app);
+      saveSettings(h.paths, { ...DEFAULT_SETTINGS, portalApplyMode: "off" });
+
+      await report(h.app, { ...mine, observation: LOGIN });
+      expect(h.repo.get(task.jobId)).toEqual(before);
+      expect(h.repo.applicationsFor(task.jobId)).toEqual([]);
+    });
+
+    test("a decide that throws: the open row becomes unconfirmed", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const h = setup({
+        decide: async () => {
+          throw new Error("boom");
+        },
+      });
+      const task = withOpenSubmit(h);
+      const res = await report(h.app, { ...(await lease(h.app)), observation: LOGIN });
+      expect(await res.json()).toEqual({ action: { type: "stop", reason: "decision_error" } });
+      expectClosedAsUnconfirmed(h, task.jobId);
+    });
+
+    test("an action that breaks the schema: the open row becomes unconfirmed", async () => {
+      const bad = { type: "navigate", url: "https://evil.example" } as unknown as PortalAction;
+      const h = setup({ decide: async () => bad });
+      const task = withOpenSubmit(h);
+      const res = await report(h.app, { ...(await lease(h.app)), observation: LOGIN });
+      expect(await res.json()).toEqual({ action: { type: "stop", reason: "invalid_action" } });
+      expectClosedAsUnconfirmed(h, task.jobId);
+    });
+
+    test("a task that expires: the open row becomes unconfirmed and the caller is not told to fail the job as a timeout", async () => {
+      let now = new Date("2026-12-04T10:00:00Z").getTime();
+      const h = setup({ now: () => new Date(now) });
+      const task = withOpenSubmit(h);
+      const mine = await lease(h.app);
+      now += STEP_DEADLINE_MS + 1;
+
+      await report(h.app, { ...mine, observation: LOGIN });
+      await vi.waitFor(() => expectClosedAsUnconfirmed(h, task.jobId));
+      expect(h.tasks.get(task.id)?.status).toBe("timeout");
+      // The job already failed as an unconfirmed submit; a timeout failure on top would hide that.
+      expect(h.expired.flat().map((t) => t.id)).not.toContain(task.id);
+    });
+
+    test("a task that expires without a submit row is still reported to the caller", async () => {
+      let now = new Date("2026-12-04T10:00:00Z").getTime();
+      const h = setup({ now: () => new Date(now) });
+      const task = h.addTask(URL1, "auto");
+      const mine = await lease(h.app);
+      now += STEP_DEADLINE_MS + 1;
+
+      await report(h.app, { ...mine, observation: LOGIN });
+      expect(h.expired.flat().map((t) => t.id)).toEqual([task.id]);
+    });
+
+    test("a refused lease changes nothing: the real holder's open row stays open", async () => {
+      const h = setup();
+      const task = withOpenSubmit(h);
+      await lease(h.app);
+      const res = await report(h.app, { taskId: task.id, leaseId: FAKE_LEASE, observation: LOGIN });
+      expect(await res.json()).toEqual({ action: { type: "stop", reason: "task_not_leased" } });
+      expect(h.tasks.get(task.id)?.status).toBe("open");
+      expect(h.repo.applicationsFor(task.jobId).map((a) => a.status)).toEqual(["submitting"]);
+    });
+  });
+
   test.each([
     ["not JSON", "{nope"],
     ["not an object", "[]"],

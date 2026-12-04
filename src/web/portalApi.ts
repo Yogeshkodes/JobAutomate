@@ -9,6 +9,7 @@ import {
   type PortalAction,
   type PortalObservation,
 } from "../portal/protocol.js";
+import { closeOpenSubmit, openSubmitOf } from "../portal/decide.js";
 import { isAllowedPortalUrl, stepAfter, type PortalTaskRepo, type PortalTaskRow } from "../portal/tasks.js";
 import { createExtensionGuards, type ExtensionGuards } from "./extensionGuards.js";
 
@@ -32,6 +33,8 @@ export type PortalApiDeps = {
   /**
    * Told about tasks that passed their deadline (timed out here, never run again), so the caller can
    * fail their jobs with `portal_timeout`. Errors are logged by class and otherwise ignored.
+   * A task with an open `submitting` row is not listed: this module already closed that row as an
+   * unconfirmed submit and failed its job as `portal: unconfirmed_submit`, which a timeout must not hide.
    */
   onExpired?(tasks: PortalTaskRow[]): void | Promise<void>;
   /**
@@ -64,9 +67,26 @@ export function mountPortalApi(
   const { cors, refuse, originGuard, authenticate, rateLimit } = guards;
   const limitBody = bodyLimit({ maxSize: MAX_REPORT_BODY_BYTES, onError: (c) => refuse(c, 413) });
 
+  /**
+   * A task that ends without a decision while a click may be in flight: its open `submitting` row
+   * becomes an unconfirmed submit and its job fails, inside the pipeline queue. Never throws.
+   */
+  async function failOpenSubmit(task: PortalTaskRow, detail: string): Promise<boolean> {
+    try {
+      return await closeOpenSubmit(task, detail, deps);
+    } catch (err) {
+      console.error(`Closing the open portal submit failed (${errorName(err)}).`);
+      return false;
+    }
+  }
+
   /** Times out stale tasks and tells the caller. Runs before every lookup so a stale task is never used. */
   function expireStale(now: Date): void {
-    const expired = portal.tasks.expireStale(now);
+    const timedOut = portal.tasks.expireStale(now);
+    if (timedOut.length === 0) return;
+    const submitted = timedOut.filter((task) => openSubmitOf(deps, task) !== null);
+    for (const task of submitted) void failOpenSubmit(task, "portal_timeout");
+    const expired = timedOut.filter((task) => !submitted.includes(task));
     if (expired.length === 0) return;
     try {
       const pending = portal.onExpired?.(expired);
@@ -147,6 +167,7 @@ export function mountPortalApi(
     }
 
     if (deps.getSettings().portalApplyMode === "off") {
+      await failOpenSubmit(task, "portal_off");
       portal.tasks.close(task.id, "failed", now);
       return reply(c, { type: "stop", reason: "portal_off" });
     }
@@ -157,12 +178,14 @@ export function mountPortalApi(
       if (decided.success) {
         action = decided.data;
       } else {
+        await failOpenSubmit(task, "invalid_action");
         portal.tasks.close(task.id, "failed", now);
         return reply(c, { type: "stop", reason: "invalid_action" });
       }
     } catch (err) {
       // Only the error class is logged: the message could echo page text or a secret.
       console.error(`Portal decision failed (${errorName(err)}).`);
+      await failOpenSubmit(task, "decision_error");
       portal.tasks.close(task.id, "failed", now);
       return reply(c, { type: "stop", reason: "decision_error" });
     }

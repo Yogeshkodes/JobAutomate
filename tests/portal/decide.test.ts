@@ -423,20 +423,121 @@ describe("decidePortalAction: auto mode", () => {
     expect(t.repo.countSentToday("portal", new Date())).toBe(1);
   });
 
-  test("a questionnaire of several rounds: each new question is answered, then submitted", async () => {
-    const t = setup();
-    const job = t.newJob();
-    const task = t.newTask(job);
-    const first = [q("q1", "Full name")];
-    const second = [q("q2", "Notice period")];
+  describe("after a submit only the confirmation can go on (one submit per task, never re-armed)", () => {
+    const UNCONFIRMED = { type: "stop", reason: "portal_unconfirmed" } as const;
 
-    expect((await t.report(task, APPLY)).type).toBe("click_apply");
-    expect(await t.report(task, questions(first))).toEqual({ type: "answer", fields: [{ id: "q1", value: "Asha Rao" }] });
-    expect(await t.report(task, questions(first))).toEqual({ type: "submit" });
-    expect(await t.report(task, questions(second))).toEqual({ type: "answer", fields: [{ id: "q2", value: "30 days" }] });
-    expect(await t.report(task, questions(second))).toEqual({ type: "submit" });
-    expect(await t.report(task, { kind: "apply_button", button: "applied" })).toEqual({ type: "done" });
-    expect(t.portalApps(job.id).map((a) => a.status)).toEqual(["sent"]);
+    /** Runs a task up to the first submit and returns what the tests need to look at it afterwards. */
+    async function submitted(t: ReturnType<typeof setup>) {
+      const job = t.newJob();
+      const task = t.newTask(job);
+      const seen: PortalAction[] = [];
+      for (const obs of [APPLY, questions(KNOWN_QUESTIONS), questions(KNOWN_QUESTIONS)]) {
+        seen.push(await t.report(task, obs));
+      }
+      expect(seen.map((a) => a.type)).toEqual(["click_apply", "answer", "submit"]);
+      return { job, task, seen };
+    }
+
+    function expectUnconfirmed(t: ReturnType<typeof setup>, jobId: number, taskId: number) {
+      const rows = t.portalApps(jobId);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.status).toBe("failed");
+      expect(rows[0]?.error).toBe("unconfirmed_submit");
+      expect(t.payload(rows[0])).toMatchObject({ outcome: "unconfirmed" });
+      expect(t.job(jobId)).toMatchObject({ state: "failed", reason: "portal: unconfirmed_submit" });
+      expect(t.tasks.get(taskId)?.status).toBe("failed");
+      // It may have gone through: the role is never applied to again by itself.
+      expect(t.repo.hasPortalApplication(t.job(jobId).dedupKey ?? "", false)).toBe(true);
+    }
+
+    test("the confirmation records sent on the same row", async () => {
+      const t = setup();
+      const { job, task } = await submitted(t);
+
+      expect(await t.report(task, CONFIRMATION)).toEqual({ type: "done" });
+      expect(t.portalApps(job.id).map((a) => a.status)).toEqual(["sent"]);
+      expect(t.job(job.id).state).toBe("sent");
+    });
+
+    test("a validation-error loop (the same questions again) gives exactly one submit, then stops", async () => {
+      const t = setup();
+      const { job, task, seen } = await submitted(t);
+
+      const next = await t.report(task, questions(KNOWN_QUESTIONS));
+      expect(next).toEqual(UNCONFIRMED);
+      expect([...seen, next].filter((a) => a.type === "submit")).toHaveLength(1);
+      expectUnconfirmed(t, job.id, task.id);
+      expect(t.stateChanges.at(-1)).toMatchObject({ id: job.id, state: "failed", reason: "portal: unconfirmed_submit" });
+    });
+
+    test("different questions after the submit stop too, with no second answer or submit", async () => {
+      const t = setup();
+      const { job, task } = await submitted(t);
+      const answersBefore = t.ai.fieldCalls.length;
+
+      expect(await t.report(task, questions([q("q2", "Notice period")]))).toEqual(UNCONFIRMED);
+      expect(t.ai.fieldCalls).toHaveLength(answersBefore);
+      expectUnconfirmed(t, job.id, task.id);
+    });
+
+    test.each<[string, PortalObservation]>([
+      ["the Apply button again", APPLY],
+      ["the Applied button", { kind: "apply_button", button: "applied" }],
+      ["a company-site button", { kind: "apply_button", button: "company_site", companyUrl: COMPANY_URL }],
+      ["an unknown page", { kind: "unknown" }],
+      ["a page that changed", { kind: "unknown", note: "page_changed" }],
+      ["a login page", { kind: "login" }],
+      ["an empty questionnaire", questions([])],
+    ])("%s after the submit stops as unconfirmed", async (_name, observation) => {
+      const t = setup();
+      const { job, task } = await submitted(t);
+
+      expect(await t.report(task, observation)).toEqual(UNCONFIRMED);
+      expectUnconfirmed(t, job.id, task.id);
+      expect(t.handOffs).toEqual([]);
+    });
+
+    test("a restart in between (notes lost) still does not submit a second time", async () => {
+      const t = setup();
+      const { job, task } = await submitted(t);
+      t.deps.memory = new PortalMemory();
+
+      expect(await t.report(task, questions(KNOWN_QUESTIONS))).toEqual(UNCONFIRMED);
+      expectUnconfirmed(t, job.id, task.id);
+    });
+
+    test("a submit after questions shown before any click arms the one row the same way", async () => {
+      const t = setup();
+      const job = t.newJob();
+      const task = t.newTask(job);
+
+      await t.report(task, questions(KNOWN_QUESTIONS));
+      expect(await t.report(task, questions(KNOWN_QUESTIONS))).toEqual({ type: "submit" });
+      expect(await t.report(task, questions(KNOWN_QUESTIONS))).toEqual(UNCONFIRMED);
+      expectUnconfirmed(t, job.id, task.id);
+    });
+
+    test("a click that Naukri treats as a direct apply: the confirmation after click_apply is still accepted", async () => {
+      const t = setup();
+      const job = t.newJob();
+      const task = t.newTask(job);
+
+      await t.report(task, APPLY);
+      expect(t.portalApps(job.id).map((a) => a.status)).toEqual(["submitting"]);
+      expect(await t.report(task, CONFIRMATION)).toEqual({ type: "done" });
+      expect(t.portalApps(job.id).map((a) => a.status)).toEqual(["sent"]);
+    });
+
+    test("a click_apply row is not a submit: questions after it are answered, then submitted once", async () => {
+      const t = setup();
+      const job = t.newJob();
+      const task = t.newTask(job);
+
+      await t.report(task, APPLY);
+      expect(await t.report(task, questions(KNOWN_QUESTIONS))).toEqual({ type: "answer", fields: KNOWN_FILLS });
+      expect(await t.report(task, questions(KNOWN_QUESTIONS))).toEqual({ type: "submit" });
+      expect(t.portalApps(job.id)).toHaveLength(1);
+    });
   });
 
   test("an empty questionnaire while it loads is waited for, not submitted", async () => {
