@@ -313,10 +313,11 @@ describe("himalayas", () => {
     expect(result.listings).toHaveLength(4);
   });
 
-  test("a failure after some listings were read keeps those listings with status ok", async () => {
+  test("a failure after some listings were read keeps those listings and reports the failure", async () => {
     const { http, requests } = fakeHttp((url) => (query(url).get("page") === "1" ? "himalayas-p1.json" : { kind: "rate_limited", retryAfterMs: 5_000 }));
     const result = await himalayasConnector().fetch(ctx(http, { roles: ["A", "B"] }));
-    expect(result.status).toBe("ok");
+    expect(result.status).toBe("rate_limited");
+    expect(result.retryAfterMs).toBe(5_000);
     expect(result.listings).toHaveLength(3);
     // The rate limit ends the whole run: the second role is not asked.
     expect(requests).toHaveLength(2);
@@ -473,10 +474,11 @@ describe("arbeitnow", () => {
     expect(requests).toHaveLength(1);
   });
 
-  test("a failure on page 2 keeps the page 1 listings with status ok", async () => {
+  test("a failure on page 2 keeps the page 1 listings and reports the error", async () => {
     const { http } = fakeHttp((url) => (query(url).get("page") === "1" ? "arbeitnow-p1.json" : { kind: "error", code: "timeout" }));
     const result = await arbeitnowConnector().fetch(ctx(http));
-    expect(result.status).toBe("ok");
+    expect(result.status).toBe("error");
+    expect(result.detail).toBe("timeout");
     expect(result.listings).toHaveLength(3);
   });
 

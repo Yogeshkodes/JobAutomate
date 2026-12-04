@@ -1,5 +1,5 @@
 import { isLinkedIn } from "../../intake/intake.js";
-import type { SearchHttp } from "../http.js";
+import type { HttpOutcome, SearchHttp } from "../http.js";
 import type { Listing } from "../types.js";
 import { outcomeToResult, type ConnectorResult } from "./types.js";
 
@@ -74,8 +74,9 @@ export function parseJson(raw: string): unknown {
 
 /**
  * Collects the listings of one connector run over one or more requests.
- * A blocked, rate-limited or failed request ends the run (it is never retried or worked around); listings read
- * before it are kept and reported as ok, so a late page failure does not throw away earlier pages.
+ * A blocked, rate-limited or failed request ends the run (it is never retried or worked around). Listings read
+ * before it are kept and returned with the failure's status, detail and retryAfterMs, so the runner both admits
+ * them and still backs off from the source.
  */
 export class Gatherer {
   readonly listings: Listing[] = [];
@@ -86,7 +87,15 @@ export class Gatherer {
 
   /** Fetches a URL. `unchanged`: 304, skip this request only; `stop`: the whole run ends here. */
   async get(http: SearchHttp, url: string, accept: string): Promise<{ text: string } | "unchanged" | "stop"> {
-    const outcome = await http.get(url, { accept, conditional: true });
+    return this.take(await http.get(url, { accept, conditional: true }));
+  }
+
+  /** POSTs a JSON body; the results mean the same as for `get`. */
+  async post(http: SearchHttp, url: string, body: unknown): Promise<{ text: string } | "unchanged" | "stop"> {
+    return this.take(await http.postJson(url, body));
+  }
+
+  private take(outcome: HttpOutcome): { text: string } | "unchanged" | "stop" {
     if (outcome.kind === "ok") {
       this.oks += 1;
       return { text: outcome.text };
@@ -114,7 +123,7 @@ export class Gatherer {
   }
 
   result(): ConnectorResult {
-    if (this.failure && this.listings.length === 0) return this.failure;
+    if (this.failure) return { ...this.failure, listings: this.listings };
     if (this.oks > 0 || this.listings.length > 0) return { status: "ok", listings: this.listings };
     if (this.unchanged > 0) return { status: "not_modified", listings: [] };
     return this.failure ?? { status: "ok", listings: [] };
