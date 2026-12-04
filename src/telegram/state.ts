@@ -10,6 +10,7 @@ import { readTelegramStateFile } from "./stateFile.js";
  *   {
  *     "botId": "123456789",                           // the bot the offset and message ids belong to (never the token)
  *     "offset": 150,                                  // next getUpdates offset (0 = none yet)
+ *     "lastUpdateAt": "2026-12-04T10:00:00.000Z",      // when the last update arrived (or the offset was last reset)
  *     "pairingCode": "K7M2QX9R",                      // owned by pairing.ts, carried over untouched
  *     "messageToJob": { "10": { "jobId": 3, "kind": "question" } },
  *     "pendingDeliveries": [7, 9],                    // jobs whose question/hand-off failed to send
@@ -48,6 +49,7 @@ export function botIdOfToken(token: string): string {
 const StateSchema = z.looseObject({
   botId: z.string().optional(),
   offset: z.number().int().min(0).optional(),
+  lastUpdateAt: z.string().optional(),
   messageToJob: z
     .record(
       z.string(),
@@ -75,7 +77,19 @@ export type TelegramState = {
    */
   adoptBot(botId: string): boolean;
   getOffset(): number;
-  setOffset(offset: number): void;
+  /** When the stored offset last moved (ISO time), or undefined for a state that never recorded it. */
+  getLastUpdateAt(): string | undefined;
+  /**
+   * Moves the offset forward and records `at` (default: now) as the time of the last update. A lower or
+   * equal offset is ignored, so a slow old loop cannot roll back a newer one.
+   */
+  setOffset(offset: number, at?: Date): void;
+  /**
+   * Explicitly sets the offset back to 0 (the only way down) and records `at` as the time, so the reset
+   * happens once. Telegram picks a random next update id after a week without updates, which can be
+   * lower than the stored offset; polling with offset 0 returns every update it has not confirmed yet.
+   */
+  resetOffset(at?: Date): void;
   /** Remembers that a Telegram message belongs to a job; keeps only the newest 500 messages. */
   rememberMessage(messageId: number, ref: MessageRef): void;
   lookupMessage(messageId: number): MessageRef | undefined;
@@ -113,6 +127,7 @@ export function createTelegramState(p: Paths): TelegramState {
       }
       const {
         offset: _offset,
+        lastUpdateAt: _lastUpdateAt,
         messageToJob: _links,
         pendingDeliveries: _pending,
         notified: _notified,
@@ -124,12 +139,18 @@ export function createTelegramState(p: Paths): TelegramState {
 
     getOffset: () => read().offset ?? 0,
 
-    setOffset(offset) {
+    getLastUpdateAt: () => read().lastUpdateAt,
+
+    setOffset(offset, at = new Date()) {
       if (!Number.isInteger(offset) || offset < 0) throw new Error("The Telegram offset must be a non-negative integer");
       // Never lower the stored offset: a slow old loop must not roll back what a newer one saved.
       const state = read();
       if (offset <= (state.offset ?? 0)) return;
-      write({ ...state, offset });
+      write({ ...state, offset, lastUpdateAt: at.toISOString() });
+    },
+
+    resetOffset(at = new Date()) {
+      write({ ...read(), offset: 0, lastUpdateAt: at.toISOString() });
     },
 
     rememberMessage(messageId, ref) {

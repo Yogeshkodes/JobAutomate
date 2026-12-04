@@ -31,6 +31,11 @@ const DOWNLOAD_FAILED = "Could not download that image. It must be under 5 MB. S
 
 const POLL_TIMEOUT_SEC = 30;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+/**
+ * Telegram picks a random next update id after a week without updates, so an offset older than this is
+ * not trusted. Six days leaves a day of margin.
+ */
+const QUIET_RESET_MS = 6 * 24 * 60 * 60 * 1000;
 const BACKOFF_START_MS = 1000;
 const BACKOFF_MAX_MS = 60_000;
 
@@ -57,6 +62,8 @@ export type BotDeps = {
   pipeline: PipelineDeps;
   fetchFn: FetchFn;
   notifier: Notifier;
+  /** The clock; tests pass a fake. Defaults to the system time. */
+  now?: () => Date;
   /** Waits `ms`, ending early when the signal aborts. Tests pass a fake; the default uses a timer. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 };
@@ -184,6 +191,7 @@ function logFailure(what: string, err: unknown): void {
 export function createBot(deps: BotDeps): Bot {
   const { client, state, notifier } = deps;
   const sleep = deps.sleep ?? abortableSleep;
+  const now = deps.now ?? (() => new Date());
 
   const say = (chatId: number, text: string) => client.sendMessage(chatId, text);
 
@@ -331,10 +339,45 @@ export function createBot(deps: BotDeps): Bot {
     }
     return memoryOffset;
   };
-  const advanceOffset = (next: number): void => {
-    memoryOffset = Math.max(currentOffset(), next);
+  // When the offset last moved: undefined = not loaded yet, null = never recorded.
+  let memoryLastUpdateMs: number | null | undefined;
+  const lastUpdateMs = (): number | null => {
+    if (memoryLastUpdateMs !== undefined) return memoryLastUpdateMs;
+    let stored: string | undefined;
     try {
-      state.setOffset(memoryOffset);
+      stored = state.getLastUpdateAt();
+    } catch {
+      // currentOffset() already logged an unreadable state file.
+    }
+    const ms = stored === undefined ? Number.NaN : Date.parse(stored);
+    memoryLastUpdateMs = Number.isNaN(ms) ? null : ms;
+    return memoryLastUpdateMs;
+  };
+  /**
+   * After a quiet spell the stored offset may be higher than the ids Telegram now hands out, which
+   * would make the bot skip every update. Polling with offset 0 returns all unconfirmed updates, and
+   * Telegram forgets the ones already confirmed, so nothing handled before is replayed (apart from,
+   * at worst, the last one, whose confirmation is the next poll; intake dedup covers that).
+   */
+  const resetOffsetAfterQuietSpell = (): void => {
+    if (currentOffset() === 0) return;
+    const at = now();
+    const last = lastUpdateMs();
+    if (last !== null && at.getTime() - last <= QUIET_RESET_MS) return;
+    memoryOffset = 0;
+    memoryLastUpdateMs = at.getTime();
+    try {
+      state.resetOffset(at);
+    } catch (err) {
+      logFailure("Telegram offset could not be reset; polling from the newest updates anyway", err);
+    }
+  };
+  const advanceOffset = (next: number): void => {
+    const at = now();
+    memoryOffset = Math.max(currentOffset(), next);
+    memoryLastUpdateMs = at.getTime();
+    try {
+      state.setOffset(memoryOffset, at);
     } catch (err) {
       logFailure("Telegram offset could not be saved; will retry on the next update", err);
     }
@@ -342,6 +385,7 @@ export function createBot(deps: BotDeps): Bot {
 
   async function pollOnce(signal?: AbortSignal): Promise<void> {
     let updates: TelegramUpdate[];
+    resetOffsetAfterQuietSpell();
     try {
       updates = await client.getUpdates(currentOffset(), POLL_TIMEOUT_SEC, signal);
     } catch (err) {

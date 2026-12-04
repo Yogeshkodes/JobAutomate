@@ -53,6 +53,7 @@ describe("TelegramState", () => {
     s.addPendingDelivery(2);
     expect(onDisk()).toEqual({
       offset: 5,
+      lastUpdateAt: expect.any(String),
       messageToJob: { "1": { jobId: 2, kind: "question" } },
       pendingDeliveries: [2],
     });
@@ -302,5 +303,40 @@ describe("a corrupt state file (final review M-d)", () => {
     fs.mkdirSync(p.telegramStateFile);
     expect(() => createTelegramState(p).getOffset()).toThrow();
     expect(corruptFiles()).toEqual([]);
+  });
+});
+
+describe("quiet-week support", () => {
+  test("setOffset records when the update arrived, and resetOffset goes back to 0 on purpose", () => {
+    const s = createTelegramState(p);
+    expect(s.getLastUpdateAt()).toBeUndefined();
+    s.setOffset(50, new Date("2026-01-01T00:00:00.000Z"));
+    expect(s.getLastUpdateAt()).toBe("2026-01-01T00:00:00.000Z");
+
+    s.setOffset(10, new Date("2026-01-02T00:00:00.000Z"));
+    expect(s.getOffset()).toBe(50); // the monotonic guard still holds for setOffset
+    expect(s.getLastUpdateAt()).toBe("2026-01-01T00:00:00.000Z");
+
+    s.resetOffset(new Date("2026-01-09T00:00:00.000Z"));
+    expect(s.getOffset()).toBe(0);
+    expect(s.getLastUpdateAt()).toBe("2026-01-09T00:00:00.000Z");
+    s.setOffset(3, new Date("2026-01-09T00:00:01.000Z"));
+    expect(createTelegramState(p).getOffset()).toBe(3);
+  });
+
+  test("resetOffset keeps the pairing code and message links; a bot change forgets the time too", () => {
+    const s = createTelegramState(p);
+    const code = s.getPairingCode();
+    s.adoptBot("111");
+    s.rememberMessage(5, { jobId: 1, kind: "summary" });
+    s.setOffset(8, new Date("2026-01-01T00:00:00.000Z"));
+    s.resetOffset(new Date("2026-01-09T00:00:00.000Z"));
+    expect(s.getPairingCode()).toBe(code);
+    expect(s.lookupMessage(5)).toBeDefined();
+
+    s.setOffset(8, new Date("2026-01-10T00:00:00.000Z"));
+    expect(s.adoptBot("222")).toBe(true);
+    expect(s.getOffset()).toBe(0);
+    expect(s.getLastUpdateAt()).toBeUndefined();
   });
 });

@@ -102,7 +102,9 @@ class FakeClient implements TelegramClient {
       });
       throw new TelegramError("network", "Could not reach Telegram (getUpdates)");
     }
-    return this.updates.filter((u) => u.update_id >= offset);
+    // Like Telegram: calling with an offset confirms (forgets) every update below it; offset 0 returns all unconfirmed ones.
+    if (offset > 0) this.updates = this.updates.filter((u) => u.update_id >= offset);
+    return this.updates;
   }
 
   async sendMessage(chatId: number, text: string, opts?: { replyTo?: number; buttons?: Button[][] }) {
@@ -179,6 +181,7 @@ function harness(opts: HarnessOpts = {}) {
   };
   const sleeps: number[] = [];
   const hooks: { afterSleep?: (count: number) => void } = {};
+  const clock = { ms: Date.parse("2026-12-04T10:00:00.000Z") };
   const bot = createBot({
     client,
     state,
@@ -190,6 +193,7 @@ function harness(opts: HarnessOpts = {}) {
     pipeline,
     fetchFn,
     notifier,
+    now: () => new Date(clock.ms),
     sleep: async (ms) => {
       sleeps.push(ms);
       hooks.afterSleep?.(sleeps.length);
@@ -207,6 +211,7 @@ function harness(opts: HarnessOpts = {}) {
     replies,
     callbacks,
     savedChatIds,
+    clock,
     sleeps,
     hooks,
     fetched,
@@ -684,6 +689,69 @@ describe("offset and errors", () => {
     await h.bot.pollOnce();
     expect(h.client.offsets).toEqual([0, 6]);
     expect(h.repo.list()).toHaveLength(1);
+  });
+
+  describe("a quiet week", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+
+    test("after 7 quiet days the next poll starts again from offset 0 and picks up a low random id", async () => {
+      const h = harness({ paired: true });
+      h.client.updates = [text(5_000_000, CHAT, POST)];
+      await h.bot.pollOnce();
+      expect(h.state.getOffset()).toBe(5_000_001);
+
+      h.clock.ms += 7 * DAY;
+      h.client.updates = [text(42, CHAT, "/help")];
+      await h.bot.pollOnce();
+      expect(h.client.offsets).toEqual([0, 0]);
+      expect(h.client.sent.at(-1)?.text).toBe(HELP_TEXT);
+      expect(h.state.getOffset()).toBe(43);
+    });
+
+    test("after 1 quiet day the normal offset is used", async () => {
+      const h = harness({ paired: true });
+      h.client.updates = [text(5, CHAT, POST)];
+      await h.bot.pollOnce();
+      h.clock.ms += DAY;
+      await h.bot.pollOnce();
+      expect(h.client.offsets).toEqual([0, 6]);
+      expect(h.state.getOffset()).toBe(6);
+    });
+
+    test("the reset replays nothing Telegram already confirmed, and happens once per quiet spell", async () => {
+      const h = harness({ paired: true });
+      h.client.updates = [text(5, CHAT, POST)];
+      await h.bot.pollOnce();
+      await h.bot.pollOnce(); // confirms update 5 (offset 6): the fake no longer serves it
+      h.clock.ms += 8 * DAY;
+      await h.bot.pollOnce(); // reset to 0; the fake models Telegram and serves only unconfirmed updates
+      await h.bot.pollOnce();
+      expect(h.client.offsets).toEqual([0, 6, 0, 0]);
+      expect(h.repo.list()).toHaveLength(1);
+    });
+
+    test("a state with an offset but no recorded time (older file) is reset once", async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-bot-"));
+      tmpDirs.push(dir);
+      const first = harness({ paired: true, dir });
+      first.state.setOffset(9);
+      const file = first.paths.telegramStateFile;
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      delete raw.lastUpdateAt;
+      fs.writeFileSync(file, JSON.stringify(raw));
+
+      const second = harness({ paired: true, dir });
+      await second.bot.pollOnce();
+      await second.bot.pollOnce();
+      expect(second.client.offsets).toEqual([0, 0]);
+    });
+
+    test("a fresh state (offset 0) is not reset and nothing is stored for it", async () => {
+      const h = harness({ paired: true });
+      await h.bot.pollOnce();
+      expect(h.client.offsets).toEqual([0]);
+      expect(h.state.getOffset()).toBe(0);
+    });
   });
 
   test("a restart does not replay handled updates", async () => {
