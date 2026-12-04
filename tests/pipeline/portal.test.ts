@@ -462,6 +462,59 @@ describe("task outcomes update the job next to the other channels", () => {
     expect(t.openTasks(job.id)).toHaveLength(1);
   });
 
+  test("a portal question never replaces an open email question; after the email answer the portal asks again", async () => {
+    const t = setup();
+    t.ai.draft = { ...t.ai.draft, unknownQuestion: "How many years of React?" };
+    const job = await t.submit({ contactEmails: ["hr@acme.com"], postText: "Acme is hiring. Mail hr@acme.com." });
+    const first = t.handOut();
+    expect(await t.report(first.id, questions([q("q3", "Current CTC")]))).toEqual({
+      type: "stop",
+      reason: "portal_waiting_for_other_question",
+    });
+
+    const waiting = t.job(job.id);
+    expect(waiting).toMatchObject({ state: "needs_input", pendingQuestion: "How many years of React?" });
+    expect(JSON.parse(waiting.pendingData ?? "{}")).toMatchObject({ channel: "email" });
+    expect(channelMemosOf(waiting).email).toMatchObject({ state: "needs_input" });
+    expect(portalMemoOf(waiting)).toEqual({
+      state: "needs_input",
+      reason: "portal_waiting_for_other_question",
+      url: NAUKRI_URL,
+    });
+    expect(t.openTasks(job.id)).toEqual([]);
+
+    // The Telegram/web answer goes to the email question, and the portal question is not stored.
+    t.ai.draft = { ...t.ai.draft, unknownQuestion: null };
+    const answered = await answerQuestion(job.id, "4 years", t.deps, { expectedQuestion: "How many years of React?" });
+    expect(t.sender.sent).toHaveLength(1);
+    expect(loadProfile(t.paths)?.answers["current ctc"]).toBeUndefined();
+    expect(Object.values(loadProfile(t.paths)?.answers ?? {})).toContain("4 years");
+    expect(answered).toMatchObject({ state: "ready", reason: "portal_queued", pendingQuestion: null });
+    // A new portal task was queued; it asks again when the question is still needed.
+    expect(t.openTasks(job.id)).toHaveLength(1);
+    expect(t.openTasks(job.id)[0]?.id).not.toBe(first.id);
+    const second = t.handOut();
+    expect(await t.report(second.id, questions([q("q3", "Current CTC")]))).toEqual({ type: "stop", reason: "needs_input" });
+    expect(t.job(job.id)).toMatchObject({ state: "needs_input", pendingQuestion: "Current CTC" });
+    expect(JSON.parse(t.job(job.id).pendingData ?? "{}")).toMatchObject({ channel: "portal" });
+  });
+
+  test("a portal fact check waits behind an open email question and uses no fact-check round", async () => {
+    const t = setup();
+    t.ai.draft = { ...t.ai.draft, unknownQuestion: "How many years of React?" };
+    t.ai.formAnswers = (fields) => ({
+      answers: fields.map((f) => ({ id: f.id, value: "I have 9 years of Rust", source: "generated" as const })),
+    });
+    const job = await t.submit({ contactEmails: ["hr@acme.com"], postText: "Acme is hiring. Mail hr@acme.com." });
+    const before = t.job(job.id).factCheckRounds;
+
+    const action = await t.report(t.handOut().id, questions([q("q4", "Why should we hire you?")]));
+    expect(action).toEqual({ type: "stop", reason: "portal_waiting_for_other_question" });
+    const after = t.job(job.id);
+    expect(after).toMatchObject({ state: "needs_input", pendingQuestion: "How many years of React?", factCheckRounds: before });
+    expect(pendingKindOf(after)).toBeNull();
+  });
+
   test("answering an email question while the portal task is still queued keeps that one task", async () => {
     const t = setup();
     t.ai.draft = { ...t.ai.draft, unknownQuestion: "How many years of React?" };
@@ -766,5 +819,97 @@ describe("after a restart and on timeouts", () => {
     t.tasks.close(task?.id ?? 0, "failed", t.clock.now);
     await failPortalTask(task as PortalTaskRow, "portal_url_rejected", t.deps);
     expect(t.job(job.id)).toMatchObject({ state: "failed", reason: "portal: portal_url_rejected" });
+  });
+});
+
+describe("jobs whose portal task was closed without a decision", () => {
+  // These are the closes the portal API makes without asking `decide`: no job write happens there.
+  const CLOSED_WITHOUT_DECISION: [string, (t: ReturnType<typeof setup>, task: PortalTaskRow) => Promise<void>][] = [
+    [
+      "portal apply switched off while the task was handed out",
+      async (t, task) => {
+        t.settings.portalApplyMode = "off";
+        expect(await t.report(task.id, APPLY)).toEqual({ type: "stop", reason: "portal_off" });
+      },
+    ],
+    [
+      "decide threw (decision_error)",
+      async (t, task) => {
+        expect(t.tasks.close(task.id, "failed", t.clock.now)).toBe(true);
+      },
+    ],
+    [
+      "decide returned an action that breaks the schema (invalid_action)",
+      async (t, task) => {
+        expect(t.tasks.close(task.id, "failed", t.clock.now)).toBe(true);
+      },
+    ],
+  ];
+
+  test.each(CLOSED_WITHOUT_DECISION)("%s: the sweep fails the job and the general Retry queues a new task", async (_cause, close) => {
+    const t = setup();
+    const job = await t.submit({ contactEmails: ["hr@acme.com"], postText: "Acme is hiring. Mail hr@acme.com." });
+    const task = t.handOut();
+    await close(t, task);
+    // Before the fix this is where the job stayed for good: no open task, nothing in the UI.
+    expect(t.job(job.id)).toMatchObject({ state: "ready", reason: "portal_queued" });
+    expect(t.openTasks(job.id)).toEqual([]);
+
+    t.stateChanges.length = 0;
+    await sweepPortalTasks(t.deps);
+    const failed = t.job(job.id);
+    expect(failed).toMatchObject({ state: "failed", reason: "portal: portal_task_closed" });
+    expect(portalMemoOf(failed)).toEqual({ state: "failed", reason: "portal_task_closed", url: NAUKRI_URL });
+    expect(channelMemosOf(failed).email).toEqual({ state: "sent", reason: null });
+    expect(t.stateChanges.map((j) => j.id)).toEqual([job.id]);
+    expect(t.stateChanges[0]).toMatchObject({ state: "failed", reason: "portal: portal_task_closed" });
+
+    // Nothing more happens by itself, and a second sweep changes nothing.
+    t.stateChanges.length = 0;
+    await sweepPortalTasks(t.deps);
+    expect(t.stateChanges).toEqual([]);
+    expect(t.openTasks(job.id)).toEqual([]);
+
+    // Nothing was clicked, so the general Retry may run the portal again.
+    t.settings.portalApplyMode = "assisted";
+    expect(retryKind(failed, false, t.repo.applicationsFor(job.id))).toBe("retry");
+    expect(await retryJob(job.id, t.deps)).toMatchObject({ state: "ready", reason: "portal_queued" });
+    expect(t.openTasks(job.id)).toHaveLength(1);
+    expect(t.sender.sent).toHaveLength(1);
+  });
+
+  test("a job with an open task is left alone, queued or handed out", async () => {
+    const t = setup();
+    const queued = await t.submit({ company: "Acme" });
+    const running = await t.submit({ company: "Initech" });
+    t.handOut();
+    await sweepPortalTasks(t.deps);
+    for (const id of [queued.id, running.id]) {
+      expect(t.job(id)).toMatchObject({ state: "ready", reason: "portal_queued" });
+      expect(t.openTasks(id)).toHaveLength(1);
+    }
+  });
+
+  test("a job with an open submit row is left alone: that is an unconfirmed submit, settled on its own", async () => {
+    const t = setup({ settings: { portalApplyMode: "auto" } });
+    const job = await t.submit();
+    const task = t.handOut();
+    expect(await t.report(task.id, APPLY)).toEqual({ type: "click_apply" });
+    t.tasks.close(task.id, "failed", t.clock.now);
+
+    await sweepPortalTasks(t.deps);
+    expect(t.job(job.id)).toMatchObject({ state: "ready", reason: "portal_queued" });
+    expect(t.portalApps(job.id)[0]).toMatchObject({ status: "submitting" });
+  });
+
+  test("a job waiting on the daily cap keeps waiting for the sweep's retry", async () => {
+    const t = setup();
+    const job = await t.submit();
+    const task = t.handOut();
+    t.tasks.close(task.id, "failed", t.clock.now);
+    t.repo.update(job.id, { reason: "daily_cap" });
+
+    await sweepPortalTasks(t.deps);
+    expect(t.job(job.id)).toMatchObject({ state: "ready", reason: "daily_cap" });
   });
 });

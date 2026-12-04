@@ -28,6 +28,8 @@ import {
 export const PORTAL_QUEUED = "portal_queued";
 /** A task that passed its deadline (D4). Never re-run by the tool. */
 export const PORTAL_TIMEOUT = "portal_timeout";
+/** A task the portal API closed without a decision (switched off, a decision that failed or was invalid). */
+export const PORTAL_TASK_CLOSED = "portal_task_closed";
 /** A task that was handed out when the app stopped (its lease was lost). Never re-run by the tool. */
 export const PORTAL_INTERRUPTED = "portal_interrupted";
 /** The portal memo of a job whose portal page sent applicants to the company's own site. */
@@ -208,9 +210,42 @@ async function settleTask(task: PortalTaskRow, outcome: EndedOutcome, deps: Pipe
 }
 
 /**
+ * Settles jobs that wait as `ready` / `portal_queued` although no task of theirs is queued or
+ * running: the portal API closed the task without a decision (portal apply switched off while it was
+ * handed out, a decision that threw or broke the schema), so nothing would ever move the job. Such a
+ * job fails as `portal: portal_task_closed` and the general Retry may queue the portal again.
+ * A job with an open submit row is left alone: that is an unconfirmed submit, settled on its own.
+ * Each job is settled in the pipeline queue, and the state-change hook is told afterwards. Returns
+ * how many jobs were settled.
+ */
+export async function settleOrphanedPortalJobs(deps: PipelineDeps): Promise<number> {
+  const tasks = deps.portalTasks;
+  if (tasks === undefined) return 0;
+  const candidates = deps.repo.list(1000).filter((j) => j.state === "ready" && j.reason?.includes(PORTAL_QUEUED) === true);
+  let settled = 0;
+  for (const candidate of candidates) {
+    // Read again inside the queue: a run or a decision that came first may have moved the job on.
+    const job = await exclusive(async (): Promise<JobRow | null> => {
+      const current = deps.repo.get(candidate.id);
+      if (current === null || current.state !== "ready" || current.reason?.includes(PORTAL_QUEUED) !== true) return null;
+      const memo = channelMemosOf(current).portal;
+      if (memo?.state !== "ready" || memo.reason !== PORTAL_QUEUED) return null;
+      if (tasks.hasOpen(current.id)) return null;
+      if (deps.repo.applicationsFor(current.id).some((a) => a.channel === "portal" && a.status === "submitting")) return null;
+      return recordPortalOutcome(deps, current, { state: "failed", reason: PORTAL_TASK_CLOSED, url: memo.url });
+    });
+    if (job === null) continue;
+    settled += 1;
+    await tellStateChange(deps, job);
+  }
+  return settled;
+}
+
+/**
  * For the app's periodic sweep: times out stale tasks even when the extension never asks for work.
  * A task with an open submit becomes an unconfirmed submit; the others go through
- * `onPortalTasksExpired`. Returns how many tasks timed out.
+ * `onPortalTasksExpired`. Then jobs whose task was closed without a decision are settled
+ * (`settleOrphanedPortalJobs`). Returns how many tasks timed out.
  */
 export async function sweepPortalTasks(deps: PipelineDeps): Promise<number> {
   const tasks = deps.portalTasks;
@@ -222,5 +257,6 @@ export async function sweepPortalTasks(deps: PipelineDeps): Promise<number> {
     else rest.push(task);
   }
   await onPortalTasksExpired(rest, deps);
+  await settleOrphanedPortalJobs(deps);
   return expired.length;
 }

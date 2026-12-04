@@ -542,20 +542,37 @@ function portalMemoState(state: JobState): ChannelMemo["state"] {
   }
 }
 
+/** The portal's memo while the email or form channel has the job's one open question. */
+export const PORTAL_WAITING_FOR_OTHER_QUESTION = "portal_waiting_for_other_question";
+
+/**
+ * True when the job waits on a question that the email or form channel asked. A job has one open
+ * question at a time, so a portal question must not replace it. Phase 1 questions (no stored
+ * channel) all came from email.
+ */
+export function otherChannelQuestionOpen(job: JobRow): boolean {
+  if (job.state !== "needs_input" || job.pendingQuestion === null) return false;
+  const data = parsePendingData(job.pendingData);
+  return (data?.channel ?? "email") !== "portal";
+}
+
 /**
  * Stores the portal channel's outcome on the job next to what the email and form channels
  * recorded, and gives the job the combined state, like a pipeline run does: a portal that sent
  * does not hide an email still waiting on the daily cap or on a question. A portal question is
- * stored as the job's question (channel `portal`), so the answer resumes the portal.
+ * stored as the job's question (channel `portal`), so the answer resumes the portal. When another
+ * channel's question is open, that one stays, and the portal only notes that it waits: it runs
+ * again (a new task) once that question is answered.
  */
 export function recordPortalOutcome(deps: Pick<PipelineDeps, "repo">, job: JobRow, outcome: PortalOutcome): JobRow {
   const data = parsePendingData(job.pendingData);
-  const channels: Channels = {
-    ...data?.channels,
-    portal: { state: portalMemoState(outcome.state), reason: outcome.reason, url: outcome.url },
-  };
+  const waitsBehindOther = outcome.state === "needs_input" && otherChannelQuestionOpen(job);
+  const memo = waitsBehindOther
+    ? { state: "needs_input" as const, reason: PORTAL_WAITING_FOR_OTHER_QUESTION }
+    : { state: portalMemoState(outcome.state), reason: outcome.reason };
+  const channels: Channels = { ...data?.channels, portal: { ...memo, url: outcome.url } };
   const { state, reason } = aggregate(ranFrom(channels));
-  if (outcome.state === "needs_input") {
+  if (outcome.state === "needs_input" && !waitsBehindOther) {
     return finish(deps, job.id, {
       state: "needs_input",
       reason,
@@ -564,8 +581,9 @@ export function recordPortalOutcome(deps: Pick<PipelineDeps, "repo">, job: JobRo
     });
   }
   // Another channel's question stays open.
-  if (state === "needs_input" && job.pendingQuestion !== null && data && data.kind !== "channels") {
-    return finish(deps, job.id, { state, reason, pendingQuestion: job.pendingQuestion, pendingData: { ...data, channels } });
+  if (state === "needs_input" && job.pendingQuestion !== null && (data === null || data.kind !== "channels")) {
+    const kept = data ?? { kind: "question" as const };
+    return finish(deps, job.id, { state, reason, pendingQuestion: job.pendingQuestion, pendingData: { ...kept, channels } });
   }
   return finish(deps, job.id, { state, reason, pendingData: { kind: "channels", channels } });
 }

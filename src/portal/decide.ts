@@ -40,10 +40,12 @@ import { UNCONFIRMED_SUBMIT, formTarget } from "../pipeline/applyForm.js";
 import {
   FACT_CHECK_UNRESOLVED,
   MAX_FACT_CHECK_ROUNDS,
+  PORTAL_WAITING_FOR_OTHER_QUESTION,
   channelMemosOf,
   dedupKeyFor,
   exclusive,
   failureReason,
+  otherChannelQuestionOpen,
   recordPortalOutcome,
   runFormChannel,
   tellStateChange,
@@ -573,6 +575,18 @@ async function plan(ctx: Ctx, observation: PortalObservation, fields: FieldDescr
 
   const planned = await planFields(fields, ctx.triage, deps.getProfile(), deps.ai);
 
+  // A job has one open question: the email or form channel already asked theirs, so this task stops
+  // without asking (and without using a fact-check round). It runs again after that answer.
+  if ((planned.unsupported.length > 0 || planned.question !== null) && otherChannelQuestionOpen(ctx.job)) {
+    closeOwnRow(deps, ctx.ownRow, observation, PORTAL_WAITING_FOR_OTHER_QUESTION);
+    return {
+      decision: {
+        action: { type: "stop", reason: PORTAL_WAITING_FOR_OTHER_QUESTION },
+        job: settle(ctx, { state: "needs_input", reason: PORTAL_WAITING_FOR_OTHER_QUESTION }),
+      },
+    };
+  }
+
   if (planned.unsupported.length > 0) {
     const rounds = ctx.job.factCheckRounds + 1;
     ctx.job = deps.repo.update(ctx.job.id, { factCheckRounds: rounds });
@@ -643,7 +657,8 @@ function settle(ctx: Ctx, outcome: Outcome): JobRow {
  * Stores the portal outcome on the job. What the email and form channels recorded is kept; the
  * portal's own result (with the job page link the user may need) goes next to it, and the job takes
  * the combined state of all channels (the portal's reason reads `portal: <reason>` there). A
- * portal question becomes the job's question, so the answer resumes the portal channel.
+ * portal question becomes the job's question, so the answer resumes the portal channel, unless
+ * another channel's question is open: that one stays and the portal waits.
  */
 function writeOutcome(deps: PipelineDeps, job: JobRow, task: PortalTaskRow, outcome: Outcome): JobRow {
   return recordPortalOutcome(deps, job, { ...outcome, url: task.url });
