@@ -313,6 +313,21 @@ describe("telegram and extension settings", () => {
     expect(state.getOffset()).toBe(9);
   });
 
+  test("a corrupt telegram-state.json does not break the setup page: it is moved aside and the page shows a new code", async () => {
+    const { app, paths } = setup();
+    saveSecrets(paths, { ...SECRETS, telegramBotToken: BOT_TOKEN, telegramChatId: 555 });
+    fs.writeFileSync(paths.telegramStateFile, "{ not json");
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const res = await req(app, "/setup");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain(getPairingCode(paths));
+    expect(fs.readdirSync(paths.dataDir).some((name) => /^telegram-state\.corrupt-.+\.json$/.test(name))).toBe(true);
+    // The binding in the secrets file is not touched.
+    expect(loadSecrets(paths)?.telegramChatId).toBe(555);
+    expect(log).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
   test("Unpair with nothing saved just rotates the code", async () => {
     const { app, paths } = setup({ secrets: false, profile: false });
     const before = getPairingCode(paths);

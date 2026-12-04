@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { getPairingCode } from "../../src/telegram/pairing.js";
-import { createTelegramState } from "../../src/telegram/state.js";
+import { botIdOfToken, createTelegramState } from "../../src/telegram/state.js";
 
 let tmp: string;
 let p: Paths;
@@ -137,13 +137,6 @@ describe("TelegramState", () => {
     expect(s.getOffset()).toBe(9);
   });
 
-  test("a corrupt file throws an error that names the file but not its contents", () => {
-    fs.writeFileSync(p.telegramStateFile, JSON.stringify({ offset: "SECRET-value" }));
-    const s = createTelegramState(p);
-    expect(() => s.getOffset()).toThrow(/telegram-state\.json/);
-    expect(() => s.getOffset()).not.toThrow(/SECRET-value/);
-  });
-
   test("leaves no temp file behind", () => {
     const s = createTelegramState(p);
     s.setOffset(1);
@@ -218,5 +211,96 @@ describe("TelegramState additions for the notifier", () => {
     s.setNotified(5, "q:1");
     s.clearChatLinks();
     expect(s.getNotified(5)).toBeUndefined();
+  });
+});
+
+describe("the bot behind the stored offset (final review I1)", () => {
+  test("botIdOfToken is the part before the colon, and never the whole token", () => {
+    expect(botIdOfToken("123456789:AAH-secret_part")).toBe("123456789");
+    expect(botIdOfToken("B:token")).toBe("B");
+    expect(botIdOfToken("no-colon-secret-value")).toBe("unknown");
+    expect(botIdOfToken("")).toBe("unknown");
+    expect(botIdOfToken("has space:x")).toBe("unknown");
+  });
+
+  test("the first bot is recorded and nothing is cleared", () => {
+    const s = createTelegramState(p);
+    s.setOffset(500);
+    s.rememberMessage(10, { jobId: 3, kind: "question" });
+    expect(s.adoptBot("111")).toBe(false);
+    expect(s.getOffset()).toBe(500);
+    expect(s.lookupMessage(10)).toEqual({ jobId: 3, kind: "question" });
+    expect(onDisk()["botId"]).toBe("111");
+  });
+
+  test("the same bot again keeps the offset, message links, pending deliveries and notified keys", () => {
+    const s = createTelegramState(p);
+    s.adoptBot("111");
+    s.setOffset(500);
+    s.rememberMessage(10, { jobId: 3, kind: "question" });
+    s.addPendingDelivery(3);
+    s.setNotified(3, "q:1");
+    expect(s.adoptBot("111")).toBe(false);
+    expect(s.getOffset()).toBe(500);
+    expect(s.lookupMessage(10)).toBeDefined();
+    expect(s.listPendingDeliveries()).toEqual([3]);
+    expect(s.getNotified(3)).toBe("q:1");
+  });
+
+  test("a different bot resets the offset and forgets message links, pending deliveries and notified keys", () => {
+    const s = createTelegramState(p);
+    const code = s.getPairingCode();
+    s.adoptBot("111");
+    s.setOffset(500);
+    s.rememberMessage(10, { jobId: 3, kind: "question" });
+    s.addPendingDelivery(3);
+    s.setNotified(3, "q:1");
+    expect(s.adoptBot("222")).toBe(true);
+    expect(s.getOffset()).toBe(0);
+    expect(s.lookupMessage(10)).toBeUndefined();
+    expect(s.listPendingDeliveries()).toEqual([]);
+    expect(s.getNotified(3)).toBeUndefined();
+    expect(s.getPairingCode()).toBe(code);
+    expect(onDisk()["botId"]).toBe("222");
+    // The new bot's low update ids are accepted again.
+    s.setOffset(7);
+    expect(s.getOffset()).toBe(7);
+  });
+});
+
+describe("a corrupt state file (final review M-d)", () => {
+  const corruptFiles = (): string[] =>
+    fs.readdirSync(tmp).filter((name) => /^telegram-state\.corrupt-.+\.json$/.test(name));
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test.each([
+    ["not JSON", "{ this is not json SECRET-CONTENT"],
+    ["the wrong shape", JSON.stringify({ offset: "SECRET-CONTENT", messageToJob: 5 })],
+  ])("%s: the file is moved aside, a fresh state is used and the log has no content", (_name, body) => {
+    fs.writeFileSync(p.telegramStateFile, body);
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const s = createTelegramState(p);
+
+    expect(s.getOffset()).toBe(0);
+    expect(s.listPendingDeliveries()).toEqual([]);
+    expect(s.getPairingCode()).toMatch(/^[A-Z2-9]{8}$/);
+    s.setOffset(4);
+    expect(createTelegramState(p).getOffset()).toBe(4);
+
+    const aside = corruptFiles();
+    expect(aside).toHaveLength(1);
+    expect(fs.readFileSync(path.join(tmp, aside[0] as string), "utf8")).toBe(body);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(log.mock.calls)).not.toContain("SECRET-CONTENT");
+    expect(JSON.stringify(log.mock.calls)).toContain("telegram-state.json");
+  });
+
+  test("a read error that is not corruption (path unreadable) is not treated as corrupt", () => {
+    fs.mkdirSync(p.telegramStateFile);
+    expect(() => createTelegramState(p).getOffset()).toThrow();
+    expect(corruptFiles()).toEqual([]);
   });
 });

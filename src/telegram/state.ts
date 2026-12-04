@@ -1,12 +1,14 @@
 import { z } from "zod";
 import type { Paths } from "../config/paths.js";
-import { readJsonFile, writeJsonFile } from "../config/json-file.js";
+import { writeJsonFile } from "../config/json-file.js";
 import { getPairingCode, rotatePairingCode } from "./pairing.js";
+import { readTelegramStateFile } from "./stateFile.js";
 
 /**
  * File-backed Telegram state in data/telegram-state.json:
  *
  *   {
+ *     "botId": "123456789",                           // the bot the offset and message ids belong to (never the token)
  *     "offset": 150,                                  // next getUpdates offset (0 = none yet)
  *     "pairingCode": "K7M2QX9R",                      // owned by pairing.ts, carried over untouched
  *     "messageToJob": { "10": { "jobId": 3, "kind": "question" } },
@@ -16,7 +18,8 @@ import { getPairingCode, rotatePairingCode } from "./pairing.js";
  *
  * Every call reads the file, and every change is a read-modify-write that goes through
  * `writeJsonFile` (atomic). All access is synchronous, so two changes cannot interleave inside the
- * one app process. Unknown fields (including `pairingCode`) are preserved on every write.
+ * one app process. Unknown fields (including `pairingCode`) are preserved on every write. A corrupt
+ * file is moved aside and replaced by a fresh state (see stateFile.ts).
  */
 
 export const MAX_REMEMBERED_MESSAGES = 500;
@@ -33,7 +36,17 @@ export type MessageRef = {
   nonce?: string;
 };
 
+/**
+ * The public id of the bot a token belongs to: the part before the ':'. It is not a secret. A token
+ * that does not look like `<id>:<secret>` gives "unknown", so the secret part is never returned.
+ */
+export function botIdOfToken(token: string): string {
+  const id = token.split(":", 2)[0] ?? "";
+  return token.includes(":") && /^[A-Za-z0-9]{1,20}$/.test(id) ? id : "unknown";
+}
+
 const StateSchema = z.looseObject({
+  botId: z.string().optional(),
   offset: z.number().int().min(0).optional(),
   messageToJob: z
     .record(
@@ -53,6 +66,14 @@ const StateSchema = z.looseObject({
 type StateFile = z.infer<typeof StateSchema>;
 
 export type TelegramState = {
+  /**
+   * Records which bot is about to poll. When the stored bot id is a different one, the offset and
+   * everything tied to the old bot's messages (message links, pending deliveries, notified keys) are
+   * forgotten, because update ids and message ids are per bot: an old, higher offset would make a new
+   * bot's updates look already confirmed. Returns true when it reset. The pairing code stays.
+   * A state with no stored bot id (written before this field existed) is adopted as it is.
+   */
+  adoptBot(botId: string): boolean;
   getOffset(): number;
   setOffset(offset: number): void;
   /** Remembers that a Telegram message belongs to a job; keeps only the newest 500 messages. */
@@ -79,10 +100,28 @@ export type TelegramState = {
 };
 
 export function createTelegramState(p: Paths): TelegramState {
-  const read = (): StateFile => readJsonFile(p.telegramStateFile, StateSchema) ?? {};
+  const read = (): StateFile => readTelegramStateFile(p, StateSchema) ?? {};
   const write = (state: StateFile): void => writeJsonFile(p.telegramStateFile, state);
 
   return {
+    adoptBot(botId) {
+      const state = read();
+      if (state.botId === botId) return false;
+      if (state.botId === undefined) {
+        write({ ...state, botId });
+        return false;
+      }
+      const {
+        offset: _offset,
+        messageToJob: _links,
+        pendingDeliveries: _pending,
+        notified: _notified,
+        ...rest
+      } = state;
+      write({ ...rest, botId });
+      return true;
+    },
+
     getOffset: () => read().offset ?? 0,
 
     setOffset(offset) {

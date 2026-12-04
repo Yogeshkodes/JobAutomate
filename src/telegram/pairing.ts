@@ -1,7 +1,8 @@
 import { randomInt } from "node:crypto";
 import { z } from "zod";
 import type { Paths } from "../config/paths.js";
-import { readJsonFile, writeJsonFile } from "../config/json-file.js";
+import { writeJsonFile } from "../config/json-file.js";
+import { readTelegramStateFile } from "./stateFile.js";
 
 /**
  * data/telegram-state.json is one JSON object that several parts of the Telegram feature share:
@@ -30,7 +31,7 @@ export function generatePairingCode(): string {
 }
 
 function readState(p: Paths): z.infer<typeof PairingFileSchema> {
-  return readJsonFile(p.telegramStateFile, PairingFileSchema) ?? {};
+  return readTelegramStateFile(p, PairingFileSchema) ?? {};
 }
 
 /** The current pairing code. A first call (or a file without a code) creates and stores one. */

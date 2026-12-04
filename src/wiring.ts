@@ -15,7 +15,7 @@ import type { Profile } from "./profile/schema.js";
 import { createBot, type Bot, type BotDeps } from "./telegram/bot.js";
 import { createTelegramClient, type TelegramClient } from "./telegram/client.js";
 import { createNotifier, type NotifierDeps, type TelegramNotifier } from "./telegram/notifier.js";
-import { createTelegramState } from "./telegram/state.js";
+import { botIdOfToken, createTelegramState } from "./telegram/state.js";
 
 export const DEFAULT_PORT = 4477;
 export const SETUP_REQUIRED_MESSAGE = "Finish setup first";
@@ -248,6 +248,15 @@ export function createTelegramRuntime(deps: TelegramRuntimeDeps): TelegramRuntim
   }
 
   function startBot(botToken: string): void {
+    // Update ids and message ids belong to one bot: a stored offset from another bot would hide this
+    // bot's updates for good. Only the public bot id (before the ':') is stored, never the token.
+    try {
+      if (state.adoptBot(botIdOfToken(botToken))) {
+        console.error("The Telegram bot token belongs to a different bot than before; starting its updates from the beginning.");
+      }
+    } catch (err) {
+      console.error(`The Telegram bot id could not be saved (${errorClass(err)}); continuing with the stored offset.`);
+    }
     const botClient = makeClient(botToken);
     const abort = new AbortController();
     const bot = makeBot({

@@ -16,6 +16,7 @@ import type { JobRow } from "../src/db/jobs.js";
 import type { FetchFn, JobInput } from "../src/intake/intake.js";
 import type { PipelineDeps } from "../src/pipeline/processJob.js";
 import { emptyProfile } from "../src/profile/schema.js";
+import { createTelegramState } from "../src/telegram/state.js";
 import type { Bot, BotDeps } from "../src/telegram/bot.js";
 import type { TelegramClient } from "../src/telegram/client.js";
 import type { NotifierDeps, TelegramNotifier } from "../src/telegram/notifier.js";
@@ -401,8 +402,9 @@ describe("createTelegramRuntime", () => {
       notifierDeps = deps;
       return notifier;
     });
+    const paths = resolvePaths(fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-tg-")));
     const runtime = createTelegramRuntime({
-      paths: resolvePaths(fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-tg-"))),
+      paths,
       pipeline: {} as PipelineDeps,
       fetchFn: (async () => ({ ok: true, status: 200, text: async () => "" })) as FetchFn,
       getSecrets: () => current,
@@ -421,6 +423,7 @@ describe("createTelegramRuntime", () => {
     };
     return {
       runtime,
+      paths,
       notifier,
       makeClient,
       makeBot,
@@ -449,6 +452,44 @@ describe("createTelegramRuntime", () => {
     expect(t.makeBot).not.toHaveBeenCalled();
     expect(t.makeClient).not.toHaveBeenCalled();
     expect(t.getNotifierDeps()?.getClient()).toBeNull();
+  });
+
+  test("a token for a different bot resets the stored offset and message links; the same bot keeps them", async () => {
+    const t = setup(withToken("111:aaa"));
+    const state = createTelegramState(t.paths);
+    state.adoptBot("111");
+    state.setOffset(500);
+    state.rememberMessage(10, { jobId: 3, kind: "question" });
+    state.addPendingDelivery(3);
+
+    t.runtime.start();
+    await settle();
+    // Same bot id: nothing is reset.
+    expect(state.getOffset()).toBe(500);
+    expect(state.lookupMessage(10)).toBeDefined();
+
+    // Same bot, new secret part (token re-issued in BotFather): still the same bot.
+    t.change(withToken("111:bbb"));
+    await settle();
+    expect(state.getOffset()).toBe(500);
+
+    // A different bot: its update ids start from its own sequence.
+    t.change(withToken("222:ccc"));
+    await settle();
+    expect(t.bots).toHaveLength(3);
+    expect(t.bots[2]?.deps.state.getOffset()).toBe(0);
+    expect(state.getOffset()).toBe(0);
+    expect(state.lookupMessage(10)).toBeUndefined();
+    expect(state.listPendingDeliveries()).toEqual([]);
+  });
+
+  test("the stored state holds the bot id only, never the token", async () => {
+    const t = setup(withToken("123456789:AAH-very-secret"));
+    t.runtime.start();
+    await settle();
+    const raw = fs.readFileSync(t.paths.telegramStateFile, "utf8");
+    expect(JSON.parse(raw).botId).toBe("123456789");
+    expect(raw).not.toContain("AAH-very-secret");
   });
 
   test("does not start the bot when no secrets exist yet", async () => {

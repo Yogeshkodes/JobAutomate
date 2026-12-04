@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { generatePairingCode, getPairingCode, rotatePairingCode } from "../../src/telegram/pairing.js";
 
@@ -53,15 +53,16 @@ describe("pairing code", () => {
     expect(readState()).toEqual({ offset: 9, pairingCode: code });
   });
 
-  test("an invalid stored code throws naming the file and not its contents", () => {
+  test("an invalid stored code moves the file aside and starts fresh, without logging its contents", () => {
     fs.writeFileSync(p.telegramStateFile, JSON.stringify({ pairingCode: "bad-LEAKME" }));
-    let message = "";
-    try {
-      getPairingCode(p);
-    } catch (e) {
-      message = (e as Error).message;
-    }
-    expect(message).toMatch(/telegram-state\.json/);
-    expect(message).not.toContain("LEAKME");
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const code = getPairingCode(p);
+    expect(code).toMatch(/^[A-Z2-9]{8}$/);
+    expect(readState()).toEqual({ pairingCode: code });
+    const aside = fs.readdirSync(tmp).filter((name) => /^telegram-state\.corrupt-.+\.json$/.test(name));
+    expect(aside).toHaveLength(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(log.mock.calls)).not.toContain("LEAKME");
+    vi.restoreAllMocks();
   });
 });
