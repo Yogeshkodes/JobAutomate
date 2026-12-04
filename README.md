@@ -23,7 +23,7 @@ Safety rules built in:
 - **No double applications.** The same post pasted twice (even with different spacing or case) is recognised, and no second email goes out.
 - **LinkedIn links are never opened.** Paste the post text or upload a screenshot instead.
 
-Phase 2 adds career-page forms (see [Career page forms](#career-page-forms)). Not built yet: browser extension, Telegram questions, automatic job search.
+Phase 2 adds career-page forms (see [Career page forms](#career-page-forms)). Phase 3 adds [Telegram](#telegram) and a [Chrome extension](#chrome-extension). Not built yet: automatic job search.
 
 ## Requirements
 
@@ -113,6 +113,46 @@ Things to know:
 - **Your site logins** are stored encrypted in `data/vault.json` (key in `data/vault.key`). Open the **Logins** page to see the sites and usernames, and press **Reveal** to show one password. The page is only reachable from your own computer.
 - **Not tested on real sites yet.** The forms are tested against local imitation pages only. How it behaves on Workday, Greenhouse or any other real site is unknown until you try it, so start in practice mode and check the screenshots.
 
+## Telegram
+
+Telegram is optional. With it you can send a job to the tool from your phone, answer its questions there, and get a hand-off message when you must finish an application yourself.
+
+Set it up once:
+
+1. In Telegram, open a chat with [@BotFather](https://t.me/BotFather) and send `/newbot`. It asks for a name and then a username. The username must end in `bot`. It then gives you a token.
+2. Paste the token into **Telegram bot token** on the setup page and save. The bot starts within a moment; no restart is needed. Treat the token like a password.
+3. Open a chat with your new bot and send `/start <code>`, where `<code>` is the pairing code shown on the setup page. The bot answers "Paired". The code works once; **Unpair** on the setup page removes the chat and makes a new code.
+
+Official pages: [Bot tutorial](https://core.telegram.org/bots/tutorial), [BotFather and bot usernames](https://core.telegram.org/bots/features#botfather).
+
+What the bot does:
+
+- **Takes jobs.** Send the post as text, a forwarded message, a link or a screenshot (up to 5 MB). It replies with company, role, fit and what happened, plus the job's page path.
+- **Asks questions.** When a job needs an answer, the bot sends the question. Reply to that message with your answer. Confirmations (the AI's claims, consent boxes, email addresses read from a screenshot) come with **Yes** and **No** buttons. A message that is not a reply is treated as a new job post, never as an answer.
+- **Hands applications over.** When the tool cannot finish a form, the bot sends why, the apply link, the answers it prepared (never passwords), and your chosen resume as a file. Use **Mark as done** after you apply, or **Retry form once** when it is offered.
+- **Reminds and expires.** A job that waits on you for 24 hours gets one reminder. After 7 days it is marked `expired` and the bot says so.
+
+Privacy:
+
+- The bot only answers the one chat you paired. Messages from any other chat get no reply at all.
+- The tool asks Telegram for new messages (long polling), so nothing needs to reach your computer from outside.
+- Messages are plain text and never contain the full job post, passwords or keys. Telegram itself can read what the bot sends, as it can for any bot chat.
+
+## Chrome extension
+
+The extension in [`extension/`](extension/README.md) sends the page you are reading to the tool. It is useful for sites where a pasted link would not work, for example a LinkedIn post you are looking at.
+
+1. On the setup page, save your setup and copy the **extension token** (it is shown once; **Regenerate** makes a new one).
+2. In Chrome open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and choose the `extension/` folder. Official steps: [Chrome extension tutorial](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world).
+3. Open the extension's options, enter the port (default `4477`) and paste the token.
+4. On a job page click the toolbar icon, then **Send this page to JobAutomate**. To send only part of a page, select the text, right-click and choose **Send selection to JobAutomate**.
+
+Privacy:
+
+- The extension reads a page **only when you click**. It never clicks, types or reads in the background.
+- It talks only to your own computer (`127.0.0.1` or `localhost`), and the tool rejects any request without your token.
+- The tool still never opens a LinkedIn link itself: it only works with the text you send.
+
 ## Turn practice mode off
 
 On the setup page, untick **Practice mode** and save. From then on, jobs that pass every check are really sent. The jobs page shows a banner while practice mode is on.
@@ -123,10 +163,11 @@ Jobs you practised stay recorded as practised. With practice mode off, open such
 
 Everything is stored in the `data/` folder inside the project (or in the folder named by the `JOBAUTOMATE_DATA_DIR` environment variable):
 
-- `secrets.json` – Claude key and Gmail app password (stored as plain text; the file is made readable by your user only, where the operating system allows it)
+- `secrets.json` – Claude key, Gmail app password, and the optional Telegram bot token, the bound chat and the extension token (stored as plain text; the file is made readable by your user only, where the operating system allows it)
 - `profile.json`, `settings.json` – your profile and settings
 - `resumes/` – your uploaded resumes
 - `jobautomate.sqlite` – the job records
+- `telegram-state.json` – the bot's place in your messages, the pairing code and which messages belong to which job
 - `vault.json` and `vault.key` – site logins the tool created (passwords encrypted) and the key that opens them. Whoever has both files can read the passwords, so keep them together and private
 - `browser-profile/` – the Chromium profile the tool uses (cookies and site sessions)
 - `screenshots/` – screenshots of filled forms
@@ -139,7 +180,7 @@ Everything is stored in the `data/` folder inside the project (or in the folder 
 - The job text, or the screenshot, you pasted.
 - For career forms: the questions and answer options of the form fields the tool could not fill by rule, with the job details.
 
-Your Claude API key, Gmail app password, site passwords and inbox mail are never put in a prompt, a log, or an error message. Resume files are not sent to Claude; they are only attached to the email or uploaded to the form.
+Your Claude API key, Gmail app password, Telegram bot token, extension token, site passwords and inbox mail are never put in a prompt, a log, or an error message. Resume files are not sent to Claude; they are only attached to the email or uploaded to the form.
 
 ## Disclaimer
 

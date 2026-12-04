@@ -4,8 +4,8 @@ Sends the job post you are reading to your local JobAutomate app. It reads a pag
 
 ## Install (unpacked, no build step)
 
-1. Start JobAutomate (`pnpm start`) and open its setup page. Copy the **extension token**.
-2. In Chrome open `chrome://extensions`, switch on **Developer mode**, click **Load unpacked** and pick this `extension/` folder.
+1. Start JobAutomate (`pnpm start`) and open its setup page. Save your setup, then copy the **extension token** (shown once; **Regenerate** makes a new one).
+2. In Chrome open `chrome://extensions`, switch on **Developer mode**, click **Load unpacked** and pick this `extension/` folder ([official steps](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world)).
 3. Open the extension's **Options** (right-click the icon, then Options). Enter the port (default `4477`) and paste the token. Save.
 
 ## Use

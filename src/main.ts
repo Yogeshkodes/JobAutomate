@@ -1,6 +1,6 @@
 import { serve } from "@hono/node-server";
 import { resolvePaths } from "./config/paths.js";
-import { loadSecrets } from "./config/secrets.js";
+import { loadSecrets, saveSecrets, type Secrets } from "./config/secrets.js";
 import { loadSettings } from "./config/settings.js";
 import { openDb } from "./db/db.js";
 import { JobRepo } from "./db/jobs.js";
@@ -9,12 +9,14 @@ import { emptyProfile } from "./profile/schema.js";
 import { loadProfile } from "./profile/store.js";
 import { createApp, runDailySweep } from "./web/app.js";
 import { Vault } from "./accounts/vault.js";
-import { createAppBrowser, createFetchFn, createServices, parsePort } from "./wiring.js";
+import { createAppBrowser, createFetchFn, createServices, createTelegramRuntime, parsePort } from "./wiring.js";
 
 const HOST = "127.0.0.1";
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 // How long shutdown waits for a running job (a form mid-submit) before it stops anyway.
 const DRAIN_TIMEOUT_MS = 30_000;
+// How long shutdown waits for the Telegram loop and a message in flight to end after the pipeline drained.
+const TELEGRAM_STOP_GRACE_MS = 5_000;
 const EXIT_DEADLINE_MS = DRAIN_TIMEOUT_MS + 10_000;
 
 const port = parsePort(process.env["JOBAUTOMATE_PORT"]);
@@ -49,12 +51,34 @@ const pipelineDeps: PipelineDeps = {
   vault: new Vault(paths),
   mail: services.mail,
   getSecrets: () => loadSecrets(paths),
+  // Fire and forget: a click on the web page never waits for Telegram.
+  onStateChange: (job) => telegram.onStateChange(job),
 };
+
+const fetchFn = createFetchFn();
+
+// The bot loop, the notifier and its 15-minute sweep. Without a bot token they only expire stale jobs.
+const telegram = createTelegramRuntime({
+  paths,
+  pipeline: pipelineDeps,
+  fetchFn,
+  getSecrets: () => loadSecrets(paths),
+  saveSecrets: (secrets) => {
+    saveSecrets(paths, secrets);
+    onSecretsChanged(secrets);
+  },
+});
+
+/** Saving secrets on the setup page rebuilds the AI, sender and inbox reader, and the bot if its token changed. */
+function onSecretsChanged(secrets: Secrets): void {
+  services.onSecretsChanged(secrets);
+  telegram.onSecretsChanged(secrets);
+}
 
 const app = createApp({
   ...pipelineDeps,
-  fetchFn: createFetchFn(),
-  onSecretsChanged: services.onSecretsChanged,
+  fetchFn,
+  onSecretsChanged,
   allowedHosts: [`${HOST}:${port}`, `localhost:${port}`],
 });
 
@@ -76,6 +100,9 @@ const server = serve({ fetch: app.fetch, hostname: HOST, port }, () => {
   console.log(`JobAutomate is running at http://${HOST}:${port}`);
   console.log(`Data folder: ${paths.dataDir}`);
   void sweep();
+  // Started only once the port is ours: two copies polling one bot token would fight over its updates.
+  telegram.start();
+  void telegram.sweepNow();
 });
 
 server.on("error", (err: NodeJS.ErrnoException) => {
@@ -105,10 +132,15 @@ async function shutdown(): Promise<void> {
   setTimeout(() => process.exit(1), EXIT_DEADLINE_MS).unref();
   // No new connections; open keep-alive ones may still post, and the pipeline refuses that work.
   server.close();
+  // The bot stops taking messages first, so no new job starts while the running one finishes.
+  const telegramStopped = telegram.stop();
   console.log("Shutting down: waiting for the running job to finish...");
   if (!(await drainPipeline(DRAIN_TIMEOUT_MS))) {
     console.error("A job was still running after 30 seconds. Stopping anyway; the next start checks it.");
   }
+  // The bot loop and any message in flight must be done before the database closes.
+  const telegramGrace = new Promise<void>((resolve) => setTimeout(resolve, TELEGRAM_STOP_GRACE_MS).unref());
+  await Promise.race([telegramStopped, telegramGrace]);
   try {
     await browser.close();
   } catch (err) {

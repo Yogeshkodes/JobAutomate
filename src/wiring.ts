@@ -8,9 +8,14 @@ import { launchAppBrowser } from "./browser/browser.js";
 import type { Paths } from "./config/paths.js";
 import type { Secrets } from "./config/secrets.js";
 import type { Settings } from "./config/settings.js";
+import type { JobRow } from "./db/jobs.js";
 import type { FetchFn } from "./intake/intake.js";
 import type { PipelineDeps } from "./pipeline/processJob.js";
 import type { Profile } from "./profile/schema.js";
+import { createBot, type Bot, type BotDeps } from "./telegram/bot.js";
+import { createTelegramClient, type TelegramClient } from "./telegram/client.js";
+import { createNotifier, type NotifierDeps, type TelegramNotifier } from "./telegram/notifier.js";
+import { createTelegramState } from "./telegram/state.js";
 
 export const DEFAULT_PORT = 4477;
 export const SETUP_REQUIRED_MESSAGE = "Finish setup first";
@@ -164,6 +169,156 @@ type FetchImpl = (
 export function createFetchFn(fetchImpl: FetchImpl = fetch): FetchFn {
   return (url, init) =>
     fetchImpl(url, { redirect: "manual", ...(init?.signal ? { signal: init.signal } : {}) });
+}
+
+export const TELEGRAM_SWEEP_INTERVAL_MS = 15 * 60 * 1000;
+
+export type TelegramRuntimeDeps = {
+  paths: Paths;
+  pipeline: PipelineDeps;
+  fetchFn: FetchFn;
+  /** Read on every call: the setup page can change the token or the bound chat while the app runs. */
+  getSecrets(): Secrets | null;
+  /** Writes the secrets file and tells the rest of the app (used to store the bound chat id). */
+  saveSecrets(secrets: Secrets): void;
+  makeClient?: (token: string) => TelegramClient;
+  makeBot?: (deps: BotDeps) => Bot;
+  makeNotifier?: (deps: NotifierDeps) => TelegramNotifier;
+  now?: () => Date;
+  sweepIntervalMs?: number;
+};
+
+export type TelegramRuntime = {
+  /** Starts the bot loop (when a bot token exists) and the 15-minute sweep timer. */
+  start(): void;
+  /** Call after the secrets changed: starts, restarts or stops the bot loop when the bot token changed. */
+  onSecretsChanged(secrets: Secrets): void;
+  /** For `PipelineDeps.onStateChange`: fire and forget, so a web click never waits on Telegram. */
+  onStateChange(job: JobRow): void;
+  /** One notifier sweep now (expiry, redelivery, reminders). Skipped while one is still running. */
+  sweepNow(): Promise<void>;
+  /**
+   * Aborts the bot loop and cancels the sweep timer at once. The returned promise settles when the
+   * loop and any notification in flight have ended, so the caller can drain the pipeline first and
+   * close the database after. Later secrets changes start nothing.
+   */
+  stop(): Promise<void>;
+};
+
+const errorClass = (err: unknown): string => (err instanceof Error ? err.name : typeof err);
+
+/**
+ * Owns everything Telegram in the running app: the client, the long-polling bot loop, the notifier
+ * and the sweep timer. The bot loop is rebuilt when the bot token is added, changed or removed (the
+ * chat binding is read live, so it never needs a rebuild). The notifier and the sweep exist even
+ * with no token: they do nothing without a client, but waiting jobs still expire after 7 days.
+ *
+ * Logs carry the error class only: messages can quote the token, a URL or the user's text.
+ */
+export function createTelegramRuntime(deps: TelegramRuntimeDeps): TelegramRuntime {
+  const makeClient = deps.makeClient ?? ((token: string) => createTelegramClient(token));
+  const makeBot = deps.makeBot ?? createBot;
+  const makeNotifier = deps.makeNotifier ?? createNotifier;
+  const now = deps.now ?? (() => new Date());
+  const state = createTelegramState(deps.paths);
+
+  let client: TelegramClient | null = null;
+  let token: string | undefined;
+  let loop: { abort: AbortController; done: Promise<void> } | null = null;
+  let timer: NodeJS.Timeout | null = null;
+  let stopped = false;
+  let sweeping = false;
+  const inflight = new Set<Promise<void>>();
+
+  const notifier = makeNotifier({
+    getClient: () => client,
+    state,
+    getSecrets: deps.getSecrets,
+    pipeline: deps.pipeline,
+  });
+
+  function stopBot(): Promise<void> {
+    const current = loop;
+    loop = null;
+    client = null;
+    token = undefined;
+    if (!current) return Promise.resolve();
+    current.abort.abort();
+    return current.done;
+  }
+
+  function startBot(botToken: string): void {
+    token = botToken;
+    client = makeClient(botToken);
+    const abort = new AbortController();
+    const bot = makeBot({
+      client,
+      state,
+      getSecrets: deps.getSecrets,
+      saveChatId(id) {
+        const current = deps.getSecrets();
+        if (current === null) throw new Error("Cannot bind a chat before the setup is saved.");
+        deps.saveSecrets({ ...current, telegramChatId: id });
+      },
+      pipeline: deps.pipeline,
+      fetchFn: deps.fetchFn,
+      notifier,
+    });
+    const done = bot.run(abort.signal).catch((err: unknown) => {
+      console.error(`The Telegram bot loop stopped unexpectedly (${errorClass(err)}).`);
+    });
+    loop = { abort, done };
+  }
+
+  function sync(secrets: Secrets | null): void {
+    if (stopped) return;
+    const wanted = secrets?.telegramBotToken;
+    if (wanted === token) return;
+    void stopBot();
+    if (wanted !== undefined) startBot(wanted);
+  }
+
+  function track(work: Promise<void>): void {
+    inflight.add(work);
+    void work.finally(() => inflight.delete(work));
+  }
+
+  async function sweepNow(): Promise<void> {
+    if (sweeping) return;
+    sweeping = true;
+    try {
+      await notifier.sweep(now());
+    } catch (err) {
+      console.error(`The Telegram sweep failed (${errorClass(err)}).`);
+    } finally {
+      sweeping = false;
+    }
+  }
+
+  return {
+    start() {
+      if (stopped || timer !== null) return;
+      sync(deps.getSecrets());
+      timer = setInterval(() => track(sweepNow()), deps.sweepIntervalMs ?? TELEGRAM_SWEEP_INTERVAL_MS);
+    },
+    onSecretsChanged: sync,
+    onStateChange(job) {
+      track(
+        notifier.onStateChange(job).catch((err: unknown) => {
+          console.error(`Telegram notification for job ${job.id} failed (${errorClass(err)}).`);
+        }),
+      );
+    },
+    sweepNow,
+    async stop() {
+      stopped = true;
+      if (timer !== null) clearInterval(timer);
+      timer = null;
+      const ended = stopBot();
+      await ended;
+      while (inflight.size > 0) await Promise.allSettled([...inflight]);
+    },
+  };
 }
 
 /** Reads JOBAUTOMATE_PORT; throws a readable error for anything that is not a valid port. */

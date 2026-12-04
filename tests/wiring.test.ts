@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserContext, Page } from "playwright";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { MailReadError, type MailSource } from "../src/accounts/verification.js";
 import { SetupRequiredError, type Ai } from "../src/ai/types.js";
 import type { EmailSender } from "../src/apply/emailSender.js";
@@ -12,14 +12,20 @@ import type { Secrets } from "../src/config/secrets.js";
 import { launchAppBrowser } from "../src/browser/browser.js";
 import { resolvePaths } from "../src/config/paths.js";
 import { DEFAULT_SETTINGS } from "../src/config/settings.js";
-import type { JobInput } from "../src/intake/intake.js";
+import type { JobRow } from "../src/db/jobs.js";
+import type { FetchFn, JobInput } from "../src/intake/intake.js";
+import type { PipelineDeps } from "../src/pipeline/processJob.js";
 import { emptyProfile } from "../src/profile/schema.js";
+import type { Bot, BotDeps } from "../src/telegram/bot.js";
+import type { TelegramClient } from "../src/telegram/client.js";
+import type { NotifierDeps, TelegramNotifier } from "../src/telegram/notifier.js";
 import {
   DEFAULT_PORT,
   SETUP_REQUIRED_MESSAGE,
   createAppBrowser,
   createFetchFn,
   createServices,
+  createTelegramRuntime,
   parsePort,
   type ServiceFactories,
 } from "../src/wiring.js";
@@ -326,4 +332,269 @@ describe("launchAppBrowser (real Chromium, local server only)", () => {
     expect(outcome).not.toBe("ready");
     expect(context.serviceWorkers()).toHaveLength(0);
   }, 60_000);
+});
+
+describe("createTelegramRuntime", () => {
+  const SWEEP_MS = 15 * 60 * 1000;
+  const withToken = (token: string, chatId?: number): Secrets => ({
+    ...secrets,
+    telegramBotToken: token,
+    ...(chatId === undefined ? {} : { telegramChatId: chatId }),
+  });
+
+  function setup(initial: Secrets | null) {
+    let current = initial;
+    const saved: Secrets[] = [];
+    const clients: Record<string, TelegramClient> = {};
+    const bots: Array<{ deps: BotDeps; signal: AbortSignal | null; stopped: boolean }> = [];
+    const notifier = {
+      onStateChange: vi.fn<TelegramNotifier["onStateChange"]>(async () => undefined),
+      sweep: vi.fn<TelegramNotifier["sweep"]>(async () => undefined),
+      handleReply: vi.fn(async () => undefined),
+      handleCallback: vi.fn(async () => undefined),
+    } satisfies TelegramNotifier;
+    let notifierDeps: NotifierDeps | null = null;
+
+    const makeClient = vi.fn((token: string) => {
+      const client = { tag: token } as unknown as TelegramClient;
+      clients[token] = client;
+      return client;
+    });
+    const makeBot = vi.fn((deps: BotDeps): Bot => {
+      const entry = { deps, signal: null as AbortSignal | null, stopped: false };
+      bots.push(entry);
+      return {
+        pollOnce: async () => undefined,
+        run: (signal) => {
+          entry.signal = signal;
+          return new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => {
+              entry.stopped = true;
+              resolve();
+            });
+          });
+        },
+      };
+    });
+    const makeNotifier = vi.fn((deps: NotifierDeps) => {
+      notifierDeps = deps;
+      return notifier;
+    });
+    const runtime = createTelegramRuntime({
+      paths: resolvePaths(fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-tg-"))),
+      pipeline: {} as PipelineDeps,
+      fetchFn: (async () => ({ ok: true, status: 200, text: async () => "" })) as FetchFn,
+      getSecrets: () => current,
+      saveSecrets: (s) => {
+        current = s;
+        saved.push(s);
+      },
+      makeClient,
+      makeBot,
+      makeNotifier,
+      now: () => new Date("2026-12-04T10:00:00Z"),
+    });
+    const change = (next: Secrets | null) => {
+      current = next;
+      if (next) runtime.onSecretsChanged(next);
+    };
+    return { runtime, notifier, makeClient, makeBot, bots, clients, saved, change, getNotifierDeps: () => notifierDeps };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  test("does not start the bot while there is no bot token, and the notifier has no client", () => {
+    const t = setup(secrets);
+    t.runtime.start();
+
+    expect(t.makeBot).not.toHaveBeenCalled();
+    expect(t.makeClient).not.toHaveBeenCalled();
+    expect(t.getNotifierDeps()?.getClient()).toBeNull();
+  });
+
+  test("does not start the bot when no secrets exist yet", () => {
+    const t = setup(null);
+    t.runtime.start();
+
+    expect(t.makeBot).not.toHaveBeenCalled();
+  });
+
+  test("starts the bot loop with the client for the token when a bot token exists", () => {
+    const t = setup(withToken("123:abc"));
+    t.runtime.start();
+
+    expect(t.makeClient).toHaveBeenCalledWith("123:abc");
+    expect(t.makeBot).toHaveBeenCalledTimes(1);
+    expect(t.bots[0]?.deps.client).toBe(t.clients["123:abc"]);
+    expect(t.bots[0]?.deps.notifier).toBe(t.notifier);
+    expect(t.bots[0]?.signal?.aborted).toBe(false);
+    expect(t.getNotifierDeps()?.getClient()).toBe(t.clients["123:abc"]);
+  });
+
+  test("restarts the bot on a changed token: the old loop stops, a new client and loop start", () => {
+    const t = setup(withToken("old:token"));
+    t.runtime.start();
+    const first = t.bots[0];
+
+    t.change(withToken("new:token"));
+
+    expect(first?.signal?.aborted).toBe(true);
+    expect(t.bots).toHaveLength(2);
+    expect(t.bots[1]?.deps.client).toBe(t.clients["new:token"]);
+    expect(t.bots[1]?.signal?.aborted).toBe(false);
+    expect(t.getNotifierDeps()?.getClient()).toBe(t.clients["new:token"]);
+  });
+
+  test("keeps the running bot when the token is unchanged (a chat binding or another field changed)", () => {
+    const t = setup(withToken("123:abc"));
+    t.runtime.start();
+
+    t.change({ ...withToken("123:abc", 42), gmailAppPassword: "other" });
+
+    expect(t.makeBot).toHaveBeenCalledTimes(1);
+    expect(t.bots[0]?.signal?.aborted).toBe(false);
+  });
+
+  test("starts the bot when a token is added later, and stops it when the token is removed", () => {
+    const t = setup(secrets);
+    t.runtime.start();
+    expect(t.makeBot).not.toHaveBeenCalled();
+
+    t.change(withToken("123:abc"));
+    expect(t.makeBot).toHaveBeenCalledTimes(1);
+
+    t.change(secrets);
+    expect(t.bots[0]?.signal?.aborted).toBe(true);
+    expect(t.makeBot).toHaveBeenCalledTimes(1);
+    expect(t.getNotifierDeps()?.getClient()).toBeNull();
+  });
+
+  test("stop() aborts the loop, waits for it to end, and later secrets changes start nothing", async () => {
+    const t = setup(withToken("123:abc"));
+    t.runtime.start();
+
+    await t.runtime.stop();
+
+    expect(t.bots[0]?.signal?.aborted).toBe(true);
+    expect(t.bots[0]?.stopped).toBe(true);
+    t.change(withToken("another:token"));
+    expect(t.makeBot).toHaveBeenCalledTimes(1);
+  });
+
+  test("a loop that fails is logged by error class only and does not crash the app", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const t = setup(withToken("123:abc"));
+    t.makeBot.mockImplementationOnce(() => ({
+      pollOnce: async () => undefined,
+      run: async () => {
+        throw new RangeError("secret 123:abc in this message");
+      },
+    }));
+
+    t.runtime.start();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const logged = error.mock.calls.flat().join(" ");
+    expect(logged).toContain("RangeError");
+    expect(logged).not.toContain("123:abc");
+  });
+
+  test("saveChatId stores the chat in the secrets and keeps everything else", () => {
+    const t = setup(withToken("123:abc"));
+    t.runtime.start();
+
+    t.bots[0]?.deps.saveChatId(777);
+
+    expect(t.saved).toEqual([{ ...withToken("123:abc"), telegramChatId: 777 }]);
+  });
+
+  test("runs the notifier sweep every 15 minutes, with or without a bot token", async () => {
+    const t = setup(secrets);
+    t.runtime.start();
+    expect(t.notifier.sweep).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(SWEEP_MS - 1);
+    expect(t.notifier.sweep).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.notifier.sweep).toHaveBeenCalledTimes(1);
+    expect(t.notifier.sweep).toHaveBeenCalledWith(new Date("2026-12-04T10:00:00Z"));
+    await vi.advanceTimersByTimeAsync(SWEEP_MS);
+    expect(t.notifier.sweep).toHaveBeenCalledTimes(2);
+  });
+
+  test("a sweep that is still running is not started a second time", async () => {
+    const t = setup(secrets);
+    let finish: () => void = () => undefined;
+    t.notifier.sweep.mockImplementation(() => new Promise<void>((resolve) => (finish = resolve)));
+    t.runtime.start();
+
+    await vi.advanceTimersByTimeAsync(SWEEP_MS * 3);
+    expect(t.notifier.sweep).toHaveBeenCalledTimes(1);
+    finish();
+    await vi.advanceTimersByTimeAsync(SWEEP_MS);
+    expect(t.notifier.sweep).toHaveBeenCalledTimes(2);
+  });
+
+  test("a failing sweep is logged by error class and the timer keeps running", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const t = setup(secrets);
+    t.notifier.sweep.mockRejectedValueOnce(new TypeError("token 123:abc leaked"));
+    t.runtime.start();
+
+    await vi.advanceTimersByTimeAsync(SWEEP_MS * 2);
+
+    expect(error.mock.calls.flat().join(" ")).toContain("TypeError");
+    expect(error.mock.calls.flat().join(" ")).not.toContain("123:abc");
+    expect(t.notifier.sweep).toHaveBeenCalledTimes(2);
+  });
+
+  test("stop() cancels the sweep timer", async () => {
+    const t = setup(secrets);
+    t.runtime.start();
+
+    await t.runtime.stop();
+    await vi.advanceTimersByTimeAsync(SWEEP_MS * 2);
+
+    expect(t.notifier.sweep).not.toHaveBeenCalled();
+  });
+
+  test("onStateChange never makes the caller wait on Telegram", async () => {
+    const t = setup(withToken("123:abc", 1));
+    t.runtime.start();
+    let finish: () => void = () => undefined;
+    t.notifier.onStateChange.mockImplementation(() => new Promise<void>((resolve) => (finish = resolve)));
+    const job = { id: 5 } as JobRow;
+
+    const result = t.runtime.onStateChange(job);
+
+    expect(result).toBeUndefined();
+    expect(t.notifier.onStateChange).toHaveBeenCalledWith(job);
+    let stopped = false;
+    const stopping = t.runtime.stop().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+    finish();
+    await stopping;
+    expect(stopped).toBe(true);
+  });
+
+  test("a notifier that rejects is logged by error class only", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const t = setup(withToken("123:abc", 1));
+    t.notifier.onStateChange.mockRejectedValueOnce(new SyntaxError("question text with 123:abc"));
+
+    t.runtime.onStateChange({ id: 5 } as JobRow);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const logged = error.mock.calls.flat().join(" ");
+    expect(logged).toContain("SyntaxError");
+    expect(logged).not.toContain("123:abc");
+    expect(logged).not.toContain("question text");
+  });
 });
