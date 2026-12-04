@@ -333,6 +333,27 @@ describe("workday", () => {
     expect(result.listings[0]?.postedAt).toBe(new Date(NOW.getTime() - DAY_MS).toISOString());
   });
 
+  test("a vague list location like '2 Locations' is not judged by keep", async () => {
+    const list = {
+      jobPostings: [
+        { title: "Software Engineer II", externalPath: "/job/Pune/Software-Engineer-II_R-1001", locationsText: "2 Locations" },
+        { title: "Data Analyst", externalPath: "/job/Remote/Data-Analyst_R-1002", locationsText: "Multiple Locations" },
+      ],
+    };
+    const seen: (string | null)[] = [];
+    const { http } = fakeHttp({ post: () => list, get: detailFor });
+    await workdayConnector(WORKDAY).fetch(ctx(http, { keep: (l: Listing) => (seen.push(l.location), true) }));
+    expect(seen).toEqual([null, null]);
+  });
+
+  test("a percent-encoded .. in a posting path is skipped", async () => {
+    const list = { jobPostings: [{ title: "Software Engineer", externalPath: "/job/%2e%2e/%2E%2E/admin" }] };
+    const { http, gets } = fakeHttp({ post: () => list, get: detailFor });
+    const result = await workdayConnector(WORKDAY).fetch(ctx(http));
+    expect(gets).toEqual([]);
+    expect(result.listings).toEqual([]);
+  });
+
   test("never more than 2 pages per role", async () => {
     const full = {
       jobPostings: Array.from({ length: 20 }, (_, n) => ({ title: `T${n}`, externalPath: `/job/x/T${n}_R-${n}` })),

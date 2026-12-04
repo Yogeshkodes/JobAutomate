@@ -33,7 +33,18 @@ const DetailSchema = z.looseObject({
 
 /** The path is appended to the board's own URL, so it must stay a plain path: no query, fragment, backslash or `..`. */
 function safePath(path: string): boolean {
-  return path.startsWith("/") && !path.startsWith("//") && !/[?#\\\s]|(?:^|\/)\.\.?(?:\/|$)/.test(path);
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    return false;
+  }
+  // Checked on both forms, so a percent-encoded "..", "?" or "#" can't slip through.
+  return [path, decoded].every((p) => p.startsWith("/") && !p.startsWith("//") && !/[?#\\\s]|(?:^|\/)\.\.?(?:\/|$)/.test(p));
+}
+
+function vagueLocation(location: string | null): boolean {
+  return location !== null && /^\s*(?:\d+|multiple|several|many)\s+locations?\s*$/i.test(location);
 }
 
 /** "Posted Today", "Posted Yesterday", "Posted 3 Days Ago", "Posted 30+ Days Ago"; anything else is unknown. */
@@ -99,7 +110,9 @@ export function workdayConnector(board: Board, opts?: ConnectorOptions): Connect
               text: "",
               applyPolicy: "any",
             };
-            if (ctx.keep && !ctx.keep(listing)) {
+            // "2 Locations" or "Multiple Locations" names no place; judging it as a location would drop the job unseen.
+            const keepProbe = vagueLocation(listing.location) ? { ...listing, location: null } : listing;
+            if (ctx.keep && !ctx.keep(keepProbe)) {
               gather.add(listing);
               continue;
             }
