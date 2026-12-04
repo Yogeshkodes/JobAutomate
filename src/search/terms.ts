@@ -35,14 +35,45 @@ function dedupeIgnoringCase(values: string[]): string[] {
   return out;
 }
 
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const ONGOING = /\b(present|current|now|ongoing|till date|today)\b/i;
+
+/** Year*12+month from free text like "2022-07", "Mar 2016" or "2019"; null when no year is found. */
+function monthIndex(text: string): number | null {
+  const year = /\b(19|20)\d{2}\b/.exec(text);
+  if (!year) return null;
+  const numeric = /\b(?:19|20)\d{2}[-/.](\d{1,2})\b/.exec(text) ?? /\b(\d{1,2})[-/.](?:19|20)\d{2}\b/.exec(text);
+  const named = MONTHS.findIndex((m) => new RegExp(`\\b${m}`, "i").test(text));
+  const month = numeric ? Math.min(Math.max(Number(numeric[1]), 1), 12) - 1 : named >= 0 ? named : 0;
+  return Number(year[0]) * 12 + month;
+}
+
+/** Sort key: a job with no end (or "Present") is the latest; otherwise by end, then start. Unknown dates sort last. */
+function recency(entry: Profile["experience"][number]): [number, number] {
+  const ongoing = entry.end === undefined || entry.end.trim() === "" || ONGOING.test(entry.end);
+  const end = ongoing ? Number.POSITIVE_INFINITY : (monthIndex(entry.end ?? "") ?? Number.NEGATIVE_INFINITY);
+  return [end, monthIndex(entry.start) ?? Number.NEGATIVE_INFINITY];
+}
+
+function newestFirst(experience: Profile["experience"]): Profile["experience"] {
+  // Array.prototype.sort is stable, so entries with equal dates keep the order the user entered.
+  return [...experience].sort((a, b) => {
+    const [aEnd, aStart] = recency(a);
+    const [bEnd, bStart] = recency(b);
+    if (aEnd !== bEnd) return bEnd > aEnd ? 1 : -1;
+    if (aStart !== bStart) return bStart > aStart ? 1 : -1;
+    return 0;
+  });
+}
+
 /** What to look for, taken from the user's settings first and from the profile when a setting is empty (D6). */
 export function deriveSearchTerms(profile: Profile, search: Settings["search"]): SearchTerms {
-  // Experience is kept in the order the user entered it, newest first, so the first entries are the latest.
+  // The profile does not promise any order, so the latest roles are picked by their dates.
   const roles =
     search.roles.length > 0
       ? search.roles
       : dedupeIgnoringCase(
-          profile.experience
+          newestFirst(profile.experience)
             .slice(0, LATEST_EXPERIENCE_COUNT)
             .map((entry) => entry.title.trim())
             .filter((title) => title !== ""),
@@ -56,7 +87,7 @@ export function deriveSearchTerms(profile: Profile, search: Settings["search"]):
     regions = dedupeIgnoringCase([
       ...parts,
       ...GENERIC_REGIONS,
-      ...(parts.includes("india") ? ["asia", "apac"] : []),
+      ...(parts.includes("india") || search.country === "IN" ? ["asia", "apac"] : []),
     ]);
   }
 

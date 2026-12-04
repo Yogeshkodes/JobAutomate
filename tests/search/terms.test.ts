@@ -35,6 +35,28 @@ describe("deriveSearchTerms", () => {
     expect(terms.roles).toEqual(["Software Engineer", "Tech Lead"]);
   });
 
+  test("the latest roles are picked by date, whatever order the profile stores them in", () => {
+    const job = (title: string, start: string, end?: string) => ({ company: "Acme", title, start, ...(end ? { end } : {}), highlights: [] });
+    const terms = deriveSearchTerms(
+      profile({
+        experience: [
+          job("Trainee", "2015-01", "2016-01"),
+          job("Junior Developer", "Mar 2016", "Dec 2018"),
+          job("Analyst", "2016-06", "2017-01"),
+          job("Software Engineer", "2019-01", "2022-06"),
+          job("Senior Engineer", "2022-07", "Present"),
+        ],
+      }),
+      search(),
+    );
+    expect(terms.roles).toEqual(["Senior Engineer", "Software Engineer", "Junior Developer"]);
+  });
+
+  test("country IN adds asia and apac even when the location does not say India", () => {
+    const terms = deriveSearchTerms(profile({ location: "Pune" }), search({ country: "IN" }));
+    expect(terms.regions).toEqual(expect.arrayContaining(["asia", "apac"]));
+  });
+
   test("India location adds asia and apac regions", () => {
     const terms = deriveSearchTerms(profile({ location: "Pune, India" }), search());
     expect(terms.locations).toEqual(["Pune", "India"]);

@@ -66,8 +66,14 @@ function tooOld(postedAt: string | null, maxAgeDays: number, now: Date): boolean
   return now.getTime() - posted > maxAgeDays * DAY_MS;
 }
 
+/** "Remote", "Fully Remote" or "100% remote" name no place, so they are treated like an empty location. */
+function saysOnlyRemote(location: string): boolean {
+  return location.toLowerCase().replace(/\b(fully|full|100%?|remote|anywhere|work from home|wfh)\b|%/g, "").replace(/[^a-z0-9]/g, "") === "";
+}
+
 function locationFits(listing: Listing, terms: SearchTerms): boolean {
-  const location = (listing.location ?? "").trim();
+  const raw = (listing.location ?? "").trim();
+  const location = saysOnlyRemote(raw) ? "" : raw;
   const remoteFits = location === "" || namesAny(location, terms.regions);
   const onsiteFits = !terms.remoteOnly && location !== "" && namesAny(location, terms.locations);
   if (listing.remote === true) return remoteFits;
@@ -81,11 +87,8 @@ export function prefilter(listing: Listing, terms: SearchTerms, now: Date): Pref
   if (isLinkedInUrl(listing.url)) return { pass: false, reason: "linkedin" };
   if (tooOld(listing.postedAt, terms.maxAgeDays, now)) return { pass: false, reason: "too_old" };
 
-  const title = listing.title.toLowerCase();
-  const excluded = terms.excludeKeywords.some((keyword) => {
-    const needle = keyword.trim().toLowerCase();
-    return needle !== "" && title.includes(needle);
-  });
+  // Whole words only, so "intern" does not drop "Internal Tools".
+  const excluded = terms.excludeKeywords.some((keyword) => keyword.trim() !== "" && namesAny(listing.title, [keyword.replace(/,/g, " ")]));
   if (excluded) return { pass: false, reason: "excluded_keyword" };
 
   const titleTokens = new Set(significantTokens(listing.title));

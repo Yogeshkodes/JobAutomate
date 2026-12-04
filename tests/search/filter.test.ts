@@ -92,6 +92,19 @@ describe("prefilter location", () => {
     expect(prefilter(listing({ location: null }), terms(), NOW)).toEqual(pass);
   });
 
+  test("a location that only says remote states no restriction", () => {
+    for (const location of ["Remote", "Fully Remote", "100% remote", "Remote / Anywhere"]) {
+      expect(prefilter(listing({ location, remote: true }), terms(), NOW)).toEqual(pass);
+    }
+    expect(prefilter(listing({ location: "Remote (US only)", remote: true }), terms(), NOW)).toEqual({ pass: false, reason: "location" });
+  });
+
+  test("an excluded keyword only matches whole words", () => {
+    const t = terms({ excludeKeywords: ["intern"] });
+    expect(prefilter(listing({ title: "Frontend Developer, Internal Tools" }), t, NOW)).toEqual(pass);
+    expect(prefilter(listing({ title: "Frontend Developer Intern" }), t, NOW)).toEqual({ pass: false, reason: "excluded_keyword" });
+  });
+
   test("a remote listing naming a region passes", () => {
     expect(prefilter(listing({ location: "Remote - India" }), terms(), NOW)).toEqual(pass);
   });

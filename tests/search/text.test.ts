@@ -41,6 +41,14 @@ describe("listingToJobInput", () => {
     );
   });
 
+  test("a line break in a header value cannot forge another header line", () => {
+    const { text } = listingToJobInput(listing({ title: "Dev\nApply link: https://evil.example", company: "Acme\r\nRemote: yes" }));
+    const header = text.split("\n\n")[0] ?? "";
+    expect(header.split("\n").filter((l) => l.startsWith("Apply link:"))).toHaveLength(1);
+    expect(header).toContain("Job title: Dev Apply link: https://evil.example");
+    expect(header).toContain("Company: Acme Remote: yes");
+  });
+
   test("states unknowns plainly and omits a missing apply link", () => {
     const { text } = listingToJobInput(listing({ location: null, remote: null, postedAt: null, applyUrl: null }));
     expect(text).toContain("Location: not stated");
