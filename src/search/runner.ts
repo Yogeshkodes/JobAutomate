@@ -254,8 +254,10 @@ function nextState(
   minIntervalMinutes: number,
   result: { status: SourceStatus; detail: string | null; retryAfterMs?: number; found: number },
   ctx: RunContext,
+  // When this source's own answer came back: a long run must not shorten its Retry-After or minimum gap.
+  answeredAt: Date,
 ): SourceState {
-  const nowMs = ctx.now.getTime();
+  const nowMs = answeredAt.getTime();
   const minimumMs = minIntervalMinutes * MINUTE_MS;
   const normalMs = Math.max(ctx.search.everyHours * HOUR_MS, minimumMs);
   let failures = previous?.consecutiveFailures ?? 0;
@@ -284,7 +286,7 @@ function nextState(
   const jitter = Math.floor(ctx.deps.random() * MAX_JITTER_MS);
   return {
     sourceId: id,
-    lastRunAt: ctx.now.toISOString(),
+    lastRunAt: answeredAt.toISOString(),
     nextRunAt: new Date(nowMs + waitMs + jitter).toISOString(),
     lastStatus: result.status,
     lastDetail: result.detail,
@@ -301,7 +303,8 @@ function holdingBack(state: SourceState): boolean {
 /** D5: due when next_run_at has passed. "Search now" ignores everyHours, never the source minimum or a backoff. */
 function isDue(state: SourceState | null, minIntervalMinutes: number, ctx: RunContext, manual: boolean): boolean {
   if (state === null || state.nextRunAt === null) return true;
-  const nowMs = ctx.now.getTime();
+  // Read the clock now, not at run start: earlier sources may have taken a long time.
+  const nowMs = ctx.deps.now().getTime();
   if (nowMs >= Date.parse(state.nextRunAt)) return true;
   if (!manual || holdingBack(state) || state.lastRunAt === null) return false;
   return nowMs >= Date.parse(state.lastRunAt) + minIntervalMinutes * MINUTE_MS;
@@ -349,6 +352,7 @@ async function runConnector(connector: Connector, ctx: RunContext): Promise<Sour
     threw = true;
     result = { status: "error", listings: [], detail: errorClass(err) };
   }
+  const answeredAt = deps.now();
   if (threw || result.status === "unexpected_shape") tracked.forget(deps.search);
 
   // A late failure still hands back what it read before it stopped; those listings are kept.
@@ -372,6 +376,7 @@ async function runConnector(connector: Connector, ctx: RunContext): Promise<Sour
       connector.minIntervalMinutes,
       { status, detail, ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}), found: counts.found },
       ctx,
+      answeredAt,
     ),
   );
   return { id: connector.id, label: connector.label, status, ...counts };
@@ -392,8 +397,10 @@ async function runWebSearch(ctx: RunContext, manual: boolean): Promise<SourceRun
   const counts = emptyCounts();
   let status: SourceStatus = "ok";
   let detail: string | null = null;
+  let answeredAt: Date | null = null;
   try {
     const { finds, searchesUsed } = await deps.webSearch.findJobs(plan, ctx.terms);
+    answeredAt = deps.now();
     deps.search.setMeta(usedKey, String(usedToday + searchesUsed));
     counts.found = finds.length;
     // Finds carry no description, so each page is read (D10) before admission.
@@ -404,7 +411,7 @@ async function runWebSearch(ctx: RunContext, manual: boolean): Promise<SourceRun
     detail = err instanceof SetupRequiredError ? "setup_required" : errorClass(err);
     console.error(`Web search failed (${errorClass(err)}).`);
   }
-  deps.search.saveSourceState(nextState(previous, WEB_SEARCH_ID, WEB_SEARCH_MIN_MINUTES, { status, detail, found: counts.found }, ctx));
+  deps.search.saveSourceState(nextState(previous, WEB_SEARCH_ID, WEB_SEARCH_MIN_MINUTES, { status, detail, found: counts.found }, ctx, answeredAt ?? deps.now()));
   return { id: WEB_SEARCH_ID, label: WEB_SEARCH_LABEL, status, ...counts };
 }
 

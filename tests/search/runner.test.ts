@@ -553,6 +553,27 @@ describe("schedule and backoff", () => {
     expect(s.lastRunAt).toBe(new Date(start).toISOString());
   });
 
+  test("a source's next run counts from when its own fetch returned, not from the start of the run", async () => {
+    const t = setup({
+      search: { everyHours: 3 },
+      connectors: [
+        connector("remoteok", () => {
+          advance(t, 2 * HOUR);
+          return ok([]);
+        }),
+        connector("remotive", () => {
+          advance(t, 30 * MIN);
+          return { status: "rate_limited", listings: [], retryAfterMs: HOUR };
+        }, 360),
+      ],
+    });
+    const start = t.state.clock.getTime();
+    await run(t);
+    expect(stateOf(t, "remoteok").lastRunAt).toBe(new Date(start + 2 * HOUR).toISOString());
+    expect(Date.parse(stateOf(t, "remoteok").nextRunAt ?? "")).toBe(start + 2 * HOUR + 3 * HOUR);
+    expect(Date.parse(stateOf(t, "remotive").nextRunAt ?? "")).toBe(start + 2 * HOUR + 30 * MIN + 6 * HOUR);
+  });
+
   test("jitter adds up to 10 minutes", async () => {
     const t = setup({ search: { everyHours: 3 }, connectors: [connector("remotive", ok([]), 360)] });
     t.deps.random = () => 0.5;
