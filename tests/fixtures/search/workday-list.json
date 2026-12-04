@@ -1,0 +1,20 @@
+{
+  "total": 3,
+  "jobPostings": [
+    {
+      "title": "Software Engineer II",
+      "externalPath": "/job/Pune/Software-Engineer-II_R-1001",
+      "locationsText": "Pune",
+      "postedOn": "Posted 3 Days Ago",
+      "bulletFields": ["R-1001"]
+    },
+    {
+      "title": "Data Analyst",
+      "externalPath": "/job/Remote/Data-Analyst_R-1002",
+      "locationsText": "2 Locations",
+      "postedOn": "Posted Today",
+      "bulletFields": ["R-1002"]
+    },
+    { "title": "No path here" }
+  ]
+}

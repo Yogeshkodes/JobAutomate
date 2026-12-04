@@ -1,0 +1,35 @@
+[
+  {
+    "id": "a1b2c3d4-0001",
+    "text": "Staff Data Engineer",
+    "hostedUrl": "https://jobs.lever.co/quillpoint/a1b2c3d4-0001",
+    "applyUrl": "https://jobs.lever.co/quillpoint/a1b2c3d4-0001/apply",
+    "categories": { "location": "Remote (Europe)", "commitment": "Full-time", "team": "Data" },
+    "workplaceType": "remote",
+    "createdAt": 1796342400000,
+    "descriptionPlain": "Own the Quillpoint data platform end to end.",
+    "lists": [
+      { "text": "What you will do", "content": "<li>Design pipelines</li><li>Review code</li>" }
+    ],
+    "additionalPlain": "Quillpoint is an equal opportunity employer."
+  },
+  {
+    "id": "a1b2c3d4-0002",
+    "text": "Frontend Engineer",
+    "hostedUrl": "https://jobs.lever.co/quillpoint/a1b2c3d4-0002",
+    "applyUrl": "https://www.linkedin.com/jobs/view/998877",
+    "categories": { "location": "Berlin" },
+    "workplaceType": "on-site",
+    "createdAt": 1796256000000,
+    "description": "<div>Build the Quillpoint web client.</div>"
+  },
+  {
+    "id": "a1b2c3d4-0003",
+    "text": "Support Engineer",
+    "hostedUrl": "https://jobs.lever.co/quillpoint/a1b2c3d4-0003",
+    "applyUrl": "https://jobs.lever.co/quillpoint/a1b2c3d4-0003/apply",
+    "categories": {},
+    "descriptionPlain": "Help Quillpoint customers."
+  },
+  { "unexpected": true }
+]
