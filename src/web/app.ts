@@ -15,6 +15,8 @@ import {
   answerQuestion,
   canMarkDone,
   canRetryFormOnce,
+  canRetryPortalOnce,
+  channelMemosOf,
   markFormDone,
   RetryError,
   pendingKindOf,
@@ -22,8 +24,10 @@ import {
   retryFormOnce,
   retryJob,
   retryKind,
+  retryPortalOnce,
   type PipelineDeps,
 } from "../pipeline/processJob.js";
+import { portalActive } from "../pipeline/portal.js";
 import { addResume, loadProfile, resumePath, saveProfile } from "../profile/store.js";
 import { getPairingCode, rotatePairingCode } from "../telegram/pairing.js";
 import { createTelegramState } from "../telegram/state.js";
@@ -31,7 +35,16 @@ import { INTAKE_PATH, mountIntakeApi } from "./api.js";
 import { createExtensionGuards } from "./extensionGuards.js";
 import { PORTAL_REPORT_PATH, mountPortalApi, type PortalApiDeps } from "./portalApi.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
-import { renderJob, renderJobs, renderLogins, renderReveal, renderSetup, type JobSummary } from "./views.js";
+import {
+  renderJob,
+  renderJobs,
+  renderLogins,
+  renderReveal,
+  renderSetup,
+  type JobSummary,
+  type PortalHandoff,
+  type PortalWait,
+} from "./views.js";
 
 export type AppDeps = PipelineDeps & {
   fetchFn: FetchFn;
@@ -247,10 +260,26 @@ export function createApp(deps: AppDeps): Hono {
     );
   }
 
+  /** What the extension is doing for the job right now, from its open portal task (none: nothing open). */
+  function portalWaitOf(job: JobRow): PortalWait | null {
+    const open = deps.portalTasks?.forJob(job.id).find((t) => t.status === "open");
+    if (open === undefined) return null;
+    if (open.step === "waiting_for_user") return "waiting_for_user";
+    return open.lastActionAt !== null ? "working" : "queued";
+  }
+
   function jobPage(c: Context, job: JobRow, opts: { error?: string; status?: 200 | 400 | 409 } = {}) {
     const triage = readTriage(job);
     const applications = deps.repo.applicationsFor(job.id);
     const practiceMode = deps.getSettings().practiceMode;
+    const retryPortalAllowed = canRetryPortalOnce(job, applications, false);
+    const retryPortalHeldBack = !retryPortalAllowed ? null : practiceMode ? "practice" : !portalActive(deps) ? "off" : null;
+    // The same rule "Mark as done" uses to pick the channel: the portal, when only the portal handed the job over.
+    const memos = channelMemosOf(job);
+    const portalHandoff: PortalHandoff | null =
+      job.state === "needs_user" && memos.portal?.state === "needs_user" && memos.form?.state !== "needs_user"
+        ? { reason: memos.portal.reason, url: memos.portal.url !== "" ? memos.portal.url : null }
+        : null;
     return c.html(
       renderJob({
         job,
@@ -263,6 +292,10 @@ export function createApp(deps: AppDeps): Hono {
         canRetryForm: canRetryFormOnce(job, applications, practiceMode),
         retryFormAfterPractice: practiceMode && canRetryFormOnce(job, applications, false),
         canMarkDone: canMarkDone(job, applications),
+        portalHandoff,
+        portalWait: portalWaitOf(job),
+        canRetryPortal: retryPortalAllowed && retryPortalHeldBack === null,
+        retryPortalHeldBack,
         ...(opts.error !== undefined ? { error: opts.error } : {}),
       }),
       opts.status ?? 200,
@@ -513,6 +546,29 @@ export function createApp(deps: AppDeps): Hono {
     } catch (err) {
       if (!(err instanceof RetryError)) throw err;
       return jobPage(c, job, { error: err.message, status: 400 });
+    }
+    return c.redirect(`/jobs/${job.id}`);
+  });
+
+  app.post("/jobs/:id/retry-portal", async (c) => {
+    const id = parseId(c.req.param("id"));
+    const job = id === null ? null : deps.repo.get(id);
+    if (!job) return c.text("Job not found.", 404);
+    if (deps.getSettings().practiceMode) {
+      return jobPage(c, job, { error: "Turn practice mode off in Setup first: Retry portal once is for a real application.", status: 400 });
+    }
+    if (!canRetryPortalOnce(job, deps.repo.applicationsFor(job.id), false)) {
+      return jobPage(c, job, {
+        error: "The portal application can't be retried: it did not end unconfirmed, or its one retry is used.",
+        status: 400,
+      });
+    }
+    try {
+      // Checked again inside the pipeline queue; it also refuses while portal applications are off.
+      await retryPortalOnce(job.id, deps);
+    } catch (err) {
+      if (!(err instanceof RetryError)) throw err;
+      return jobPage(c, deps.repo.get(job.id) ?? job, { error: err.message, status: 400 });
     }
     return c.redirect(`/jobs/${job.id}`);
   });

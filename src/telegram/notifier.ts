@@ -4,8 +4,8 @@ import path from "node:path";
 import { z } from "zod";
 import { TriageSchema, type Triage } from "../ai/types.js";
 import type { Secrets } from "../config/secrets.js";
-import { waitingSince, type JobRow } from "../db/jobs.js";
-import { pickApplyUrl } from "../pipeline/applyForm.js";
+import { waitingSince, type ApplicationRow, type JobRow } from "../db/jobs.js";
+import { UNCONFIRMED_SUBMIT, pickApplyUrl } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
   PipelineClosedError,
@@ -14,14 +14,18 @@ import {
   answerQuestion,
   canMarkDone,
   canRetryFormOnce,
+  canRetryPortalOnce,
   channelMemosOf,
   chooseResume,
   expireJob,
   markFormDone,
   pendingKindOf,
   retryFormOnce,
+  retryPortalOnce,
   type PipelineDeps,
+  type PortalMemo,
 } from "../pipeline/processJob.js";
+import { portalActive, unconfirmedPortalRows } from "../pipeline/portal.js";
 import type { Profile } from "../profile/schema.js";
 import { resumePath } from "../profile/store.js";
 import { formatSummary, type Notifier } from "./bot.js";
@@ -36,8 +40,12 @@ import type { MessageRef, TelegramState } from "./state.js";
  * - needs_user, or a failed job whose submit was unconfirmed: the hand-off (D5) with the apply
  *   link, the prepared answers, the resume file and the "Mark as done" / "Retry form once" buttons,
  *   which call the same pipeline functions as the web page.
+ * - A hand-off by the portal channel (Naukri) is the same message without a resume file, with the
+ *   Naukri page and the answers the tool filled in, and a "Retry portal once" button (retryPortalOnce)
+ *   next to "Mark as done" when a portal submit was unconfirmed.
  * - sent / practiced / dropped / failed / expired: a short outcome, only for jobs Telegram already
  *   knows: those with a remembered message (a question, a hand-off, or the bot's own intake summary).
+ *   A job with a portal result is always reported, since the extension works on it outside the chat.
  *
  * Each job gets one message per state it enters: the key of what was last sent is stored, so a
  * re-run that ends on the same question or the same hand-off sends nothing. Sending is best effort
@@ -62,6 +70,9 @@ const SHUTTING_DOWN = "The app is shutting down. Try again after it restarts.";
 const NOT_WAITING = "This job is not waiting for you.";
 const PRACTICE_RETRY = "Turn practice mode off in Setup first: Retry form once is for a real submit.";
 const NO_FORM_RETRY = "The form can't be retried: it did not end unconfirmed, or its one retry is used.";
+const PRACTICE_PORTAL_RETRY = "Turn practice mode off in Setup first: Retry portal once is for a real application.";
+const PORTAL_OFF_RETRY = "Turn portal applications on in Setup first: Retry portal once needs them.";
+const NO_PORTAL_RETRY = "The portal application can't be retried: it did not end unconfirmed, or its one retry is used.";
 
 // The form planner asks consent checkboxes as agreeQuestion(label) in forms/mapFields.ts.
 const CONSENT_PREFIX = "Do you agree to: ";
@@ -72,8 +83,8 @@ const MAX_LABEL_CHARS = 80;
 const MAX_VALUE_CHARS = 300;
 const PASSWORD_LABEL = /password/i;
 
-const CALLBACK_DATA = /^a:(\d{1,15}):(yes|no|done|retryform):([A-Za-z0-9_-]{1,32})$/;
-type Action = "yes" | "no" | "done" | "retryform";
+const CALLBACK_DATA = /^a:(\d{1,15}):(yes|no|done|retryform|retryportal):([A-Za-z0-9_-]{1,32})$/;
+type Action = "yes" | "no" | "done" | "retryform" | "retryportal";
 
 /** Why the tool handed a form over, in words; unknown codes are shown as they are. */
 const HANDOFF_WHY: Record<string, string> = {
@@ -97,6 +108,84 @@ const HANDOFF_WHY: Record<string, string> = {
   form_error: "The form failed with an error.",
 };
 
+/**
+ * Why the portal channel (Naukri) handed a job over or failed, in words. No passwords, no job text.
+ * A timeout or restart reads differently when the user was the one being waited for.
+ */
+const PORTAL_WHY: Record<string, string> = {
+  portal_login_required: "Naukri wants you to log in first. The tool never types or sends your Naukri login details.",
+  portal_unknown_page: "The Naukri page did not look like anything the tool knows, so it stopped without clicking.",
+  portal_fill_failed: "The tool could not fill in an answer on the Naukri page, so it stopped.",
+  portal_page_changed: "The Naukri page changed while the tool was working on it, so it stopped.",
+  portal_company_site: "Naukri sends applicants for this job to the company site, and the tool could not follow that link.",
+  portal_unconfirmed: "The tool pressed the final button on Naukri but did not see a confirmation. It may have gone through.",
+  portal_file_upload: "The Naukri page asks for a file upload, which the tool does not do.",
+  portal_too_many_steps: "The Naukri questions went past the tool's step limit, so it stopped.",
+  portal_off: "Portal applications are switched off in Setup, so nothing was queued for Naukri.",
+  portal_job_not_ready: "The extension reported on this job while it was not waiting for a portal application.",
+  portal_url_rejected: "The page address is not one the extension may open (only www.naukri.com pages are).",
+  portal_task_closed: "The portal task ended without finishing, usually because the browser extension was not running.",
+  portal_waiting_for_other_question: "Another question for this job has to be answered first.",
+  decision_error: "The tool hit an unexpected error on the Naukri page and stopped.",
+  unconfirmed_submit:
+    "Naukri gave no clear sign the application went through. It may have gone through: check Applied jobs on Naukri before sending again.",
+  fact_check_unresolved: "The generated answers could not be checked against your profile after several tries.",
+  duplicate: "This role was already applied to, so the tool did not apply again.",
+  daily_cap: "Today's portal cap is reached, so this waits for the next sweep.",
+};
+
+function portalWhy(code: string, state: string): string | undefined {
+  if (code === "portal_timeout") {
+    return state === "needs_user"
+      ? "The tool waited for you to finish on Naukri, but the time ran out. Finish the application in the Naukri tab JobAutomate opened."
+      : "The browser extension did not report back in time (it may be closed).";
+  }
+  if (code === "portal_interrupted") {
+    return state === "needs_user"
+      ? "The app was restarted while the Naukri tab was waiting for you. Finish the application in the Naukri tab JobAutomate opened if it is not done."
+      : "The app was restarted while the extension was working on this application, so the tool stopped.";
+  }
+  return PORTAL_WHY[code];
+}
+
+const PORTAL_OUTCOME_STATES: ReadonlySet<string> = new Set(["sent", "practiced", "failed"]);
+
+/** The memo of a portal result worth an outcome message even when the chat never heard of the job. */
+function portalResultOf(job: JobRow): PortalMemo | null {
+  const memo = channelMemosOf(job).portal;
+  return memo !== undefined && PORTAL_OUTCOME_STATES.has(memo.state) ? memo : null;
+}
+
+/**
+ * The portal memo when the portal is the channel that handed the job over, by the rule "Mark as
+ * done" uses to pick its channel: a needs_user job whose form is not the one waiting, or a failed
+ * job with a portal submit that may have gone out (unless the form's unconfirmed submit is the cause).
+ */
+function portalHandoffOf(job: JobRow, applications: ApplicationRow[]): PortalMemo | null {
+  const memos = channelMemosOf(job);
+  const portal = memos.portal;
+  if (portal === undefined) return null;
+  if (job.state === "needs_user") {
+    return portal.state === "needs_user" && memos.form?.state !== "needs_user" ? portal : null;
+  }
+  if (job.state !== "failed" || portal.state !== "failed" || unconfirmedPortalRows(applications).length === 0) return null;
+  return memos.form?.state === "failed" && memos.form.reason === UNCONFIRMED_SUBMIT ? null : portal;
+}
+
+/** The base outcome summary plus the Naukri result, placed above the job page line. */
+function outcomeText(job: JobRow): string {
+  const lines = formatSummary(job).split("\n");
+  const portal = channelMemosOf(job).portal;
+  if (portal === undefined) return lines.join("\n");
+  const code = portal.reason ?? "";
+  const extra = [`Naukri: ${clip(portal.state, 30)}${code ? ` (${clip(code, 120)})` : ""}`];
+  const why = code === "" ? undefined : portalWhy(code, portal.state);
+  if (portal.state === "failed" && why !== undefined) extra.push(`Why: ${why}`);
+  const pageLine = lines.findLastIndex((l) => l.startsWith("Job page:"));
+  lines.splice(pageLine === -1 ? lines.length : pageLine, 0, ...extra);
+  return lines.join("\n");
+}
+
 export type NotifierDeps = {
   /** The bot API client, or null while no bot token is set (the notifier then does nothing). */
   getClient(): TelegramClient | null;
@@ -119,7 +208,7 @@ export type TelegramNotifier = Notifier & {
 
 type Plan =
   | { kind: "question"; key: string }
-  | { kind: "handoff"; key: string; retryForm: boolean }
+  | { kind: "handoff"; key: string; retryForm: boolean; retryPortal: boolean }
   | { kind: "outcome"; key: string }
   | { kind: "expired"; key: string }
   | { kind: "none" };
@@ -240,8 +329,15 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     }
     const applications = repo.applicationsFor(job.id);
     if (job.state === "needs_user" || (job.state === "failed" && canMarkDone(job, applications))) {
-      const retryForm = canRetryFormOnce(job, applications, pipeline.getSettings().practiceMode);
-      return { kind: "handoff", key: `h:${job.state}:${job.reason ?? ""}:${retryForm ? 1 : 0}`, retryForm };
+      const practiceMode = pipeline.getSettings().practiceMode;
+      const retryForm = canRetryFormOnce(job, applications, practiceMode);
+      const retryPortal = canRetryPortalOnce(job, applications, practiceMode);
+      return {
+        kind: "handoff",
+        key: `h:${job.state}:${job.reason ?? ""}:${retryForm ? 1 : 0}${retryPortal ? ":p" : ""}`,
+        retryForm,
+        retryPortal,
+      };
     }
     if (job.state === "expired") return { kind: "expired", key: "x:expired" };
     if (job.state === "sent" || job.state === "practiced" || job.state === "dropped" || job.state === "failed") {
@@ -263,13 +359,16 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     }
   }
 
-  /** Labels and values of the latest form attempt that has any; password fields are left out. */
-  function preparedAnswers(jobId: number): { label: string; value: string }[] {
-    const form = repo
+  /**
+   * Labels and values of the latest attempt of `channel` that has any; password fields are left out.
+   * The form stops at its latest attempt; a portal retry that filled nothing must not hide earlier answers.
+   */
+  function preparedAnswers(jobId: number, channel: "form" | "portal" = "form"): { label: string; value: string }[] {
+    const attempts = repo
       .applicationsFor(jobId)
-      .filter((a) => a.channel === "form")
+      .filter((a) => a.channel === channel)
       .sort((a, b) => b.id - a.id);
-    for (const app of form) {
+    for (const app of attempts) {
       let payload: unknown;
       try {
         payload = JSON.parse(app.payloadJson);
@@ -278,9 +377,60 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
       }
       const parsed = FillsPayloadSchema.safeParse(payload);
       if (!parsed.success) continue;
+      if (channel === "portal" && parsed.data.fills.length === 0) continue;
       return parsed.data.fills.filter((f) => !PASSWORD_LABEL.test(f.label));
     }
     return [];
+  }
+
+  /** The portal page of a hand-off: the memo keeps it; older rows fall back to the application's own url. */
+  function portalPageOf(job: JobRow, memo: PortalMemo): string | null {
+    if (memo.url !== "") return memo.url;
+    for (const app of repo.applicationsFor(job.id).filter((a) => a.channel === "portal").reverse()) {
+      try {
+        const url = (JSON.parse(app.payloadJson) as { url?: unknown }).url;
+        if (typeof url === "string" && url !== "") return url;
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  function portalHandoffText(
+    job: JobRow,
+    triage: Triage | null,
+    memo: PortalMemo,
+    flags: { retryForm: boolean; retryPortal: boolean; reminder: boolean },
+  ): string {
+    const code = memo.reason ?? "";
+    const why =
+      (code === "" ? undefined : portalWhy(code, job.state)) ??
+      (code ? `The tool stopped on the Naukri page (${clip(code, 120)}).` : "The tool needs you to finish this one on Naukri.");
+    const lines = [
+      ...(flags.reminder ? [REMINDER_PREFIX, ""] : []),
+      `Over to you: ${jobTitle(job, triage)}`,
+      `Why: ${why}`,
+      `Naukri page: ${portalPageOf(job, memo) ?? "no page link was kept"}`,
+      `Job page: /jobs/${job.id}`,
+      "",
+    ];
+    const answers = preparedAnswers(job.id, "portal");
+    if (answers.length === 0) {
+      lines.push("No prepared answers yet.");
+    } else {
+      lines.push("Prepared answers:");
+      for (const a of answers.slice(0, MAX_ANSWER_LINES)) {
+        lines.push(`- ${clip(a.label, MAX_LABEL_CHARS)}: ${clip(a.value, MAX_VALUE_CHARS)}`);
+      }
+      if (answers.length > MAX_ANSWER_LINES) lines.push(`(${answers.length - MAX_ANSWER_LINES} more on the job page)`);
+    }
+    lines.push("", "After you finish on Naukri, tap Mark as done.");
+    if (flags.retryPortal) {
+      lines.push("Retry portal once queues the application one more time. Use it only if Applied jobs on Naukri does not list it.");
+    }
+    if (flags.retryForm) lines.push("Retry form once submits the form one more time. Use it only if the first submit did not go through.");
+    return lines.join("\n");
   }
 
   function handoffText(
@@ -288,6 +438,7 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     triage: Triage | null,
     resume: { label: string; file: "attached" | "missing" | "sent_before" } | null,
     retryForm: boolean,
+    retryPortal: boolean,
     reminder: boolean,
   ): string {
     const reason = channelMemosOf(job).form?.reason ?? job.reason ?? "";
@@ -320,6 +471,9 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     else lines.push(`Resume: ${clip(resume.label, 100)} (the file could not be attached; it is on the setup page).`);
     lines.push("After you apply, tap Mark as done.");
     if (retryForm) lines.push("Retry form once submits the form one more time. Use it only if the first submit did not go through.");
+    if (retryPortal) {
+      lines.push("Retry portal once queues the Naukri application one more time. Use it only if Applied jobs on Naukri does not list it.");
+    }
     return lines.join("\n");
   }
 
@@ -349,10 +503,23 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
   async function sendHandoff(
     { client, chatId }: Target,
     job: JobRow,
-    retryForm: boolean,
+    flags: { retryForm: boolean; retryPortal: boolean },
     reminder = false,
   ): Promise<void> {
+    const { retryForm, retryPortal } = flags;
     const triage = readTriage(job);
+    const portal = portalHandoffOf(job, repo.applicationsFor(job.id));
+    if (portal !== null) {
+      // Nothing to attach: the application is on Naukri, with the resume the user keeps there.
+      const nonce = newNonce();
+      const buttons: Button[][] = [[{ text: "Mark as done", data: callbackData(job.id, "done", nonce) }]];
+      if (retryPortal) buttons.push([{ text: "Retry portal once", data: callbackData(job.id, "retryportal", nonce) }]);
+      if (retryForm) buttons.push([{ text: "Retry form once", data: callbackData(job.id, "retryform", nonce) }]);
+      const text = portalHandoffText(job, triage, portal, { retryForm, retryPortal, reminder });
+      const sent = await client.sendMessage(chatId, text, { buttons });
+      state.rememberMessage(sent.messageId, { jobId: job.id, kind: "handoff", nonce });
+      return;
+    }
     const profile = pipeline.getProfile();
     const resume = triage ? chooseResume(profile, triage) : (profile.resumes[0] ?? null);
     const file = resume ? resumeFile(resume) : null;
@@ -364,10 +531,11 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     const nonce = newNonce();
     const buttons: Button[][] = [[{ text: "Mark as done", data: callbackData(job.id, "done", nonce) }]];
     if (retryForm) buttons.push([{ text: "Retry form once", data: callbackData(job.id, "retryform", nonce) }]);
+    if (retryPortal) buttons.push([{ text: "Retry portal once", data: callbackData(job.id, "retryportal", nonce) }]);
     const resumeInfo = resume
       ? { label: resume.label, file: file === null ? ("missing" as const) : reminder ? ("sent_before" as const) : ("attached" as const) }
       : null;
-    const text = handoffText(job, triage, resumeInfo, retryForm, reminder);
+    const text = handoffText(job, triage, resumeInfo, retryForm, retryPortal, reminder);
     const sent = await client.sendMessage(chatId, text, { buttons });
     state.rememberMessage(sent.messageId, { jobId: job.id, kind: "handoff", nonce });
   }
@@ -390,12 +558,13 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
       state.removePendingDelivery(job.id);
       // Only jobs the chat has heard about: a question, a hand-off, or the bot's own intake summary
       // (which the bot records for every job that came from Telegram) gives the job a message.
-      if (!state.jobHasMessages(job.id)) {
+      // A portal job is the exception: the extension works on it outside the chat, so its result is always reported.
+      if (!state.jobHasMessages(job.id) && !(plan.kind === "outcome" && portalResultOf(job) !== null)) {
         if (previous !== undefined) state.setNotified(job.id, null);
         return;
       }
       try {
-        const text = plan.kind === "expired" ? expiredText(job, readTriage(job)) : formatSummary(job);
+        const text = plan.kind === "expired" ? expiredText(job, readTriage(job)) : outcomeText(job);
         const sent = await to.client.sendMessage(to.chatId, text);
         state.rememberMessage(sent.messageId, { jobId: job.id, kind: "summary" });
       } catch (err) {
@@ -408,7 +577,7 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
 
     try {
       if (plan.kind === "question") await sendQuestion(to, job);
-      else await sendHandoff(to, job, plan.retryForm);
+      else await sendHandoff(to, job, plan);
     } catch (err) {
       logFailure(`The Telegram ${plan.kind} for job ${job.id} was not sent; queued for the next sweep`, err);
       state.addPendingDelivery(job.id);
@@ -472,7 +641,7 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     const plan = planFor(job);
     try {
       if (plan.kind === "question") await sendQuestion(to, job, true);
-      else if (plan.kind === "handoff") await sendHandoff(to, job, plan.retryForm, true);
+      else if (plan.kind === "handoff") await sendHandoff(to, job, plan, true);
       else return;
     } catch (err) {
       logFailure(`The Telegram reminder for job ${job.id} was not sent; it will be retried on the next sweep`, err);
@@ -688,6 +857,25 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
         }
         await close("Retrying the form once");
         await runStep(to, job.id, ref, () => retryFormOnce(job.id, pipeline));
+        return;
+      }
+      case "retryportal": {
+        if (pipeline.getSettings().practiceMode) {
+          // The button stays: it works once practice mode is off.
+          await answer(PRACTICE_PORTAL_RETRY);
+          return;
+        }
+        if (!portalActive(pipeline)) {
+          // The button stays: it works once portal applications are on again.
+          await answer(PORTAL_OFF_RETRY);
+          return;
+        }
+        if (!canRetryPortalOnce(job, repo.applicationsFor(job.id), false)) {
+          await close(NO_PORTAL_RETRY);
+          return;
+        }
+        await close("Retrying the portal application once");
+        await runStep(to, job.id, ref, () => retryPortalOnce(job.id, pipeline));
         return;
       }
     }

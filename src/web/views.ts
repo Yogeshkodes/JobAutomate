@@ -393,6 +393,7 @@ ${error}</fieldset>`;
 function renderApplication(a: ApplicationRow): string {
   const p = parsePayload(a.payloadJson);
   if (a.channel === "form") return renderFormApplication(a, p);
+  if (a.channel === "portal") return renderPortalApplication(a, p);
   const resume = [textField(p, "resumeLabel"), textField(p, "resumeFileName")].filter((s) => s !== "").join(" / ");
   return `<fieldset><legend>${e(a.channel)} - ${e(a.status)} - ${e(a.createdAt)}</legend>
 <p><strong>To:</strong> ${e(a.target)}<br>
@@ -439,19 +440,89 @@ const FORM_REASON_HELP: Record<string, string> = {
   form_error: "The form could not be filled in. Nothing was sent. Check the screenshot, then apply yourself or press Retry.",
 };
 
-function reasonHelp(reason: string | null): string {
+/** Where the job's portal task stands, for the note on the job page. */
+export type PortalWait = "queued" | "working" | "waiting_for_user";
+
+/** The portal handed the job over: its reason code and the portal page. */
+export type PortalHandoff = { reason: string | null; url: string | null };
+
+// Plain-language meaning of the reason codes the portal channel leaves on a job (Naukri). Nothing
+// here mentions a form screenshot: the portal channel keeps none.
+const PORTAL_REASON_HELP: Record<string, string> = {
+  portal_queued:
+    "The application is queued for the browser extension. Keep the browser open with the JobAutomate extension turned on.",
+  portal_login_required:
+    "Naukri wants you to log in first. Log in to Naukri in the browser that has the JobAutomate extension, then press Retry. The tool never types, sends or stores your Naukri password.",
+  portal_unknown_page:
+    "The Naukri page did not look like anything the tool knows, so it stopped without clicking. Open the Naukri tab and apply yourself, then press Mark as done.",
+  portal_fill_failed:
+    "The tool could not fill in an answer on the Naukri page, so it stopped. Open the Naukri tab and finish the application yourself, then press Mark as done.",
+  portal_page_changed:
+    "The Naukri page changed while the tool was working on it, so it stopped and clicked nothing more. Open the Naukri tab and finish the application yourself.",
+  portal_company_site:
+    "Naukri sends applicants for this job to the company site, and the tool could not follow that link. Open the Naukri page, press Apply on company site and apply there yourself. Any apply links the tool found are listed under Triage below.",
+  portal_unconfirmed:
+    "The tool pressed the final button on Naukri but did not see Naukri confirm the application. It may have gone through. Open Naukri, check Applied jobs, and press Mark as done if it is listed.",
+  portal_file_upload:
+    "The Naukri page asks for a file upload (such as a resume), which the tool does not do. Open the Naukri tab and finish the application yourself.",
+  portal_too_many_steps:
+    "The Naukri questions kept going past the tool's step limit, so it stopped. Open the Naukri tab and finish the application yourself.",
+  portal_off:
+    "Portal applications are switched off in Setup, so nothing was queued for Naukri. Switch Portal apply mode on in Setup, or apply on Naukri yourself.",
+  portal_job_not_ready:
+    "The extension reported on this job while it was not waiting for a portal application, so the tool stopped. Apply on Naukri yourself, or press Retry if it is offered.",
+  portal_url_rejected:
+    "The page address is not one the extension may open (only pages on www.naukri.com are allowed), so nothing was opened. Apply on Naukri yourself.",
+  portal_task_closed:
+    "The portal task ended without finishing, usually because the browser extension was not running. Keep the browser open with the extension on, then press Retry.",
+  portal_waiting_for_other_question:
+    "Another question for this job has to be answered first. The Naukri application starts again after you answer it.",
+  decision_error:
+    "The tool hit an unexpected error while deciding what to do on the Naukri page, so it stopped. Apply on Naukri yourself, or press Retry if it is offered.",
+  unconfirmed_submit:
+    "Naukri gave no clear sign that the application went through, so it may already have been sent. Open Naukri and check Applied jobs before doing anything else, then press Mark as done or Retry portal once.",
+  fact_check_unresolved:
+    "The generated answers could not be checked against your profile after several tries, so the tool stopped. Check your profile in Setup, or apply on Naukri yourself.",
+  duplicate: "This role was already applied to (by this tool or by you), so the tool did not apply to it again.",
+  daily_cap: "Today's portal cap is reached, so this application waits for tomorrow's sweep or a Retry.",
+};
+
+/** The portal line for a code. A timeout or restart reads differently when the user was the one being waited for. */
+function portalHelp(code: string, state: string): string | undefined {
+  if (code === "portal_timeout") {
+    return state === "needs_user"
+      ? "The tool waited for you to finish on Naukri, but the time ran out. Finish the application in the Naukri tab JobAutomate opened, then press Mark as done below."
+      : "The browser extension did not report back in time (it may be closed). Keep the browser open with the extension on, then press Retry.";
+  }
+  if (code === "portal_interrupted") {
+    return state === "needs_user"
+      ? "The app was restarted while the Naukri tab was waiting for you. Finish the application in the Naukri tab JobAutomate opened if it is not done, then press Mark as done below."
+      : "The app was restarted while the extension was working on this application, so the tool stopped. Press Retry to queue it again, or apply on Naukri yourself.";
+  }
+  return PORTAL_REASON_HELP[code];
+}
+
+const PORTAL_FALLBACK_HELP = "The tool stopped on the Naukri page and needs you to finish the application there.";
+
+function reasonHelp(reason: string | null, state = ""): string {
   if (!reason) return "";
-  const codes = reason.split(";").map((part) => part.trim().replace(/^(?:email|form):\s*/, ""));
-  return codes
-    .map((code) => FORM_REASON_HELP[code])
+  return reason
+    .split(";")
+    .map((part) => {
+      const match = /^(?:(email|form|portal):\s*)?(.*)$/.exec(part.trim());
+      const code = match?.[2] ?? "";
+      return match?.[1] === "portal" ? portalHelp(code, state) : FORM_REASON_HELP[code];
+    })
     .filter((text): text is string => text !== undefined)
     .map((text) => `<p>${e(text)}</p>`)
     .join("");
 }
 
-/** The answers the tool prepared, from the newest form application, as copyable lines. */
-function preparedAnswers(applications: ApplicationRow[]): string {
-  const latest = applications.filter((a) => a.channel === "form").at(-1);
+/** The answers the tool prepared, from the newest application of `channel` that has any, as copyable lines. */
+function preparedAnswers(applications: ApplicationRow[], channel: "form" | "portal" = "form"): string {
+  const rows = applications.filter((a) => a.channel === channel);
+  // The form shows its latest attempt; a portal retry that filled nothing must not hide earlier answers.
+  const latest = channel === "form" ? rows.at(-1) : rows.reverse().find((a) => readFills(parsePayload(a.payloadJson)).length > 0);
   if (!latest) return "";
   return readFills(parsePayload(latest.payloadJson))
     .filter((f) => !SECRET_LABEL.test(f.label))
@@ -459,14 +530,113 @@ function preparedAnswers(applications: ApplicationRow[]): string {
     .join("\n");
 }
 
-function renderHandoff(id: number, view: { job: JobRow; applications: ApplicationRow[]; applyLink: string | null }): string {
+function renderHandoff(
+  id: number,
+  view: { job: JobRow; applications: ApplicationRow[]; applyLink: string | null; portalHandoff: PortalHandoff | null },
+): string {
+  const portal = view.portalHandoff;
+  if (portal !== null) {
+    const code = (portal.reason ?? "").replace(/^portal:\s*/, "");
+    const help = (code !== "" ? portalHelp(code, "needs_user") : undefined) ?? PORTAL_FALLBACK_HELP;
+    const answers = preparedAnswers(view.applications, "portal");
+    // After a company-site hand-off the job's own apply links are where to go.
+    const companyLink = code === "portal_company_site" && view.applyLink ? `<p>Company apply link: ${blankLink(view.applyLink)}</p>` : "";
+    return `<div class="warn"><strong>This application needs you.</strong>
+<p>${e(help)}</p>
+${portal.url ? `<p>Naukri page: ${blankLink(portal.url)}</p>` : ""}
+${companyLink}
+${answers ? `<p>Answers the tool prepared (select and copy them if you need them):</p><pre class="answers">${e(answers)}</pre>` : ""}
+<form method="post" action="/jobs/${id}/done"><button type="submit">Mark as done</button></form>
+<p class="hint">Press this after you finished the application yourself on Naukri. It is saved as sent and the job will not be tried again.</p></div>`;
+  }
   const answers = preparedAnswers(view.applications);
   return `<div class="warn"><strong>This application needs you.</strong>
-${reasonHelp(view.job.reason)}
+${reasonHelp(view.job.reason, view.job.state)}
 ${view.applyLink ? `<p>Application page: ${blankLink(view.applyLink)}</p>` : ""}
 ${answers ? `<p>Prepared answers (select and copy them into the form):</p><pre class="answers">${e(answers)}</pre>` : ""}
 <form method="post" action="/jobs/${id}/done"><button type="submit">Mark as done</button></form>
 <p class="hint">Press this after you sent the application yourself. It is saved as sent and the job will not be tried again.</p></div>`;
+}
+
+const PORTAL_WAIT_NOTE: Record<PortalWait, string> = {
+  queued:
+    `<div class="notice"><strong>Waiting for the browser extension.</strong>` +
+    `<p>This application is queued for Naukri. The browser with the JobAutomate extension must be open to pick it up. Nothing happens until then.</p></div>`,
+  working:
+    `<div class="notice"><strong>Working on Naukri.</strong>` +
+    `<p>The extension is working on this application in a Naukri tab. Leave that tab alone until it finishes.</p></div>`,
+  waiting_for_user:
+    `<div class="warn"><strong>Your turn on Naukri.</strong>` +
+    `<p>Finish the application in the Naukri tab JobAutomate opened. The tool filled in what it could and stopped before the final click. It notices when Naukri confirms the application, and waits up to 30 minutes.</p></div>`,
+};
+
+type PortalQuestion = { label: string; kind: string; required: boolean; options: string[] };
+
+function readQuestions(payload: Record<string, unknown>): PortalQuestion[] {
+  const raw = payload["questions"];
+  if (!Array.isArray(raw)) return [];
+  const questions: PortalQuestion[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const { label, kind, required, options } = item as Record<string, unknown>;
+    if (typeof label !== "string") continue;
+    questions.push({
+      label,
+      kind: typeof kind === "string" ? kind : "",
+      required: required === true,
+      options: Array.isArray(options) ? options.filter((o): o is string => typeof o === "string") : [],
+    });
+  }
+  return questions;
+}
+
+function renderPortalApplication(a: ApplicationRow, p: Record<string, unknown>): string {
+  const legend = `${e(a.channel)} - ${e(a.status)} - ${e(a.createdAt)}`;
+  const error = a.error ? `<p class="error"><strong>Error:</strong> ${e(a.error)}</p>` : "";
+  if (p["markedByUser"] === true) {
+    return `<fieldset><legend>${legend}</legend>
+<p>You marked this application as done yourself.<br><strong>Page:</strong> ${blankLink(a.target)}</p>${error}</fieldset>`;
+  }
+  const mode = textField(p, "mode");
+  const outcome = textField(p, "outcome");
+  const detail = textField(p, "detail");
+  const notes: string[] = [];
+  if (mode === "practice") {
+    notes.push("Practice mode: the tool only read the page. It did not click Apply, answer anything or submit.");
+  }
+  if (p["alreadyApplied"] === true) {
+    notes.push("Naukri already showed this job as applied, so the tool did not apply again. It is recorded as sent.");
+  }
+  if (p["byUser"] === true) {
+    notes.push("You finished this application yourself in the Naukri tab, and the tool saw Naukri confirm it.");
+  }
+  const questions = readQuestions(p);
+  const fills = readFills(p);
+  const questionRows = questions
+    .map(
+      (q) =>
+        `<tr><td>${e(q.label)}</td><td>${e(q.kind)}</td><td>${q.required ? "yes" : "no"}</td><td>${e(q.options.join(", "))}</td></tr>`,
+    )
+    .join("");
+  const fillRows = fills
+    .map((f) => `<tr><td>${e(f.label)}</td><td>${SECRET_LABEL.test(f.label) ? "(hidden)" : e(f.value)}</td></tr>`)
+    .join("");
+  const sections: string[] = [];
+  if (questionRows) {
+    sections.push(`<p>Questions the page asked:</p><table><tr><th>Question</th><th>Type</th><th>Required</th><th>Options</th></tr>${questionRows}</table>`);
+  } else if (mode === "practice") {
+    sections.push("<p>No questions were read from the page.</p>");
+  }
+  if (fillRows) {
+    sections.push(`<p>Answers given:</p><table><tr><th>Question</th><th>Answer</th></tr>${fillRows}</table>`);
+  }
+  return `<fieldset><legend>${legend}</legend>
+<p><strong>Page:</strong> ${blankLink(textField(p, "url") || a.target)}<br>
+<strong>Mode:</strong> ${e(mode)}<br>
+<strong>Outcome:</strong> ${e(outcome)}${detail ? ` - ${e(detail)}` : ""}</p>
+${notes.map((n) => `<p>${e(n)}</p>`).join("")}
+${sections.join("\n")}
+${error}</fieldset>`;
 }
 
 export function renderJob(view: {
@@ -486,6 +656,14 @@ export function renderJob(view: {
   retryFormAfterPractice?: boolean;
   /** True when the user may record the application as done by hand. */
   canMarkDone: boolean;
+  /** Set when the portal channel handed the job over (a needs_user job whose form is not the one waiting). */
+  portalHandoff?: PortalHandoff | null;
+  /** The job's open portal task, if any: shown as a note about what the extension is doing. */
+  portalWait?: PortalWait | null;
+  /** True while the one manual retry of an unconfirmed portal submit is still unused and allowed now. */
+  canRetryPortal?: boolean;
+  /** Why an otherwise available "Retry portal once" is held back: practice mode, or portal apply switched off. */
+  retryPortalHeldBack?: "practice" | "off" | null;
   error?: string;
 }): string {
   const { job, triage } = view;
@@ -517,7 +695,7 @@ export function renderJob(view: {
 <p><button type="submit">Save answer and continue</button></p></form></div>`;
   } else {
     const parts: string[] = [];
-    if (job.state === "needs_user") parts.push(renderHandoff(id, view));
+    if (job.state === "needs_user") parts.push(renderHandoff(id, { ...view, portalHandoff: view.portalHandoff ?? null }));
     if (view.retryAction !== null) {
       const label = view.retryAction === "send_for_real" ? "Send for real" : "Retry";
       parts.push(`<form method="post" action="/jobs/${id}/retry"><button type="submit">${label}</button></form>`);
@@ -532,11 +710,22 @@ export function renderJob(view: {
     if (view.retryFormAfterPractice) {
       parts.push(`<p class="hint">Retry form once becomes available when you turn practice mode off in <a href="/setup">Setup</a>. Practice runs never use it up.</p>`);
     }
+    if (view.canRetryPortal) {
+      parts.push(`<form method="post" action="/jobs/${id}/retry-portal"><button type="submit">Retry portal once</button></form>
+<p class="hint">The first try may have gone through. Open Naukri and check Applied jobs before you retry. This button works once.</p>`);
+    }
+    if (view.retryPortalHeldBack === "practice") {
+      parts.push(`<p class="hint">Retry portal once becomes available when you turn practice mode off in <a href="/setup">Setup</a>. Practice runs never use it up.</p>`);
+    }
+    if (view.retryPortalHeldBack === "off") {
+      parts.push(`<p class="hint">Retry portal once is unavailable while portal applications are switched off in Setup. Turn them on in <a href="/setup">Setup</a> first.</p>`);
+    }
     action = parts.join("\n");
   }
+  const portalNote = view.portalWait ? PORTAL_WAIT_NOTE[view.portalWait] : "";
   const unconfirmedNote =
     job.state === "failed"
-      ? reasonHelp(job.reason)
+      ? reasonHelp(job.reason, job.state)
       : job.state === "expired"
         ? `<div class="warn"><strong>This job expired.</strong>
 <p>Nobody answered for 7 days, so the tool stopped waiting. Nothing more will happen on its own. If you still want to apply, paste the post again on the <a href="/jobs">Jobs page</a>.</p></div>`
@@ -552,7 +741,7 @@ export function renderJob(view: {
     `<h1>Job ${id}</h1>${error}
 <p>State: <span class="state">${e(job.state)}</span>${job.reason ? ` - ${e(job.reason)}` : ""}<br>
 Created: ${e(job.createdAt)}${job.sourceUrl ? `<br>Source: ${safeLink(job.sourceUrl)}` : ""}</p>
-${unconfirmedNote}${action}${t}
+${portalNote}${unconfirmedNote}${action}${t}
 <h2>Applications</h2>${apps}
 <h2>Source text</h2><pre>${e(job.sourceText)}</pre>`,
   );
