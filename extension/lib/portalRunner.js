@@ -459,7 +459,13 @@ export function createPortalRunner(deps) {
     if (!isObject(active)) return;
     const leftover = /** @type {Record<string, unknown>} */ (active)["tabId"];
     try {
-      if (typeof leftover === "number") await tabs.remove(leftover);
+      // Tab ids are only unique within one browser session, and this record can outlive a browser
+      // restart. Only close the tab if it is still on the portal; never a user's unrelated tab.
+      if (typeof leftover === "number") {
+        const tab = await tabs.get(leftover);
+        const tabOrigin = httpsOrigin(tab?.url);
+        if (tabOrigin !== null && isAllowedOrigin(tabOrigin)) await tabs.remove(leftover);
+      }
     } catch {
       // Already closed.
     }

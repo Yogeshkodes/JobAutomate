@@ -546,6 +546,14 @@ describe("runner: errors stop the task", () => {
     expect(t.storage.data[ACTIVE_TASK_KEY]).toBeNull();
   });
 
+  it("never closes a leftover tab id that now belongs to an unrelated tab (ids reset after a browser restart)", async () => {
+    const t = setup({ actions: [], next: null, tabUrl: "https://mail.example.com/inbox" });
+    t.storage.data[ACTIVE_TASK_KEY] = { taskId: 3, tabId: 99 };
+    await t.runner.poll();
+    expect(t.removed).toEqual([]);
+    expect(t.storage.data[ACTIVE_TASK_KEY]).toBeNull();
+  });
+
   it("calls keepAlive while a task runs", async () => {
     const keepAlive = vi.fn();
     const t = setup(
