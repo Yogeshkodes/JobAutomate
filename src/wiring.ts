@@ -248,11 +248,10 @@ export function createTelegramRuntime(deps: TelegramRuntimeDeps): TelegramRuntim
   }
 
   function startBot(botToken: string): void {
-    token = botToken;
-    client = makeClient(botToken);
+    const botClient = makeClient(botToken);
     const abort = new AbortController();
     const bot = makeBot({
-      client,
+      client: botClient,
       state,
       getSecrets: deps.getSecrets,
       saveChatId(id) {
@@ -264,18 +263,37 @@ export function createTelegramRuntime(deps: TelegramRuntimeDeps): TelegramRuntim
       fetchFn: deps.fetchFn,
       notifier,
     });
+    // Set only after both factories succeeded: if one throws, nothing is half-started and a later
+    // save with the same token can try again.
+    client = botClient;
+    token = botToken;
     const done = bot.run(abort.signal).catch((err: unknown) => {
       console.error(`The Telegram bot loop stopped unexpectedly (${errorClass(err)}).`);
     });
     loop = { abort, done };
   }
 
+  // Two loops must never poll at once (they would fight over updates and could process one post
+  // twice), so a restart waits for the previous loop to finish, including an update it is still
+  // handling. Quick successive token changes collapse to the last one.
+  let desired: string | undefined;
+  let transition: Promise<void> = Promise.resolve();
   function sync(secrets: Secrets | null): void {
     if (stopped) return;
     const wanted = secrets?.telegramBotToken;
-    if (wanted === token) return;
-    void stopBot();
-    if (wanted !== undefined) startBot(wanted);
+    if (wanted === desired) return;
+    desired = wanted;
+    transition = transition.then(async () => {
+      // Superseded by a later change (A to B to C runs only the C step), or already running that token.
+      if (desired !== wanted) return;
+      if (wanted === token && loop !== null) return;
+      try {
+        await stopBot();
+        if (!stopped && desired === wanted && wanted !== undefined) startBot(wanted);
+      } catch (err) {
+        console.error(`The Telegram bot could not be restarted (${errorClass(err)}).`);
+      }
+    });
   }
 
   function track(work: Promise<void>): void {
@@ -314,8 +332,9 @@ export function createTelegramRuntime(deps: TelegramRuntimeDeps): TelegramRuntim
       stopped = true;
       if (timer !== null) clearInterval(timer);
       timer = null;
-      const ended = stopBot();
-      await ended;
+      // A pending restart sees `stopped` and does not start a new loop; then stop the current one.
+      await transition;
+      await stopBot();
       while (inflight.size > 0) await Promise.allSettled([...inflight]);
     },
   };

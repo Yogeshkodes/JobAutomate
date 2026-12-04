@@ -87,7 +87,10 @@ export function createTelegramState(p: Paths): TelegramState {
 
     setOffset(offset) {
       if (!Number.isInteger(offset) || offset < 0) throw new Error("The Telegram offset must be a non-negative integer");
-      write({ ...read(), offset });
+      // Never lower the stored offset: a slow old loop must not roll back what a newer one saved.
+      const state = read();
+      if (offset <= (state.offset ?? 0)) return;
+      write({ ...state, offset });
     },
 
     rememberMessage(messageId, ref) {

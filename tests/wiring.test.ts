@@ -342,11 +342,22 @@ describe("createTelegramRuntime", () => {
     ...(chatId === undefined ? {} : { telegramChatId: chatId }),
   });
 
-  function setup(initial: Secrets | null) {
+  // Restarts run one step behind the call that asked for them, so tests let the queue drain first.
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+
+  type FakeBot = { deps: BotDeps; signal: AbortSignal | null; stopped: boolean; release: () => void };
+
+  /**
+   * `slowStop: true` makes every fake loop ignore the abort signal until the test calls its
+   * `release()`, like a real loop that is still handling an update. `active` counts loops that
+   * were started and have not ended; `maxActive` is the most that ever ran at once.
+   */
+  function setup(initial: Secrets | null, options: { slowStop?: boolean } = {}) {
     let current = initial;
     const saved: Secrets[] = [];
     const clients: Record<string, TelegramClient> = {};
-    const bots: Array<{ deps: BotDeps; signal: AbortSignal | null; stopped: boolean }> = [];
+    const bots: FakeBot[] = [];
+    const running = { active: 0, maxActive: 0 };
     const notifier = {
       onStateChange: vi.fn<TelegramNotifier["onStateChange"]>(async () => undefined),
       sweep: vi.fn<TelegramNotifier["sweep"]>(async () => undefined),
@@ -361,17 +372,27 @@ describe("createTelegramRuntime", () => {
       return client;
     });
     const makeBot = vi.fn((deps: BotDeps): Bot => {
-      const entry = { deps, signal: null as AbortSignal | null, stopped: false };
+      const entry: FakeBot = { deps, signal: null, stopped: false, release: () => undefined };
       bots.push(entry);
       return {
         pollOnce: async () => undefined,
         run: (signal) => {
           entry.signal = signal;
+          running.active += 1;
+          running.maxActive = Math.max(running.maxActive, running.active);
           return new Promise<void>((resolve) => {
-            signal.addEventListener("abort", () => {
+            const end = () => {
               entry.stopped = true;
+              running.active -= 1;
               resolve();
-            });
+            };
+            if (options.slowStop) {
+              entry.release = () => {
+                if (signal.aborted) end();
+              };
+              return;
+            }
+            signal.addEventListener("abort", end);
           });
         },
       };
@@ -398,7 +419,18 @@ describe("createTelegramRuntime", () => {
       current = next;
       if (next) runtime.onSecretsChanged(next);
     };
-    return { runtime, notifier, makeClient, makeBot, bots, clients, saved, change, getNotifierDeps: () => notifierDeps };
+    return {
+      runtime,
+      notifier,
+      makeClient,
+      makeBot,
+      bots,
+      clients,
+      saved,
+      change,
+      running,
+      getNotifierDeps: () => notifierDeps,
+    };
   }
 
   beforeEach(() => {
@@ -409,25 +441,28 @@ describe("createTelegramRuntime", () => {
     vi.restoreAllMocks();
   });
 
-  test("does not start the bot while there is no bot token, and the notifier has no client", () => {
+  test("does not start the bot while there is no bot token, and the notifier has no client", async () => {
     const t = setup(secrets);
     t.runtime.start();
+    await settle();
 
     expect(t.makeBot).not.toHaveBeenCalled();
     expect(t.makeClient).not.toHaveBeenCalled();
     expect(t.getNotifierDeps()?.getClient()).toBeNull();
   });
 
-  test("does not start the bot when no secrets exist yet", () => {
+  test("does not start the bot when no secrets exist yet", async () => {
     const t = setup(null);
     t.runtime.start();
+    await settle();
 
     expect(t.makeBot).not.toHaveBeenCalled();
   });
 
-  test("starts the bot loop with the client for the token when a bot token exists", () => {
+  test("starts the bot loop with the client for the token when a bot token exists", async () => {
     const t = setup(withToken("123:abc"));
     t.runtime.start();
+    await settle();
 
     expect(t.makeClient).toHaveBeenCalledWith("123:abc");
     expect(t.makeBot).toHaveBeenCalledTimes(1);
@@ -437,39 +472,47 @@ describe("createTelegramRuntime", () => {
     expect(t.getNotifierDeps()?.getClient()).toBe(t.clients["123:abc"]);
   });
 
-  test("restarts the bot on a changed token: the old loop stops, a new client and loop start", () => {
+  test("restarts the bot on a changed token: the old loop stops, a new client and loop start", async () => {
     const t = setup(withToken("old:token"));
     t.runtime.start();
+    await settle();
     const first = t.bots[0];
 
     t.change(withToken("new:token"));
+    await settle();
 
     expect(first?.signal?.aborted).toBe(true);
+    expect(first?.stopped).toBe(true);
     expect(t.bots).toHaveLength(2);
     expect(t.bots[1]?.deps.client).toBe(t.clients["new:token"]);
     expect(t.bots[1]?.signal?.aborted).toBe(false);
     expect(t.getNotifierDeps()?.getClient()).toBe(t.clients["new:token"]);
   });
 
-  test("keeps the running bot when the token is unchanged (a chat binding or another field changed)", () => {
+  test("keeps the running bot when the token is unchanged (a chat binding or another field changed)", async () => {
     const t = setup(withToken("123:abc"));
     t.runtime.start();
+    await settle();
 
     t.change({ ...withToken("123:abc", 42), gmailAppPassword: "other" });
+    await settle();
 
     expect(t.makeBot).toHaveBeenCalledTimes(1);
     expect(t.bots[0]?.signal?.aborted).toBe(false);
   });
 
-  test("starts the bot when a token is added later, and stops it when the token is removed", () => {
+  test("starts the bot when a token is added later, and stops it when the token is removed", async () => {
     const t = setup(secrets);
     t.runtime.start();
+    await settle();
     expect(t.makeBot).not.toHaveBeenCalled();
 
     t.change(withToken("123:abc"));
+    await settle();
     expect(t.makeBot).toHaveBeenCalledTimes(1);
 
     t.change(secrets);
+    await settle();
     expect(t.bots[0]?.signal?.aborted).toBe(true);
     expect(t.makeBot).toHaveBeenCalledTimes(1);
     expect(t.getNotifierDeps()?.getClient()).toBeNull();
@@ -478,13 +521,128 @@ describe("createTelegramRuntime", () => {
   test("stop() aborts the loop, waits for it to end, and later secrets changes start nothing", async () => {
     const t = setup(withToken("123:abc"));
     t.runtime.start();
+    await settle();
 
     await t.runtime.stop();
 
     expect(t.bots[0]?.signal?.aborted).toBe(true);
     expect(t.bots[0]?.stopped).toBe(true);
     t.change(withToken("another:token"));
+    await settle();
     expect(t.makeBot).toHaveBeenCalledTimes(1);
+  });
+
+  test("a new loop starts only after the old loop has ended, even if it ignores the abort for a while", async () => {
+    const t = setup(withToken("old:token"), { slowStop: true });
+    t.runtime.start();
+    await settle();
+    const first = t.bots[0];
+
+    t.change(withToken("new:token"));
+    await settle();
+
+    // The old loop was told to stop but is still busy: nothing new may start yet.
+    expect(first?.signal?.aborted).toBe(true);
+    expect(first?.stopped).toBe(false);
+    expect(t.makeBot).toHaveBeenCalledTimes(1);
+    expect(t.makeClient).toHaveBeenCalledTimes(1);
+
+    first?.release();
+    await settle();
+
+    expect(first?.stopped).toBe(true);
+    expect(t.makeBot).toHaveBeenCalledTimes(2);
+    expect(t.bots[1]?.deps.client).toBe(t.clients["new:token"]);
+    expect(t.running.maxActive).toBe(1);
+  });
+
+  test("quick token changes A to B to C never overlap loops and end on the last token", async () => {
+    const t = setup(withToken("A:token"), { slowStop: true });
+    t.runtime.start();
+    await settle();
+
+    t.change(withToken("B:token"));
+    t.change(withToken("C:token"));
+    await settle();
+    expect(t.makeBot).toHaveBeenCalledTimes(1);
+
+    t.bots[0]?.release();
+    await settle();
+
+    // B was skipped: only C starts, and only after A has ended.
+    expect(t.makeBot).toHaveBeenCalledTimes(2);
+    expect(t.makeClient).not.toHaveBeenCalledWith("B:token");
+    expect(t.bots[1]?.deps.client).toBe(t.clients["C:token"]);
+    expect(t.bots[1]?.signal?.aborted).toBe(false);
+    expect(t.getNotifierDeps()?.getClient()).toBe(t.clients["C:token"]);
+    expect(t.running.maxActive).toBe(1);
+    expect(t.running.active).toBe(1);
+  });
+
+  test("changing back to the running token while a restart is pending starts nothing new", async () => {
+    const t = setup(withToken("A:token"), { slowStop: true });
+    t.runtime.start();
+    await settle();
+
+    t.change(withToken("B:token"));
+    t.change(withToken("A:token"));
+    await settle();
+    // The restart to B was dropped before it began, so the first loop was never aborted.
+    expect(t.bots).toHaveLength(1);
+    expect(t.bots[0]?.signal?.aborted).toBe(false);
+    expect(t.makeClient).toHaveBeenCalledTimes(1);
+    expect(t.makeClient).not.toHaveBeenCalledWith("B:token");
+    expect(t.running.active).toBe(1);
+    expect(t.getNotifierDeps()?.getClient()).toBe(t.clients["A:token"]);
+  });
+
+  test("stop() during a pending restart waits for the old loop and starts no new one", async () => {
+    const t = setup(withToken("old:token"), { slowStop: true });
+    t.runtime.start();
+    await settle();
+    t.change(withToken("new:token"));
+    await settle();
+
+    let stopped = false;
+    const stopping = t.runtime.stop().then(() => (stopped = true));
+    await settle();
+    expect(stopped).toBe(false);
+
+    t.bots[0]?.release();
+    await stopping;
+
+    expect(stopped).toBe(true);
+    expect(t.makeBot).toHaveBeenCalledTimes(1);
+    expect(t.running.active).toBe(0);
+  });
+
+  test("stop() right after start() never starts a loop", async () => {
+    const t = setup(withToken("123:abc"));
+    t.runtime.start();
+
+    await t.runtime.stop();
+    await settle();
+
+    expect(t.makeBot).not.toHaveBeenCalled();
+  });
+
+  test("a factory that throws is logged by error class and a later token change still works", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const t = setup(withToken("bad:token"));
+    t.makeClient.mockImplementationOnce(() => {
+      throw new TypeError("token bad:token in this message");
+    });
+
+    t.runtime.start();
+    await settle();
+    t.change(withToken("good:token"));
+    await settle();
+
+    const logged = error.mock.calls.flat().join(" ");
+    expect(logged).toContain("TypeError");
+    expect(logged).not.toContain("bad:token");
+    expect(t.bots).toHaveLength(1);
+    expect(t.bots[0]?.deps.client).toBe(t.clients["good:token"]);
   });
 
   test("a loop that fails is logged by error class only and does not crash the app", async () => {
@@ -505,9 +663,10 @@ describe("createTelegramRuntime", () => {
     expect(logged).not.toContain("123:abc");
   });
 
-  test("saveChatId stores the chat in the secrets and keeps everything else", () => {
+  test("saveChatId stores the chat in the secrets and keeps everything else", async () => {
     const t = setup(withToken("123:abc"));
     t.runtime.start();
+    await settle();
 
     t.bots[0]?.deps.saveChatId(777);
 

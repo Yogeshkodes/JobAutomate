@@ -125,6 +125,18 @@ describe("TelegramState", () => {
     expect(() => s.setOffset(Number.NaN)).toThrow();
   });
 
+  test("setOffset never lowers the stored offset (a slow old loop cannot roll it back)", () => {
+    const s = createTelegramState(p);
+    s.setOffset(5);
+    s.setOffset(3);
+    expect(s.getOffset()).toBe(5);
+    expect(createTelegramState(p).getOffset()).toBe(5);
+    s.setOffset(5);
+    expect(s.getOffset()).toBe(5);
+    s.setOffset(9);
+    expect(s.getOffset()).toBe(9);
+  });
+
   test("a corrupt file throws an error that names the file but not its contents", () => {
     fs.writeFileSync(p.telegramStateFile, JSON.stringify({ offset: "SECRET-value" }));
     const s = createTelegramState(p);
