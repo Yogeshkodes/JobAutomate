@@ -1,0 +1,4 @@
+# Shaped like api.lever.co/robots.txt: one request per second.
+User-agent: *
+Crawl-delay: 1
+Allow: /

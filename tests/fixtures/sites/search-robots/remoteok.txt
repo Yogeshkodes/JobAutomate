@@ -1,0 +1,8 @@
+# Shaped like remoteok.com/robots.txt (checked 2026-12-04): /api is open, AI training is refused.
+User-agent: *
+Content-Signal: search=yes, ai-train=no
+Allow: /
+Disallow: /cdn-cgi/
+Disallow: /login
+
+Sitemap: https://remoteok.com/sitemap.xml

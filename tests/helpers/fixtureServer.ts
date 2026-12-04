@@ -10,10 +10,24 @@ export type FixtureSubmission = {
   files: string[];
 };
 
+/** One request the server received, for tests that check what a client sent (headers are lowercased by Node). */
+export type FixtureRequest = {
+  method: string;
+  /** Path and query, as sent. */
+  url: string;
+  headers: Record<string, string | string[] | undefined>;
+};
+
 export type FixtureServer = {
   url(path: string): string;
   close(): Promise<void>;
   submissions: FixtureSubmission[];
+  /** Every request received, in order (robots.txt requests included). */
+  requests: FixtureRequest[];
+  /** Serve `/robots.txt` from `tests/fixtures/sites/search-robots/<name>.txt`; null (default) answers 404. */
+  robots: string | null;
+  /** When set, `/robots.txt` answers with this status and no body (takes priority over `robots`). */
+  robotsStatus: number | null;
 };
 
 const sitesDir = path.resolve(
@@ -101,6 +115,81 @@ function sendFile(res: http.ServerResponse, file: string): void {
   res.end(fs.readFileSync(file));
 }
 
+const searchRobotsDir = path.join(sitesDir, "search-robots");
+const ETAG = '"fixture-v1"';
+const LAST_MODIFIED = "Wed, 01 Dec 2027 00:00:00 GMT";
+
+type SearchRouteState = { robots: string | null; robotsStatus: number | null };
+
+/**
+ * Routes that imitate job-source behaviour for the search HTTP client tests. Returns true when it answered.
+ *  - /robots.txt            robots file named by state.robots, or state.robotsStatus, else 404
+ *  - /etag, /lastmod        200 with ETag / Last-Modified; 304 when the client sends the matching validator
+ *  - /status/<code>         that status; ?retry-after=<value> adds a Retry-After header
+ *  - /slow?ms=N             answers 200 after N ms
+ *  - /big?bytes=N           200 with N bytes of text
+ */
+function handleSearchRoutes(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  query: URLSearchParams,
+  state: SearchRouteState,
+): boolean {
+  if (pathname === "/robots.txt") {
+    if (state.robotsStatus !== null) {
+      res.writeHead(state.robotsStatus, { "content-type": "text/plain; charset=utf-8" });
+      res.end();
+      return true;
+    }
+    if (state.robots !== null) {
+      const file = path.join(searchRobotsDir, `${path.basename(state.robots)}.txt`);
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(fs.readFileSync(file));
+      return true;
+    }
+    notFound(res);
+    return true;
+  }
+  if (pathname === "/etag" || pathname === "/lastmod") {
+    const validator =
+      pathname === "/etag"
+        ? { header: "etag", value: ETAG, request: "if-none-match" }
+        : { header: "last-modified", value: LAST_MODIFIED, request: "if-modified-since" };
+    if (req.headers[validator.request] === validator.value) {
+      res.writeHead(304, { [validator.header]: validator.value });
+      res.end();
+      return true;
+    }
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8", [validator.header]: validator.value });
+    res.end(JSON.stringify({ path: pathname }));
+    return true;
+  }
+  const statusMatch = /^\/status\/(\d{3})$/.exec(pathname);
+  if (statusMatch?.[1]) {
+    const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
+    const retryAfter = query.get("retry-after");
+    if (retryAfter !== null) headers["retry-after"] = retryAfter;
+    res.writeHead(Number(statusMatch[1]), headers);
+    res.end(statusMatch[1] === "200" ? "ok" : "");
+    return true;
+  }
+  if (pathname === "/slow") {
+    const ms = Number(query.get("ms") ?? "0");
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end("slow");
+    }, ms);
+    return true;
+  }
+  if (pathname === "/big") {
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+    res.end("x".repeat(Number(query.get("bytes") ?? "0")));
+    return true;
+  }
+  return false;
+}
+
 function notFound(res: http.ServerResponse): void {
   res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
   res.end("Not found");
@@ -108,10 +197,14 @@ function notFound(res: http.ServerResponse): void {
 
 export async function startFixtureServer(): Promise<FixtureServer> {
   const submissions: FixtureSubmission[] = [];
+  const requests: FixtureRequest[] = [];
+  const state: SearchRouteState = { robots: null, robotsStatus: null };
 
   const server = http.createServer((req, res) => {
     void (async () => {
-      const pathname = new URL(req.url ?? "/", "http://fixture.local").pathname;
+      const parsedUrl = new URL(req.url ?? "/", "http://fixture.local");
+      const pathname = parsedUrl.pathname;
+      requests.push({ method: req.method ?? "GET", url: `${pathname}${parsedUrl.search}`, headers: { ...req.headers } });
 
       if (req.method === "POST") {
         const body = await readBody(req);
@@ -134,6 +227,8 @@ export async function startFixtureServer(): Promise<FixtureServer> {
         }
       }
 
+      if (req.method === "GET" && handleSearchRoutes(req, res, pathname, parsedUrl.searchParams, state)) return;
+
       const file = req.method === "GET" || req.method === "HEAD" ? resolveFixtureFile(pathname) : null;
       if (file) sendFile(res, file);
       else notFound(res);
@@ -151,6 +246,19 @@ export async function startFixtureServer(): Promise<FixtureServer> {
 
   return {
     submissions,
+    requests,
+    get robots() {
+      return state.robots;
+    },
+    set robots(name: string | null) {
+      state.robots = name;
+    },
+    get robotsStatus() {
+      return state.robotsStatus;
+    },
+    set robotsStatus(code: number | null) {
+      state.robotsStatus = code;
+    },
     url: (p) => `http://127.0.0.1:${port}${p.startsWith("/") ? p : `/${p}`}`,
     close: () =>
       new Promise<void>((resolve, reject) => {

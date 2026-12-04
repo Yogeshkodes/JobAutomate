@@ -1,0 +1,7 @@
+# Shaped like remotive.com/robots.txt (checked 2026-12-04): the API is closed to all agents.
+User-agent: *
+Disallow: /api/*
+Disallow: /admin/
+Disallow: /checkout/
+
+Sitemap: https://remotive.com/sitemap.xml
