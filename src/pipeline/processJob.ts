@@ -31,6 +31,7 @@ import type { PortalTaskRepo } from "../portal/tasks.js";
 import { isAffirmative } from "../profile/answers.js";
 import type { Profile } from "../profile/schema.js";
 import { resumePath, saveAnswer } from "../profile/store.js";
+import type { SearchRepo } from "../search/repo.js";
 import {
   UNCONFIRMED_SUBMIT,
   applyViaForm,
@@ -79,6 +80,11 @@ export type PipelineDeps = {
    * off, a job's portal links are handled as in Phase 3 (the career-form channel may open them).
    */
   portalTasks?: PortalTaskRepo;
+  /**
+   * Auto search's record of where a found job came from (Phase 5). Without it, found jobs run like
+   * shared ones; with it, a board that allows applying only through its own link gets exactly that.
+   */
+  searchHits?: Pick<SearchRepo, "hitForJob">;
 };
 
 export const NO_RESUME_QUESTION = "Upload at least one resume";
@@ -757,6 +763,16 @@ export function processJob(jobId: number, input: JobInput, deps: PipelineDeps): 
   return exclusiveRun(deps, () => processJobNow(jobId, input, deps));
 }
 
+/**
+ * D2: some boards (Himalayas, Jobicy) allow applying only through their own link. Their jobs keep
+ * exactly that link and no email address, whatever triage read from the description.
+ */
+function applyListingPolicy(triage: Triage, jobId: number, deps: PipelineDeps): Triage {
+  const listing = deps.searchHits?.hitForJob(jobId)?.listing;
+  if (listing?.applyPolicy !== "listing_only") return triage;
+  return { ...triage, applyUrls: listing.applyUrl ? [listing.applyUrl] : [], contactEmails: [] };
+}
+
 async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps): Promise<JobRow> {
   const initial = mustGetJob(jobId, deps);
   const practiceMode = deps.getSettings().practiceMode;
@@ -767,11 +783,17 @@ async function processJobNow(jobId: number, input: JobInput, deps: PipelineDeps)
       return finish(deps, jobId, { state: "dropped", reason: "duplicate" });
     }
 
-    const triage = await deps.ai.triage(input, deps.getProfile());
+    let triage = await deps.ai.triage(input, deps.getProfile());
+    if (initial.origin === "search") triage = applyListingPolicy(triage, jobId, deps);
 
     // The key must be stored before any application lookup: hasApplication joins through it.
     const dedupKey = dedupKeyFor(triage, initial.sourceText);
     const job = deps.repo.update(jobId, { triageJson: JSON.stringify(triage), dedupKey });
+
+    // D8: a found job never runs beside another copy of the same job, whatever state that copy is in.
+    if (initial.origin === "search" && deps.repo.findByDedupKey(dedupKey, jobId) !== null) {
+      return finish(deps, jobId, { state: "dropped", reason: "duplicate" });
+    }
 
     if (deps.repo.appliedElsewhere(dedupKey, jobId, practiceMode)) {
       return finish(deps, jobId, { state: "dropped", reason: "duplicate" });

@@ -33,6 +33,7 @@ import {
 } from "../../src/pipeline/processJob.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 import { addResume, loadProfile, resumePath } from "../../src/profile/store.js";
+import type { HitRow, Listing } from "../../src/search/types.js";
 
 const POST = "Acme is hiring a React Developer. Send your CV to hr@acme.com.";
 
@@ -1005,5 +1006,107 @@ describe("processJob", () => {
     expect(resumed.state).toBe("sent");
     expect(resumed.pendingQuestion).toBeNull();
     expect(loadProfile(t.paths)?.answers).toEqual({});
+  });
+});
+
+describe("jobs found by auto search", () => {
+  function searchListing(over: Partial<Listing> = {}): Listing {
+    return {
+      source: "himalayas",
+      sourceLabel: "Himalayas",
+      externalId: "h-1",
+      url: "https://himalayas.app/jobs/h-1",
+      applyUrl: "https://himalayas.app/jobs/h-1/apply",
+      company: "Acme",
+      title: "React Developer",
+      location: null,
+      remote: true,
+      postedAt: null,
+      text: POST,
+      applyPolicy: "listing_only",
+      ...over,
+    };
+  }
+
+  function foundJob(t: ReturnType<typeof setup>, listing: Listing | null) {
+    const job = t.repo.insertJob({ sourceKind: "url", sourceText: POST, sourceUrl: listing?.url ?? null, origin: "search" });
+    const hits = { hitForJob: vi.fn((id: number) => (id === job.id && listing ? hitRow(listing, job.id) : null)) };
+    return { job, hits };
+  }
+
+  function hitRow(listing: Listing, jobId: number): HitRow {
+    return {
+      id: 1,
+      source: listing.source,
+      externalId: listing.externalId,
+      listing,
+      dedupKey: "acme|react developer",
+      status: "admitted",
+      reason: null,
+      jobId,
+      foundAt: "2026-12-04T00:00:00.000Z",
+      updatedAt: "2026-12-04T00:00:00.000Z",
+    };
+  }
+
+  test("a listing_only job keeps only the listing's apply link and no email", async () => {
+    const t = setup();
+    t.ai.triageResult = baseTriage({ applyUrls: ["https://acme.example/careers/1"] });
+    const { job, hits } = foundJob(t, searchListing());
+    const done = await processJob(job.id, { kind: "text", text: POST, url: null }, { ...t.deps, searchHits: hits });
+
+    const stored = JSON.parse(done.triageJson ?? "{}") as Triage;
+    expect(stored.applyUrls).toEqual(["https://himalayas.app/jobs/h-1/apply"]);
+    expect(stored.contactEmails).toEqual([]);
+    expect(t.sender.sent).toHaveLength(0);
+    expect(t.repo.applicationsFor(job.id).filter((a) => a.channel === "email")).toEqual([]);
+  });
+
+  test("a listing_only job without an apply link gets no apply path at all", async () => {
+    const t = setup();
+    const { job, hits } = foundJob(t, searchListing({ applyUrl: null }));
+    const done = await processJob(job.id, { kind: "text", text: POST, url: null }, { ...t.deps, searchHits: hits });
+    const stored = JSON.parse(done.triageJson ?? "{}") as Triage;
+    expect(stored.applyUrls).toEqual([]);
+    expect(stored.contactEmails).toEqual([]);
+    expect(done.state).toBe("dropped");
+    expect(done.reason).toBe("no_apply_path");
+  });
+
+  test("an 'any' policy job keeps the normal triage result", async () => {
+    const t = setup();
+    const { job, hits } = foundJob(t, searchListing({ applyPolicy: "any" }));
+    const done = await processJob(job.id, { kind: "text", text: POST, url: null }, { ...t.deps, searchHits: hits });
+    expect(done.state).toBe("sent");
+    expect(t.sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
+  });
+
+  test("a found job whose triaged key matches any other job is dropped as duplicate before any channel", async () => {
+    const t = setup();
+    const other = t.repo.insertJob({ sourceKind: "text", sourceText: "an older copy", sourceUrl: null });
+    t.repo.update(other.id, { dedupKey: "acme|react developer", state: "dropped", reason: "low_fit: x" });
+    const { job, hits } = foundJob(t, searchListing({ applyPolicy: "any" }));
+    const done = await processJob(job.id, { kind: "text", text: POST, url: null }, { ...t.deps, searchHits: hits });
+
+    expect(done.state).toBe("dropped");
+    expect(done.reason).toBe("duplicate");
+    expect(done.dedupKey).toBe("acme|react developer");
+    expect(t.ai.writeCalls).toBe(0);
+    expect(t.repo.applicationsFor(job.id)).toEqual([]);
+  });
+
+  test("the search duplicate rule does not touch jobs the user shared", async () => {
+    const t = setup();
+    const other = t.repo.insertJob({ sourceKind: "text", sourceText: "an older copy", sourceUrl: null });
+    t.repo.update(other.id, { dedupKey: "acme|react developer", state: "dropped", reason: "low_fit: x" });
+    const done = await t.submit();
+    expect(done.state).toBe("sent");
+  });
+
+  test("a found job runs normally when no search repo is wired", async () => {
+    const t = setup();
+    const { job } = foundJob(t, null);
+    const done = await processJob(job.id, { kind: "text", text: POST, url: null }, t.deps);
+    expect(done.state).toBe("sent");
   });
 });
