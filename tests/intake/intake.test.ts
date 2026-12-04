@@ -62,7 +62,7 @@ describe("normaliseIntake", () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
-  test.each(["https://www.linkedin.com./posts/abc", "https://lnkd.in/abc123"])(
+  test.each(["https://www.linkedin.com./posts/abc", "https://lnkd.in/abc123", "https://www.lnkd.in/abc123"])(
     "LinkedIn variant %s is rejected without fetching",
     async (url) => {
       const fetchFn = vi.fn();
