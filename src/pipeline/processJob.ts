@@ -15,7 +15,7 @@ import { EmailSendError, type EmailSender } from "../apply/emailSender.js";
 import type { Paths } from "../config/paths.js";
 import type { Secrets } from "../config/secrets.js";
 import type { Settings } from "../config/settings.js";
-import type { ApplicationRow, JobRepo, JobRow } from "../db/jobs.js";
+import type { ApplicationRow, JobRepo, JobRow, JobState } from "../db/jobs.js";
 import { makeDedupKey, waitingSince } from "../db/jobs.js";
 import {
   CONFIRMED_ANSWER_PREFIX,
@@ -27,6 +27,7 @@ import {
   validRecipients,
 } from "../guard/factCheck.js";
 import type { JobInput } from "../intake/intake.js";
+import type { PortalTaskRepo } from "../portal/tasks.js";
 import { isAffirmative } from "../profile/answers.js";
 import type { Profile } from "../profile/schema.js";
 import { resumePath, saveAnswer } from "../profile/store.js";
@@ -39,6 +40,16 @@ import {
   type ChannelResult,
   type FormChannelOptions,
 } from "./applyForm.js";
+import {
+  PORTAL_HANDED_TO_FORM,
+  isPortalSiteUrl,
+  portalActive,
+  portalChannel,
+  portalUrlOf,
+  unconfirmedPortalRows,
+  portalRetryUsed,
+  type PortalChannelOptions,
+} from "./portal.js";
 
 export type PipelineDeps = {
   repo: JobRepo;
@@ -63,6 +74,11 @@ export type PipelineDeps = {
    * never change the run's result. The app passes the Telegram notifier here.
    */
   onStateChange?: (job: JobRow) => void | Promise<void>;
+  /**
+   * The portal task queue for the browser extension (Phase 4). Without it, or with portal apply
+   * off, a job's portal links are handled as in Phase 3 (the career-form channel may open them).
+   */
+  portalTasks?: PortalTaskRepo;
 };
 
 export const NO_RESUME_QUESTION = "Upload at least one resume";
@@ -73,7 +89,7 @@ export const RECIPIENT_CONFIRM_PREFIX = "Confirm the email address(es) read from
 export const MAX_FACT_CHECK_ROUNDS = 3;
 export const FACT_CHECK_UNRESOLVED = "fact_check_unresolved";
 
-type ChannelName = "email" | "form";
+type ChannelName = "email" | "form" | "portal";
 
 const ChannelMemoSchema = z.object({
   state: z.enum(["sent", "practiced", "needs_input", "needs_user", "failed", "skipped", "ready"]),
@@ -81,12 +97,18 @@ const ChannelMemoSchema = z.object({
 });
 type ChannelMemo = z.infer<typeof ChannelMemoSchema>;
 
+/** The portal's memo also keeps the portal page, so a hand-off can link to it. */
+const PortalMemoSchema = ChannelMemoSchema.extend({ url: z.string() });
+export type PortalMemo = z.infer<typeof PortalMemoSchema>;
+
 // What the last run of each channel ended with, so an answer or a retry re-runs only the channel
 // that needs it. Optional everywhere: rows written by Phase 1 have none of it.
 const runMemoFields = {
   /** The channel that asked the pending question. Phase 1 questions all came from email. */
-  channel: z.enum(["email", "form"]).optional(),
-  channels: z.object({ email: ChannelMemoSchema.optional(), form: ChannelMemoSchema.optional() }).optional(),
+  channel: z.enum(["email", "form", "portal"]).optional(),
+  channels: z
+    .object({ email: ChannelMemoSchema.optional(), form: ChannelMemoSchema.optional(), portal: PortalMemoSchema.optional() })
+    .optional(),
 };
 
 /**
@@ -115,7 +137,7 @@ function parsePendingData(json: string | null): PendingData | null {
 }
 
 /** What each channel's last run of the job ended with; empty for rows without a channel memo. */
-export function channelMemosOf(job: JobRow): { email?: ChannelMemo; form?: ChannelMemo } {
+export function channelMemosOf(job: JobRow): { email?: ChannelMemo; form?: ChannelMemo; portal?: PortalMemo } {
   return parsePendingData(job.pendingData)?.channels ?? {};
 }
 
@@ -127,11 +149,12 @@ export function pendingKindOf(job: JobRow): "fact_check" | "recipient_confirm" |
 
 /**
  * A failed channel the general Retry button may re-run. Fact-check loops are final. An unconfirmed
- * form submit is never re-run by it: only the separate "Retry form once" (retryFormOnce) may.
+ * form or portal submit is never re-run by it: only the separate "Retry form once" (retryFormOnce)
+ * or "Retry portal once" (retryPortalOnce) may.
  */
 function retryableChannel(name: ChannelName, memo: ChannelMemo | undefined): boolean {
   if (memo?.state !== "failed" || memo.reason === FACT_CHECK_UNRESOLVED) return false;
-  return !(name === "form" && memo.reason === UNCONFIRMED_SUBMIT);
+  return !(name !== "email" && memo.reason === UNCONFIRMED_SUBMIT);
 }
 
 /**
@@ -169,6 +192,17 @@ function retryableHandoff(memo: ChannelMemo | undefined): boolean {
 }
 
 /**
+ * Portal hand-offs the general Retry may queue again: found before anything was filled or clicked,
+ * and fixed by the user outside the tool (logging in to the portal). Other portal hand-offs need a
+ * person on the page, or may follow a click.
+ */
+export const RETRYABLE_PORTAL_HANDOFF_REASONS: ReadonlySet<string> = new Set(["portal_login_required"]);
+
+function retryablePortalHandoff(memo: ChannelMemo | undefined): boolean {
+  return memo?.state === "needs_user" && memo.reason !== null && RETRYABLE_PORTAL_HANDOFF_REASONS.has(memo.reason);
+}
+
+/**
  * What the job page button does for this job, or null when there is none. A practised job can be
  * sent for real, but only once practice mode is off. Pass the job's applications when they are at
  * hand: a hand-off is then not offered as retryable once any form submit of the job was unconfirmed
@@ -180,20 +214,25 @@ export function retryKind(
   applications?: ApplicationRow[],
 ): "retry" | "send_for_real" | null {
   if (job.state === "practiced") return practiceMode ? null : "send_for_real";
+  const channels = parsePendingData(job.pendingData)?.channels;
+  // Read from the applications when given: once a portal submit may have gone out, only "Retry portal once" touches it.
+  const portalUnconfirmed = applications !== undefined && unconfirmedPortalRows(applications).length > 0;
   if (job.state === "needs_user") {
-    if (!retryableHandoff(parsePendingData(job.pendingData)?.channels?.form)) return null;
-    if (applications && formRetriesAfterUnconfirmed(applications) !== null) return null;
-    return "retry";
+    const form = retryableHandoff(channels?.form) && !(applications && formRetriesAfterUnconfirmed(applications) !== null);
+    const portal = retryablePortalHandoff(channels?.portal) && !portalUnconfirmed;
+    return form || portal ? "retry" : null;
   }
   if (job.state === "ready") return job.reason === "daily_cap" ? "retry" : null;
   if (job.state !== "failed") return null;
-  const data = parsePendingData(job.pendingData);
-  const memos = [data?.channels?.email, data?.channels?.form];
+  const memos = [channels?.email, channels?.form, channels?.portal];
   // Without a channel memo that explains the failure (Phase 1 rows, a crash), the Phase 1 rule applies.
-  if (!data?.channels || !memos.some((m) => m?.state === "failed")) {
+  if (!channels || !memos.some((m) => m?.state === "failed")) {
     return job.reason !== FACT_CHECK_UNRESOLVED ? "retry" : null;
   }
-  const retryable = retryableChannel("email", data.channels.email) || retryableChannel("form", data.channels.form);
+  const retryable =
+    retryableChannel("email", channels.email) ||
+    retryableChannel("form", channels.form) ||
+    (retryableChannel("portal", channels.portal) && !portalUnconfirmed);
   return retryable ? "retry" : null;
 }
 
@@ -231,7 +270,7 @@ function storedTriage(job: JobRow): Triage {
   return TriageSchema.parse(JSON.parse(job.triageJson));
 }
 
-function finish(deps: PipelineDeps, jobId: number, outcome: Outcome): JobRow {
+function finish(deps: Pick<PipelineDeps, "repo">, jobId: number, outcome: Outcome): JobRow {
   return deps.repo.update(jobId, {
     state: outcome.state,
     reason: outcome.reason,
@@ -402,9 +441,12 @@ async function emailChannel(job: JobRow, triage: Triage, deps: PipelineDeps): Pr
 }
 
 /** For each channel: run it now, or reuse what its last run ended with. */
-type ChannelPlan = { email: "run" | ChannelMemo; form: "run" | ChannelMemo };
+type ChannelPlan = { email: "run" | ChannelMemo; form: "run" | ChannelMemo; portal: "run" | ChannelMemo };
 
-const RUN_ALL: ChannelPlan = { email: "run", form: "run" };
+const RUN_ALL: ChannelPlan = { email: "run", form: "run", portal: "run" };
+
+/** Options for the one-time retries by hand. */
+type RunOptions = { form?: FormChannelOptions; portal?: PortalChannelOptions };
 
 // The job takes the state of the most pressing channel.
 const STATE_ORDER: ChannelResult["state"][] = [
@@ -437,8 +479,11 @@ function aggregate(ran: Ran[]): { state: JobRow["state"]; reason: string | null 
   }
   const top = STATE_ORDER.find((s) => ran.some((r) => r.result.state === s)) ?? "skipped";
   const state = top === "skipped" ? "dropped" : top;
-  // The daily sweep and the retry button look for exactly this reason.
-  if (state === "ready") return { state, reason: "daily_cap" };
+  if (state === "ready") {
+    // The daily sweep and the retry button look for exactly this reason; it wins over a queued portal task.
+    const capped = ran.some((r) => r.result.state === "ready" && r.result.reason === "daily_cap");
+    return { state, reason: capped ? "daily_cap" : (ran.find((r) => r.result.state === "ready")?.result.reason ?? "daily_cap") };
+  }
   // A skipped channel only explains anything when nothing else happened.
   const parts = ran
     .filter((r) => r.result.reason !== null && (state === "dropped" || r.result.state !== "skipped"))
@@ -446,31 +491,121 @@ function aggregate(ran: Ran[]): { state: JobRow["state"]; reason: string | null 
   return { state, reason: parts.length > 0 ? parts.join("; ") : null };
 }
 
+type Channels = NonNullable<PendingData["channels"]>;
+
+/** The memo stored for each channel that ran; the portal's keeps its page. */
+function channelsOf(ran: Ran[], portalUrl: string | null): Channels {
+  const channels: Channels = {};
+  for (const r of ran) {
+    const memo = { state: r.result.state, reason: r.result.reason };
+    if (r.name === "portal") channels.portal = { ...memo, url: portalUrl ?? "" };
+    else channels[r.name] = memo;
+  }
+  return channels;
+}
+
+/** The stored channel memos as channel results, in the order the channels run. */
+function ranFrom(channels: Channels): Ran[] {
+  const ran: Ran[] = [];
+  for (const name of ["email", "form", "portal"] as const) {
+    const memo = channels[name];
+    if (memo) ran.push({ name, result: { state: memo.state, reason: memo.reason } });
+  }
+  return ran;
+}
+
+/** How the portal channel ended for a job, as `decide` and the task clean-ups report it. */
+export type PortalOutcome = {
+  state: JobState;
+  reason: string | null;
+  /** The portal page of the task. */
+  url: string;
+  /** With `needs_input`: the question for the user and what kind it is. */
+  question?: string;
+  pending?: { kind: "fact_check"; items: string[] } | { kind: "question" };
+};
+
+function portalMemoState(state: JobState): ChannelMemo["state"] {
+  switch (state) {
+    case "sent":
+    case "practiced":
+    case "needs_input":
+    case "needs_user":
+    case "failed":
+    case "ready":
+      return state;
+    case "dropped":
+      return "skipped";
+    case "new":
+    case "expired":
+      return "failed";
+  }
+}
+
 /**
- * Runs (or reuses) the email channel, then the form channel when the post has apply links, and
- * stores the combined state. The first channel with a question gets to ask it; the other one is
- * re-run after the answer if it was waiting for input too.
+ * Stores the portal channel's outcome on the job next to what the email and form channels
+ * recorded, and gives the job the combined state, like a pipeline run does: a portal that sent
+ * does not hide an email still waiting on the daily cap or on a question. A portal question is
+ * stored as the job's question (channel `portal`), so the answer resumes the portal.
+ */
+export function recordPortalOutcome(deps: Pick<PipelineDeps, "repo">, job: JobRow, outcome: PortalOutcome): JobRow {
+  const data = parsePendingData(job.pendingData);
+  const channels: Channels = {
+    ...data?.channels,
+    portal: { state: portalMemoState(outcome.state), reason: outcome.reason, url: outcome.url },
+  };
+  const { state, reason } = aggregate(ranFrom(channels));
+  if (outcome.state === "needs_input") {
+    return finish(deps, job.id, {
+      state: "needs_input",
+      reason,
+      pendingQuestion: outcome.question ?? null,
+      pendingData: { ...(outcome.pending ?? { kind: "question" }), channel: "portal", channels },
+    });
+  }
+  // Another channel's question stays open.
+  if (state === "needs_input" && job.pendingQuestion !== null && data && data.kind !== "channels") {
+    return finish(deps, job.id, { state, reason, pendingQuestion: job.pendingQuestion, pendingData: { ...data, channels } });
+  }
+  return finish(deps, job.id, { state, reason, pendingData: { kind: "channels", channels } });
+}
+
+/**
+ * Runs (or reuses) the email channel, then the form channel when the post has apply links, then the
+ * portal channel when the post is on an allowlisted portal, and stores the combined state. The
+ * first channel with a question gets to ask it; the others are re-run after the answer if they
+ * were waiting for input too.
  */
 async function runChannels(
   job: JobRow,
   triage: Triage,
   deps: PipelineDeps,
   plan: ChannelPlan,
-  formOpts: FormChannelOptions = {},
+  opts: RunOptions = {},
 ): Promise<JobRow> {
   const ran: Ran[] = [];
   const email = plan.email === "run" ? await runChannel(() => emailChannel(job, triage, deps)) : plan.email;
   ran.push({ name: "email", result: email });
-  if (triage.applyUrls.length > 0) {
+  const active = portalActive(deps);
+  const portalUrl = portalUrlOf(job, triage);
+  // The portal's own pages are the extension's: the career-form browser never opens them.
+  const formTriage =
+    active && portalUrl !== null ? { ...triage, applyUrls: triage.applyUrls.filter((u) => !isPortalSiteUrl(u)) } : triage;
+  if (formTriage.applyUrls.length > 0) {
     const fresh = deps.repo.get(job.id) ?? job;
-    const form = plan.form === "run" ? await runChannel(() => applyViaForm(fresh, triage, deps, formOpts)) : plan.form;
+    const form = plan.form === "run" ? await runChannel(() => applyViaForm(fresh, formTriage, deps, opts.form)) : plan.form;
     ran.push({ name: "form", result: form });
+  }
+  // With portal apply off (or no task queue), nothing new is queued, but an earlier portal result is kept.
+  if (portalUrl !== null && (active || plan.portal !== "run")) {
+    const fresh = deps.repo.get(job.id) ?? job;
+    const portal =
+      plan.portal === "run" ? await runChannel(() => portalChannel(fresh, triage, deps, portalUrl, opts.portal)) : plan.portal;
+    ran.push({ name: "portal", result: portal });
   }
 
   const { state, reason } = aggregate(ran);
-  const channels: NonNullable<PendingData["channels"]> = {};
-  for (const r of ran) channels[r.name] = { state: r.result.state, reason: r.result.reason };
-  const memo = { channels };
+  const memo = { channels: channelsOf(ran, portalUrl) };
 
   const asking = state === "needs_input" ? ran.find((r) => r.result.state === "needs_input") : undefined;
   if (!asking) return finish(deps, job.id, { state, reason, pendingData: { kind: "channels", ...memo } });
@@ -553,10 +688,10 @@ const INTERRUPTED_DETAIL =
   "The app stopped while this form was being sent, so the result is unknown. The application may have gone through; check the site before trying again.";
 
 /**
- * For startup: a form row still `submitting` belongs to a run the process never finished (a crash,
- * a kill). The click may have sent the application, so the row becomes an unconfirmed submit and
- * its job a failed one that only "Retry form once" or "Mark as done" can move on. Returns how
- * many rows were found.
+ * For startup: a form or portal row still `submitting` belongs to a run the process never finished
+ * (a crash, a kill). The click may have sent the application, so the row becomes an unconfirmed
+ * submit and its job a failed one that only "Retry form once" / "Retry portal once" or "Mark as
+ * done" can move on. Returns how many rows were found.
  */
 export function recoverInterruptedSubmits(repo: JobRepo): number {
   const rows = repo.submittingApplications();
@@ -575,14 +710,19 @@ export function recoverInterruptedSubmits(repo: JobRepo): number {
     });
     const job = repo.get(row.jobId);
     if (!job) continue;
-    const email = parsePendingData(job.pendingData)?.channels?.email;
+    if (row.channel === "portal") {
+      const url = typeof payload["url"] === "string" ? payload["url"] : row.target;
+      recordPortalOutcome({ repo }, job, { state: "failed", reason: UNCONFIRMED_SUBMIT, url });
+      continue;
+    }
+    const { form: _replaced, ...others } = parsePendingData(job.pendingData)?.channels ?? {};
     repo.update(job.id, {
       state: "failed",
       reason: `form: ${UNCONFIRMED_SUBMIT}`,
       pendingQuestion: null,
       pendingData: JSON.stringify({
         kind: "channels",
-        channels: { ...(email ? { email } : {}), form: { state: "failed", reason: UNCONFIRMED_SUBMIT } },
+        channels: { ...others, form: { state: "failed", reason: UNCONFIRMED_SUBMIT } },
       } satisfies PendingData),
     });
   }
@@ -663,7 +803,7 @@ function resumePlan(data: PendingData | null, override?: Partial<ChannelPlan>): 
     const memo = data?.channels?.[name];
     return name === asking || !memo || memo.state === "needs_input" ? "run" : memo;
   };
-  return { email: reuse("email"), form: reuse("form"), ...override };
+  return { email: reuse("email"), form: reuse("form"), portal: reuse("portal"), ...override };
 }
 
 async function answerQuestionNow(
@@ -755,33 +895,92 @@ async function retryFormOnceNow(jobId: number, deps: PipelineDeps): Promise<JobR
   if (!canRetryFormOnce(job, deps.repo.applicationsFor(jobId), false)) {
     throw new RetryError("The form can't be retried: it did not end unconfirmed, or its one retry is used.");
   }
-  const email = parsePendingData(job.pendingData)?.channels?.email ?? { state: "skipped" as const, reason: null };
-  const plan: ChannelPlan = { email, form: "run" };
+  const channels = parsePendingData(job.pendingData)?.channels;
+  const plan: ChannelPlan = { email: channels?.email ?? SKIPPED, form: "run", portal: channels?.portal ?? SKIPPED };
   return guarded(deps, jobId, () =>
-    runChannels(job, storedTriage(job), deps, plan, { allowUnconfirmedRetry: true }),
+    runChannels(job, storedTriage(job), deps, plan, { form: { allowUnconfirmedRetry: true } }),
   );
+}
+
+const SKIPPED: ChannelMemo = { state: "skipped", reason: null };
+
+/**
+ * True when the user may retry the portal application by hand: the job failed, a portal submit of
+ * it may have gone through (unconfirmed), and "Retry portal once" was not used yet. Read from the
+ * applications table, like the form's one retry. Never while practice mode is on.
+ */
+export function canRetryPortalOnce(job: JobRow, applications: ApplicationRow[], practiceMode: boolean): boolean {
+  return (
+    !practiceMode &&
+    job.state === "failed" &&
+    unconfirmedPortalRows(applications).length > 0 &&
+    !portalRetryUsed(applications)
+  );
+}
+
+/**
+ * The "Retry portal once" button: queues one new portal task for a job whose portal submit was
+ * unconfirmed (the user checked the portal and it did not go through). The email and form
+ * channels stay as they were. Throws RetryError when it is not allowed.
+ */
+export function retryPortalOnce(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+  return exclusiveRun(deps, () => retryPortalOnceNow(jobId, deps));
+}
+
+async function retryPortalOnceNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+  const job = mustGetJob(jobId, deps);
+  if (deps.getSettings().practiceMode) {
+    throw new RetryError("Turn practice mode off in Setup first: Retry portal once is for a real application.");
+  }
+  if (!portalActive(deps)) throw new RetryError("Turn portal applications on in Setup first.");
+  if (!canRetryPortalOnce(job, deps.repo.applicationsFor(jobId), false)) {
+    throw new RetryError("The portal application can't be retried: it did not end unconfirmed, or its one retry is used.");
+  }
+  const triage = storedTriage(job);
+  if (portalUrlOf(job, triage) === null) throw new RetryError("This job has no portal page to retry.");
+  const channels = parsePendingData(job.pendingData)?.channels;
+  const plan: ChannelPlan = { email: channels?.email ?? SKIPPED, form: channels?.form ?? SKIPPED, portal: "run" };
+  return guarded(deps, jobId, () => runChannels(job, triage, deps, plan, { portal: { allowUnconfirmedRetry: true } }));
 }
 
 /**
  * Runs the career-form channel of a job now and keeps what the email channel recorded. Used when a
  * portal page points to the company's own site (the portal hand-off adds that link to the job's
- * apply links first). The form channel applies its own dedup, cap and unconfirmed-submit rules.
+ * apply links first): the portal is recorded as handed over, so it is not queued again. The form
+ * channel applies its own dedup, cap and unconfirmed-submit rules.
  */
 export function runFormChannel(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   return exclusiveRun(deps, async () => {
     const job = mustGetJob(jobId, deps);
-    const email = parsePendingData(job.pendingData)?.channels?.email ?? { state: "skipped" as const, reason: null };
-    return guarded(deps, jobId, () => runChannels(job, storedTriage(job), deps, { email, form: "run" }));
+    const email = parsePendingData(job.pendingData)?.channels?.email ?? SKIPPED;
+    const plan: ChannelPlan = { email, form: "run", portal: { state: "skipped", reason: PORTAL_HANDED_TO_FORM } };
+    return guarded(deps, jobId, () => runChannels(job, storedTriage(job), deps, plan));
   });
 }
 
 /**
- * The user may record a form application as done by hand when the tool handed it over, or when a
- * submit was unconfirmed and they checked the site themselves (D4).
+ * The user may record an application as done by hand when the tool handed it over, or when a form
+ * or portal submit was unconfirmed and they checked the site themselves (D4).
  */
 export function canMarkDone(job: JobRow, applications: ApplicationRow[]): boolean {
   if (job.state === "needs_user") return true;
-  return job.state === "failed" && formRetriesAfterUnconfirmed(applications) !== null;
+  if (job.state !== "failed") return false;
+  return formRetriesAfterUnconfirmed(applications) !== null || portalAwaitsCheck(job, applications);
+}
+
+/** The portal channel failed with a submit that may have gone out, and the user has not recorded it yet. */
+function portalAwaitsCheck(job: JobRow, applications: ApplicationRow[]): boolean {
+  return parsePendingData(job.pendingData)?.channels?.portal?.state === "failed" && unconfirmedPortalRows(applications).length > 0;
+}
+
+/** Which channel "Mark as done" records: the one that handed the job over, the form when unsure (Phase 2). */
+function markDoneChannel(job: JobRow, applications: ApplicationRow[]): "form" | "portal" {
+  const channels = parsePendingData(job.pendingData)?.channels;
+  if (job.state === "needs_user") {
+    return channels?.form?.state !== "needs_user" && channels?.portal?.state === "needs_user" ? "portal" : "form";
+  }
+  if (channels?.form?.state === "failed" && channels.form.reason === UNCONFIRMED_SUBMIT) return "form";
+  return portalAwaitsCheck(job, applications) ? "portal" : "form";
 }
 
 /**
@@ -804,33 +1003,50 @@ function parseJsonOrNull(json: string | null): unknown {
 }
 
 /**
- * "Mark as done" (the job page and the Telegram button): records the form as sent by the user
- * and sets only the form channel to sent/done_by_user. What the email channel recorded stays, so a
- * capped or failed email still waits for the sweep or the Retry button. Runs in the pipeline
- * queue, so it never interleaves with a run of the same job. Throws RetryError when the job is not
- * waiting for the user.
+ * "Mark as done" (the job page and the Telegram button): records the application the tool handed
+ * over (the form, or the portal when the portal handed it over) as sent by the user and sets only
+ * that channel to sent/done_by_user. What the other channels recorded stays, so a capped or failed
+ * email still waits for the sweep or the Retry button. Runs in the pipeline queue, so it never
+ * interleaves with a run of the same job. Throws RetryError when the job is not waiting for the user.
  */
 export function markFormDone(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   return exclusiveRun(deps, async () => {
     const job = mustGetJob(jobId, deps);
-    if (!canMarkDone(job, deps.repo.applicationsFor(jobId))) throw new RetryError("This job is not waiting for you.");
-    const target = markDoneTarget(job);
+    const applications = deps.repo.applicationsFor(jobId);
+    if (!canMarkDone(job, applications)) throw new RetryError("This job is not waiting for you.");
+    const channel = markDoneChannel(job, applications);
+    const current = parsePendingData(job.pendingData)?.channels ?? {};
+    const done = { state: "sent" as const, reason: "done_by_user" };
+    const portalUrl = channel === "portal" ? (current.portal?.url ?? portalUrlOfJob(job)) : null;
     // Recorded as sent so dedup sees it; countSentToday leaves it out of the daily cap because of markedByUser.
     deps.repo.recordApplication({
       jobId,
-      channel: "form",
-      target,
+      channel,
+      target: channel === "form" ? markDoneTarget(job) : portalTarget(portalUrl),
       status: "sent",
       payloadJson: JSON.stringify({ markedByUser: true }),
       error: null,
     });
-    const channels = { ...parsePendingData(job.pendingData)?.channels, form: { state: "sent" as const, reason: "done_by_user" } };
-    const ran: Ran[] = [];
-    if (channels.email) ran.push({ name: "email", result: channels.email });
-    ran.push({ name: "form", result: channels.form });
-    const { state, reason } = aggregate(ran);
+    const channels: Channels =
+      channel === "form" ? { ...current, form: done } : { ...current, portal: { ...done, url: portalUrl ?? "" } };
+    const { state, reason } = aggregate(ranFrom(channels));
     return finish(deps, jobId, { state, reason, pendingData: { kind: "channels", channels } });
   });
+}
+
+function portalUrlOfJob(job: JobRow): string | null {
+  const parsed = TriageSchema.safeParse(parseJsonOrNull(job.triageJson));
+  return parsed.success ? portalUrlOf(job, parsed.data) : null;
+}
+
+/** The portal target "Mark as done" records, the same way decide stores it (or "manual"). */
+function portalTarget(url: string | null): string {
+  if (url === null) return "manual";
+  try {
+    return formTarget(new URL(url));
+  } catch {
+    return "manual";
+  }
 }
 
 export function retryJob(jobId: number, deps: PipelineDeps): Promise<JobRow> {
@@ -861,11 +1077,19 @@ async function retryJobNow(jobId: number, deps: PipelineDeps): Promise<JobRow> {
   // so a lost memo cannot open the form either.
   // A memo that would otherwise re-run (a form retry that hit the cap) goes back to unconfirmed, so
   // the job shows "Retry form once" again instead of waiting on the sweep forever.
-  const unconfirmed = formRetriesAfterUnconfirmed(deps.repo.applicationsFor(jobId)) !== null;
-  const keptForm = (memo: ChannelMemo | undefined): ChannelMemo =>
+  const applications = deps.repo.applicationsFor(jobId);
+  const unconfirmed = formRetriesAfterUnconfirmed(applications) !== null;
+  const kept = (memo: ChannelMemo | undefined): ChannelMemo =>
     memo && (memo.state === "failed" || again(memo) !== "run") ? memo : { state: "failed", reason: UNCONFIRMED_SUBMIT };
   // A hand-off found before any submit click runs again: the user may have fixed the cause.
-  const form = unconfirmed ? keptForm(memos?.form) : retryableHandoff(memos?.form) ? "run" : again(memos?.form);
-  const plan: ChannelPlan = { email: again(memos?.email), form };
+  const form = unconfirmed ? kept(memos?.form) : retryableHandoff(memos?.form) ? "run" : again(memos?.form);
+  // The same for the portal: a submit that may have gone out is only ever retried by "Retry portal once".
+  const portalUnconfirmed = unconfirmedPortalRows(applications).length > 0;
+  const portal = portalUnconfirmed
+    ? kept(memos?.portal)
+    : retryablePortalHandoff(memos?.portal)
+      ? "run"
+      : again(memos?.portal);
+  const plan: ChannelPlan = { email: again(memos?.email), form, portal };
   return guarded(deps, jobId, () => runChannels(job, storedTriage(job), deps, plan));
 }

@@ -337,18 +337,22 @@ export class JobRepo {
    * True when any job with this dedup key has a portal application that blocks a new one: sent,
    * still submitting, or failed unconfirmed (it may have gone through, and a portal task is never
    * re-run by itself); a practiced one counts only when `includePracticed` is set. The job itself is
-   * included on purpose: unlike forms, a portal application has no automatic or one-time retry.
+   * included unless `excludeJobId` names it: a portal application is never retried automatically.
+   * An unconfirmed row that the user's one "Retry portal once" took over (`retryTaskId` in its
+   * payload) no longer blocks: the user checked that it did not go through.
    */
-  hasPortalApplication(dedupKey: string, includePracticed: boolean): boolean {
+  hasPortalApplication(dedupKey: string, includePracticed: boolean, excludeJobId?: number): boolean {
     const row = this.db
       .prepare(
         `SELECT 1 AS hit FROM applications a JOIN jobs j ON j.id = a.job_id
-         WHERE j.dedup_key = ? AND a.channel = 'portal'
+         WHERE j.dedup_key = ? AND (? IS NULL OR j.id != ?) AND a.channel = 'portal'
          AND (a.status IN (${countedStatuses(includePracticed)}) OR a.status = 'submitting' OR (a.status = 'failed'
-           AND CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json, '$.outcome') = 'unconfirmed' ELSE 0 END))
+           AND CASE WHEN json_valid(a.payload_json)
+             THEN json_extract(a.payload_json, '$.outcome') = 'unconfirmed' AND json_extract(a.payload_json, '$.retryTaskId') IS NULL
+             ELSE 0 END))
          LIMIT 1`,
       )
-      .get(dedupKey);
+      .get(dedupKey, excludeJobId ?? null, excludeJobId ?? null);
     return row !== undefined;
   }
 
@@ -374,7 +378,9 @@ export class JobRepo {
   /**
    * Counts real sends (not practice runs or failures) inside the local calendar day of `now`.
    * A row the user marked as done by hand ({ "markedByUser": true }) is not a send by the tool, so
-   * it stays out of the daily cap; dedup (hasApplication, appliedElsewhere) still counts it.
+   * it stays out of the daily cap; dedup (hasApplication, appliedElsewhere) still counts it. The
+   * same goes for a portal row recorded because the portal showed the role as applied to before
+   * ({ "alreadyApplied": true }).
    */
   countSentToday(channel: Channel, now: Date): number {
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -383,7 +389,9 @@ export class JobRepo {
       .prepare(
         `SELECT COUNT(*) AS n FROM applications
          WHERE channel = ? AND status = 'sent' AND created_at >= ? AND created_at < ?
-         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.markedByUser') IS NOT 1 ELSE 1 END`,
+         AND CASE WHEN json_valid(payload_json)
+           THEN json_extract(payload_json, '$.markedByUser') IS NOT 1 AND json_extract(payload_json, '$.alreadyApplied') IS NOT 1
+           ELSE 1 END`,
       )
       .get(channel, start.toISOString(), end.toISOString()) as { n: number } | undefined;
     return row?.n ?? 0;

@@ -277,6 +277,52 @@ describe("JobRepo", () => {
     expect(repo.hasPortalApplication("acme|qa", true)).toBe(false);
   });
 
+  test("countSentToday leaves out portal rows recorded for a role that was already applied to", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo, "first");
+    const rec = (payloadJson: string) =>
+      repo.recordApplication({ jobId: job.id, channel: "portal", target: "https://www.naukri.com/j/1", status: "sent", payloadJson, error: null });
+    rec(JSON.stringify({ alreadyApplied: true }));
+    expect(repo.countSentToday("portal", new Date())).toBe(0);
+    rec(JSON.stringify({ alreadyApplied: false }));
+    rec(JSON.stringify({ byUser: true }));
+    expect(repo.countSentToday("portal", new Date())).toBe(2);
+  });
+
+  test("hasPortalApplication can leave one job out, and skips unconfirmed rows a portal retry took over", () => {
+    const { repo } = newRepo();
+    const first = newJob(repo, "first");
+    const second = newJob(repo, "second");
+    repo.update(first.id, { dedupKey: "acme|dev" });
+    repo.update(second.id, { dedupKey: "acme|dev" });
+    const unconfirmed = repo.recordApplication({
+      jobId: first.id,
+      channel: "portal",
+      target: "https://www.naukri.com/j/1",
+      status: "failed",
+      payloadJson: JSON.stringify({ outcome: "unconfirmed" }),
+      error: "unconfirmed_submit",
+    });
+    expect(repo.hasPortalApplication("acme|dev", false)).toBe(true);
+    expect(repo.hasPortalApplication("acme|dev", false, first.id)).toBe(false);
+    expect(repo.hasPortalApplication("acme|dev", false, second.id)).toBe(true);
+
+    repo.updateApplication(unconfirmed.id, { payloadJson: JSON.stringify({ outcome: "unconfirmed", retryTaskId: 7 }) });
+    expect(repo.hasPortalApplication("acme|dev", false)).toBe(false);
+
+    // A sent row still blocks, whatever its payload says.
+    repo.recordApplication({
+      jobId: first.id,
+      channel: "portal",
+      target: "https://www.naukri.com/j/1",
+      status: "sent",
+      payloadJson: JSON.stringify({ retryTaskId: 7 }),
+      error: null,
+    });
+    expect(repo.hasPortalApplication("acme|dev", false)).toBe(true);
+    expect(repo.hasPortalApplication("acme|dev", false, first.id)).toBe(false);
+  });
+
   test("hasFormApplication keys on company and role only, not on the apply address", () => {
     const { repo } = newRepo();
     const job = newJob(repo, "first");

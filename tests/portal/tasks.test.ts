@@ -372,3 +372,36 @@ describe("PortalTaskRepo.expireStale", () => {
     expect(tasks.get(task.id)?.status).toBe("done");
   });
 });
+
+describe("PortalTaskRepo after a restart", () => {
+  test("failHandedOut closes every task that was handed out and leaves queued ones in the queue", () => {
+    const { tasks, job } = setup();
+    const running = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    const queued = tasks.create({ jobId: job(), url: URL2, mode: "auto" }, T0);
+    const finished = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    // Closed long ago, so pacing does not hold the next one back.
+    tasks.close(finished.id, "done", at(-3_600_000));
+    expect(tasks.nextOpen(at(0), 90)?.id).toBe(running.id);
+    tasks.record(running.id, "waiting_for_user", at(1000));
+
+    const closed = tasks.failHandedOut(at(2000));
+    // The task is returned as it was, so the caller can see the step it stopped at.
+    expect(closed).toEqual([expect.objectContaining({ id: running.id, status: "open", step: "waiting_for_user" })]);
+    expect(tasks.get(running.id)?.status).toBe("failed");
+    expect(tasks.get(queued.id)?.status).toBe("open");
+    expect(tasks.get(finished.id)?.status).toBe("done");
+    // Never handed out again.
+    expect(tasks.nextOpen(at(10 * 60_000), 90)?.id).toBe(queued.id);
+    expect(tasks.failHandedOut(at(20 * 60_000)).map((t) => t.id)).toEqual([queued.id]);
+  });
+
+  test("hasOpen tells whether a job still has a queued or running task", () => {
+    const { tasks, job } = setup();
+    const jobId = job();
+    expect(tasks.hasOpen(jobId)).toBe(false);
+    const task = tasks.create({ jobId, url: URL1, mode: "auto" }, T0);
+    expect(tasks.hasOpen(jobId)).toBe(true);
+    tasks.close(task.id, "failed", T0);
+    expect(tasks.hasOpen(jobId)).toBe(false);
+  });
+});

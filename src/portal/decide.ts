@@ -18,10 +18,10 @@
  *   - `click_apply` writes it (record before the click), without a `submitted` mark. Naukri may treat
  *     the click as a direct apply, so the next report may be the confirmation, or the questions.
  *   - the first `submit` marks it `submitted` (writing it first when the questions showed before any
- *     click). From then on the confirmation is the only report that can lead anywhere but a stop:
- *     the same questions again (a validation error), different questions, the Apply or Applied
- *     button, an unknown page, a login page, all end the task as an unconfirmed submit
- *     (`portal: unconfirmed_submit`) and never a second submit.
+ *     click). From then on the confirmation (or the "Applied" button, which Naukri may show
+ *     instead) is the only report that can lead anywhere but a stop: the same questions again (a
+ *     validation error), different questions, the Apply button, an unknown page, a login page, all
+ *     end the task as an unconfirmed submit (`portal: unconfirmed_submit`) and never a second submit.
  * The mark is stored on the row itself, so a restart in between keeps it.
  *
  * Pacing between two portal applications is enforced where tasks are handed out
@@ -31,7 +31,6 @@
  * Every decision runs inside the pipeline's exclusive queue, so its dedup check and its write-ahead
  * row cannot interleave with another decision or a pipeline run.
  */
-import { z } from "zod";
 import { TriageSchema, type Triage } from "../ai/types.js";
 import type { ApplicationRow, JobRow, JobState } from "../db/jobs.js";
 import type { FieldDescriptor } from "../forms/fields.js";
@@ -45,6 +44,7 @@ import {
   dedupKeyFor,
   exclusive,
   failureReason,
+  recordPortalOutcome,
   runFormChannel,
   tellStateChange,
   type PipelineDeps,
@@ -110,19 +110,9 @@ export type PortalDecideDeps = PipelineDeps & {
   startFormChannel?: (jobId: number) => Promise<unknown>;
 };
 
-const PortalMemoSchema = z.object({
-  portal: z.object({ state: z.string(), reason: z.string().nullable(), url: z.string() }),
-});
-
 /** How the portal channel last ended for a job (stored with its pending data), or null. */
 export function portalMemoOf(job: JobRow): { state: string; reason: string | null; url: string } | null {
-  if (job.pendingData === null) return null;
-  try {
-    const parsed = PortalMemoSchema.safeParse(JSON.parse(job.pendingData));
-    return parsed.success ? parsed.data.portal : null;
-  } catch {
-    return null;
-  }
+  return channelMemosOf(job).portal ?? null;
 }
 
 type Mode = "off" | "practice" | "assisted" | "auto";
@@ -205,7 +195,7 @@ async function decideForTask(
   if (job === null) return { action: { type: "stop", reason: "job_missing" } };
   const ownRow = ownSubmittingRow(deps, job.id, task.id);
   // The submit has gone out: only the confirmation may go on, everything else is an unconfirmed submit.
-  if (ownRow !== null && isSubmitted(ownRow) && observation.kind !== "confirmation") {
+  if (ownRow !== null && isSubmitted(ownRow) && !confirmsApplication(observation)) {
     return unconfirmedSubmit(deps, job, task, ownRow, "no_confirmation_after_submit");
   }
   const target = targetOf(task.url);
@@ -466,6 +456,11 @@ function writeAhead(ctx: Ctx): void {
   });
 }
 
+/** After a submit, the confirmation or the "Applied" button both say the application went through. */
+function confirmsApplication(observation: PortalObservation): boolean {
+  return observation.kind === "confirmation" || (observation.kind === "apply_button" && observation.button === "applied");
+}
+
 /** The row of a task whose `submit` action has been handed out: the page may have sent the application. */
 function isSubmitted(row: ApplicationRow): boolean {
   return payloadOf(row)["submitted"] === true;
@@ -513,9 +508,6 @@ function closeOwnRow(
   });
 }
 
-/** The reason a job carries when a portal submit may have gone out and nobody saw the result. */
-const PORTAL_UNCONFIRMED_SUBMIT = `portal: ${UNCONFIRMED_SUBMIT}`;
-
 /** Closes `row` as an unconfirmed submit and fails its job. Used by the decision and by the API's stops. */
 function unconfirmedSubmit(
   deps: PipelineDeps,
@@ -531,11 +523,7 @@ function unconfirmedSubmit(
   });
   return {
     action: { type: "stop", reason: "portal_unconfirmed" },
-    job: writeOutcome(deps, job, task, {
-      state: "failed",
-      reason: UNCONFIRMED_SUBMIT,
-      jobReason: PORTAL_UNCONFIRMED_SUBMIT,
-    }),
+    job: writeOutcome(deps, job, task, { state: "failed", reason: UNCONFIRMED_SUBMIT }),
   };
 }
 
@@ -642,8 +630,6 @@ function toUser(deps: PortalDecideDeps, job: JobRow, task: PortalTaskRow, reason
 type Outcome = {
   state: JobState;
   reason: string | null;
-  /** The reason shown on the job when it differs from the portal's own (`reason`). */
-  jobReason?: string;
   question?: string;
   pending?: { kind: "fact_check"; items: string[] } | { kind: "question" };
 };
@@ -655,21 +641,12 @@ function settle(ctx: Ctx, outcome: Outcome): JobRow {
 
 /**
  * Stores the portal outcome on the job. What the email and form channels recorded is kept; the
- * portal's own result (with the job page link the user may need) goes next to it as `portal`.
+ * portal's own result (with the job page link the user may need) goes next to it, and the job takes
+ * the combined state of all channels (the portal's reason reads `portal: <reason>` there). A
+ * portal question becomes the job's question, so the answer resumes the portal channel.
  */
 function writeOutcome(deps: PipelineDeps, job: JobRow, task: PortalTaskRow, outcome: Outcome): JobRow {
-  const memo = {
-    channels: channelMemosOf(job),
-    portal: { state: outcome.state, reason: outcome.reason, url: task.url },
-  };
-  const waiting = outcome.state === "needs_input";
-  const pendingData = waiting ? { ...(outcome.pending ?? { kind: "question" }), ...memo } : { kind: "channels", ...memo };
-  return deps.repo.update(job.id, {
-    state: outcome.state,
-    reason: outcome.jobReason ?? outcome.reason,
-    pendingQuestion: waiting ? (outcome.question ?? null) : null,
-    pendingData: JSON.stringify(pendingData),
-  });
+  return recordPortalOutcome(deps, job, { ...outcome, url: task.url });
 }
 
 // ---------------------------------------------------------------------------------------------

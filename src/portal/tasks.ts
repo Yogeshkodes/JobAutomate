@@ -215,6 +215,32 @@ export class PortalTaskRepo {
     return Number(res.changes) > 0;
   }
 
+  /** True while the job has a task that is queued or running. */
+  hasOpen(jobId: number): boolean {
+    return this.db.prepare("SELECT 1 AS hit FROM portal_tasks WHERE job_id = ? AND status = 'open' LIMIT 1").get(jobId) !== undefined;
+  }
+
+  /**
+   * For startup: leases live in memory, so a task that was handed out before the app stopped has
+   * nobody driving it, and its page may be half done. Every such task (open and handed out) is
+   * failed and returned as it was (its step tells the caller where it stopped). Tasks still waiting
+   * in the queue stay. The failed ones are never handed out again.
+   */
+  failHandedOut(now: Date): PortalTaskRow[] {
+    const handedOut = this.db
+      .prepare("SELECT * FROM portal_tasks WHERE status = 'open' AND last_action_at IS NOT NULL ORDER BY id")
+      .all()
+      .map(toTask);
+    const fail = this.db.prepare("UPDATE portal_tasks SET status = 'failed', last_action_at = ? WHERE id = ? AND status = 'open'");
+    const failed: PortalTaskRow[] = [];
+    for (const task of handedOut) {
+      if (Number(fail.run(iso(now), task.id).changes) === 0) continue;
+      this.leases.delete(task.id);
+      failed.push(task);
+    }
+    return failed;
+  }
+
   /** Times out every open task whose deadline has passed and returns them, so the caller can fail their jobs. */
   expireStale(now: Date): PortalTaskRow[] {
     const stale = this.db

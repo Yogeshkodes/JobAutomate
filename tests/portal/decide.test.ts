@@ -289,7 +289,7 @@ describe("decidePortalAction: modes", () => {
 
     expect(await t.report(t.newTask(job), APPLY)).toEqual({ type: "stop", reason: "duplicate" });
     expect(t.portalApps(job.id)).toEqual([]);
-    expect(t.job(job.id)).toMatchObject({ state: "dropped", reason: "duplicate" });
+    expect(t.job(job.id)).toMatchObject({ state: "dropped", reason: "portal: duplicate" });
   });
 
   test("a task created as auto runs assisted when the setting is assisted", async () => {
@@ -344,7 +344,7 @@ describe("decidePortalAction: page states", () => {
     expect(action).toEqual({ type: "stop", reason: "needs_user" });
     expect(t.handOffs).toEqual([]);
     const stored = t.job(job.id);
-    expect(stored).toMatchObject({ state: "needs_user", reason: "portal_company_site" });
+    expect(stored).toMatchObject({ state: "needs_user", reason: "portal: portal_company_site" });
     expect(portalMemoOf(stored)).toEqual({ state: "needs_user", reason: "portal_company_site", url: JOB_URL });
   });
 
@@ -359,7 +359,7 @@ describe("decidePortalAction: page states", () => {
     });
     expect(action).toEqual({ type: "stop", reason: "needs_user" });
     expect(t.handOffs).toEqual([]);
-    expect(t.job(job.id).reason).toBe("portal_company_site");
+    expect(t.job(job.id).reason).toBe("portal: portal_company_site");
   });
 
   test("the company-site hand-off runs the real form channel after the decision", async () => {
@@ -383,7 +383,7 @@ describe("decidePortalAction: page states", () => {
     const job = t.newJob();
 
     expect(await t.report(t.newTask(job), { kind: "login" })).toEqual({ type: "stop", reason: "needs_user" });
-    expect(t.job(job.id)).toMatchObject({ state: "needs_user", reason: "portal_login_required" });
+    expect(t.job(job.id)).toMatchObject({ state: "needs_user", reason: "portal: portal_login_required" });
     expect(t.stateChanges.at(-1)?.state).toBe("needs_user");
   });
 
@@ -398,7 +398,7 @@ describe("decidePortalAction: page states", () => {
     const observation: PortalObservation = note === undefined ? { kind: "unknown" } : { kind: "unknown", note };
 
     expect(await t.report(t.newTask(job), observation)).toEqual({ type: "stop", reason: "needs_user" });
-    expect(t.job(job.id)).toMatchObject({ state: "needs_user", reason });
+    expect(t.job(job.id)).toMatchObject({ state: "needs_user", reason: `portal: ${reason}` });
   });
 });
 
@@ -459,6 +459,19 @@ describe("decidePortalAction: auto mode", () => {
       expect(t.job(job.id).state).toBe("sent");
     });
 
+    test("the Applied button after the submit counts as the confirmation: sent on the same row", async () => {
+      const t = setup();
+      const { job, task } = await submitted(t);
+
+      expect(await t.report(task, { kind: "apply_button", button: "applied" })).toEqual({ type: "done" });
+      const rows = t.portalApps(job.id);
+      expect(rows.map((a) => a.status)).toEqual(["sent"]);
+      expect(t.payload(rows[0])).toMatchObject({ taskId: task.id, outcome: "sent", submitted: true });
+      expect(t.payload(rows[0])).not.toHaveProperty("alreadyApplied");
+      expect(t.job(job.id)).toMatchObject({ state: "sent", reason: null });
+      expect(t.repo.countSentToday("portal", new Date())).toBe(1);
+    });
+
     test("a validation-error loop (the same questions again) gives exactly one submit, then stops", async () => {
       const t = setup();
       const { job, task, seen } = await submitted(t);
@@ -482,7 +495,6 @@ describe("decidePortalAction: auto mode", () => {
 
     test.each<[string, PortalObservation]>([
       ["the Apply button again", APPLY],
-      ["the Applied button", { kind: "apply_button", button: "applied" }],
       ["a company-site button", { kind: "apply_button", button: "company_site", companyUrl: COMPANY_URL }],
       ["an unknown page", { kind: "unknown" }],
       ["a page that changed", { kind: "unknown", note: "page_changed" }],
@@ -574,7 +586,7 @@ describe("decidePortalAction: auto mode", () => {
 
     expect(await t.report(t.newTask(job), APPLY)).toEqual({ type: "stop", reason: "duplicate" });
     expect(t.portalApps(job.id)).toEqual([]);
-    expect(t.job(job.id)).toMatchObject({ state: "dropped", reason: "duplicate" });
+    expect(t.job(job.id)).toMatchObject({ state: "dropped", reason: "portal: duplicate" });
   });
 
   test("dedup: another job's unconfirmed portal submit blocks the click too", async () => {
@@ -665,7 +677,7 @@ describe("decidePortalAction: auto mode", () => {
       type: "stop",
       reason: FACT_CHECK_UNRESOLVED,
     });
-    expect(t.job(job.id)).toMatchObject({ state: "failed", reason: FACT_CHECK_UNRESOLVED });
+    expect(t.job(job.id)).toMatchObject({ state: "failed", reason: `portal: ${FACT_CHECK_UNRESOLVED}` });
   });
 
   test("a required resume upload cannot be done through the portal: hands over", async () => {
@@ -676,7 +688,7 @@ describe("decidePortalAction: auto mode", () => {
     await t.report(task, APPLY);
     const action = await t.report(task, questions([q("q6", "Upload your resume", { kind: "file" })]));
     expect(action).toEqual({ type: "stop", reason: "needs_user" });
-    expect(t.job(job.id).reason).toBe("portal_file_upload");
+    expect(t.job(job.id).reason).toBe("portal: portal_file_upload");
   });
 
   test("the questions changed after answering: stops, never submits", async () => {
@@ -688,7 +700,7 @@ describe("decidePortalAction: auto mode", () => {
     await t.report(task, questions([q("q1", "Full name")]));
     const action = await t.report(task, questions([q("q9", "Notice period")]));
     expect(action).toEqual({ type: "stop", reason: "needs_user" });
-    expect(t.job(job.id).reason).toBe("portal_page_changed");
+    expect(t.job(job.id).reason).toBe("portal: portal_page_changed");
   });
 
   test.each(["fill_failed", "page_changed"])(
@@ -717,7 +729,7 @@ describe("decidePortalAction: auto mode", () => {
 
     await t.report(task, APPLY);
     expect(await t.report(task, APPLY)).toEqual({ type: "stop", reason: "needs_user" });
-    expect(t.job(job.id)).toMatchObject({ state: "needs_user", reason: "portal_unconfirmed" });
+    expect(t.job(job.id)).toMatchObject({ state: "needs_user", reason: "portal: portal_unconfirmed" });
     expect(t.payload(t.portalApps(job.id)[0])).toMatchObject({ outcome: "unconfirmed" });
   });
 
@@ -734,7 +746,7 @@ describe("decidePortalAction: auto mode", () => {
     });
 
     expect(await t.report(t.newTask(job), APPLY)).toEqual({ type: "stop", reason: "needs_user" });
-    expect(t.job(job.id).reason).toBe("portal_unconfirmed");
+    expect(t.job(job.id).reason).toBe("portal: portal_unconfirmed");
     expect(t.portalApps(job.id)).toHaveLength(1);
   });
 
