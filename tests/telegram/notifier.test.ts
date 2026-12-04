@@ -845,6 +845,52 @@ describe("Telegram is optional", () => {
     expect(h.state.listPendingDeliveries()).toEqual([]);
   });
 
+  test("a question that appears while the bot has no client is queued for the next sweep (final review M-a)", async () => {
+    const h = harness({ noClient: true });
+    h.setSecrets({ ...SECRETS, telegramBotToken: "123:abc" });
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const job = await h.submit();
+    expect(job.state).toBe("needs_input");
+    expect(h.client.sent).toEqual([]);
+    expect(h.state.listPendingDeliveries()).toEqual([job.id]);
+  });
+
+  test("a hand-off that appears before pairing is queued too", async () => {
+    const h = harness({ unpaired: true });
+    h.setSecrets({ ...SECRETS, telegramBotToken: "123:abc", telegramChatId: undefined });
+    const job = handoffJob(h);
+    await h.notifier.onStateChange(job);
+    expect(h.client.sent).toEqual([]);
+    expect(h.state.listPendingDeliveries()).toEqual([job.id]);
+  });
+
+  test("the queued question goes out on the sweep once the bot is back", async () => {
+    const down = harness({ noClient: true });
+    down.setSecrets({ ...SECRETS, telegramBotToken: "123:abc" });
+    down.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const job = await down.submit();
+    expect(down.state.listPendingDeliveries()).toEqual([job.id]);
+
+    const up = createNotifier({
+      getClient: () => down.client,
+      state: down.state,
+      getSecrets: () => ({ ...SECRETS, telegramBotToken: "123:abc" }),
+      pipeline: down.pipeline,
+    });
+    await up.sweep(new Date());
+    expect(down.client.sent.map((s) => s.text).join("\n")).toContain("notice period");
+    expect(down.state.listPendingDeliveries()).toEqual([]);
+  });
+
+  test("an outcome with no client is not queued: only questions and hand-offs are redelivered", async () => {
+    const h = harness({ noClient: true });
+    h.setSecrets({ ...SECRETS, telegramBotToken: "123:abc" });
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: null };
+    const job = await h.submit();
+    expect(job.state).not.toBe("needs_input");
+    expect(h.state.listPendingDeliveries()).toEqual([]);
+  });
+
   test("without secrets at all nothing is sent", async () => {
     const h = harness();
     h.setSecrets(null);

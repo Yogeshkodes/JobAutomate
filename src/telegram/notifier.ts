@@ -418,6 +418,23 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     state.removePendingDelivery(job.id);
   }
 
+  /**
+   * No client or no bound chat right now (the bot is restarting or shutting down, or nobody is paired
+   * yet) while a bot token is set: a question or hand-off that appears now would otherwise wait for
+   * the 24-hour reminder. Queue it so the next sweep sends it. Pairing clears the queue, since it
+   * belongs to the chat that was just replaced. Without a bot token Telegram is not in use, so
+   * nothing is queued.
+   */
+  function queueIfTelegramIsSetUp(job: JobRow): void {
+    if (deps.getSecrets()?.telegramBotToken === undefined) return;
+    try {
+      const kind = planFor(job).kind;
+      if (kind === "question" || kind === "handoff") state.addPendingDelivery(job.id);
+    } catch (err) {
+      logFailure(`Telegram notification for job ${job.id} could not be queued`, err);
+    }
+  }
+
   // One notification at a time, so two runs finishing close together cannot both send the same message.
   let tail: Promise<void> = Promise.resolve();
 
@@ -430,7 +447,10 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
   function onStateChange(job: JobRow): Promise<void> {
     return serial(async () => {
       const to = target();
-      if (to === null) return;
+      if (to === null) {
+        queueIfTelegramIsSetUp(repo.get(job.id) ?? job);
+        return;
+      }
       try {
         await notify(to, repo.get(job.id) ?? job);
       } catch (err) {
