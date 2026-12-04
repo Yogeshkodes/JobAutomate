@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Careers</title></head>
+<body>
+  <div id="app">Loading...</div>
+  <script>
+    window.addEventListener("load", function () {
+      var parts = [
+        "Platform Engineer at Example Corp.",
+        "Example Corp is hiring a Platform Engineer to run the build and release systems used by around forty developers.",
+        "You will own the continuous integration setup, keep deploys fast and safe, and improve how the team measures reliability.",
+        "We use Node.js, TypeScript, Docker and a managed Kubernetes cluster, and we value clear writing and small, steady changes.",
+        "You should have four or more years of experience running production systems and enjoy working with other engineers.",
+        "The role is remote friendly within India, with an optional desk in our Pune office. Send your resume through the apply button."
+      ];
+      document.getElementById("app").innerHTML = parts.map(function (p) { return "<p>" + p + "</p>"; }).join("");
+    });
+  </script>
+</body>
+</html>

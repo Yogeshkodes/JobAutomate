@@ -1,0 +1,277 @@
+import type { Page } from "playwright";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { launchTestBrowser } from "../../src/browser/browser.js";
+import { openDb } from "../../src/db/db.js";
+import { exclusive, type PipelineDeps } from "../../src/pipeline/processJob.js";
+import { createSearchHttp, type HttpOutcome, type SearchHttp } from "../../src/search/http.js";
+import { MIN_DESCRIPTION_CHARS, isPrivateHost, readJobPage } from "../../src/search/readPage.js";
+import { SearchRepo } from "../../src/search/repo.js";
+import { startFixtureServer, type FixtureServer } from "../helpers/fixtureServer.js";
+
+let server: FixtureServer;
+let browser: Awaited<ReturnType<typeof launchTestBrowser>>;
+
+beforeAll(async () => {
+  browser = await launchTestBrowser();
+});
+afterAll(async () => {
+  await browser.close();
+});
+beforeEach(async () => {
+  server = await startFixtureServer();
+});
+afterEach(async () => {
+  await server.close();
+});
+
+type Opened = { opened: number; closed: number };
+
+function makeOpenPage(counts: Opened) {
+  return vi.fn<PipelineDeps["openPage"]>(async () => {
+    const page: Page = await browser.context.newPage();
+    counts.opened += 1;
+    return {
+      page,
+      close: async () => {
+        await page.close();
+        counts.closed += 1;
+      },
+    };
+  });
+}
+
+function realHttp(): SearchHttp {
+  return createSearchHttp({
+    fetchImpl: (url, init) => fetch(url, init),
+    repo: new SearchRepo(openDb(":memory:")),
+    now: () => new Date(),
+    sleep: async () => undefined,
+    hostGapMs: { "127.0.0.1": 0, localhost: 0 },
+  });
+}
+
+/** A client that answers every GET with `outcome` and records the URLs it was asked for. */
+function stubHttp(outcome: HttpOutcome): { http: SearchHttp; get: ReturnType<typeof vi.fn> } {
+  const get = vi.fn(async () => outcome);
+  return { http: { get, postJson: vi.fn() } as unknown as SearchHttp, get };
+}
+
+const okText = (text: string, url = "https://jobs.example.com/a"): HttpOutcome => ({
+  kind: "ok",
+  status: 200,
+  url,
+  text: `<html><body><p>${text}</p></body></html>`,
+  headers: { get: () => null },
+});
+
+const LONG = "A role description with enough words to be a real posting. ".repeat(12);
+
+describe("readJobPage: fetch first", () => {
+  test("a server page is read with fetch and the browser is not opened", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    const result = await readJobPage(server.url("/search-job.html"), { http: realHttp(), openPage, allowPrivateHosts: true });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.text).toContain("Senior React Developer");
+      expect(result.text).toContain("Five or more years of experience");
+      expect(result.text).not.toContain("<h1>");
+      expect(result.text.length).toBeGreaterThanOrEqual(MIN_DESCRIPTION_CHARS);
+    }
+    expect(openPage).not.toHaveBeenCalled();
+    expect(server.requests.filter((r) => r.url === "/search-job.html")).toHaveLength(1);
+  });
+
+  test("the fetched text is capped", async () => {
+    const stub = stubHttp(okText("word ".repeat(40_000)));
+    const result = await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage: makeOpenPage({ opened: 0, closed: 0 }) });
+    expect(result.ok && result.text.length).toBeLessThanOrEqual(50_000);
+  });
+
+  test("rate limits and errors are reported as error, a 403 as blocked, and the browser stays closed", async () => {
+    const cases: [HttpOutcome, string][] = [
+      [{ kind: "rate_limited", retryAfterMs: 1000 }, "error"],
+      [{ kind: "error", code: "timeout" }, "error"],
+      [{ kind: "error", code: "http_status", status: 404 }, "error"],
+      [{ kind: "blocked", why: "forbidden" }, "blocked"],
+      [{ kind: "blocked", why: "content_signal" }, "blocked"],
+      [{ kind: "not_modified" }, "error"],
+    ];
+    for (const [outcome, reason] of cases) {
+      const counts = { opened: 0, closed: 0 };
+      const openPage = makeOpenPage(counts);
+      const stub = stubHttp(outcome);
+      expect(await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage })).toEqual({ ok: false, reason });
+      expect(openPage).not.toHaveBeenCalled();
+    }
+  });
+
+  test("a bad or non-http URL is an error without a request", async () => {
+    const stub = stubHttp(okText(LONG));
+    for (const url of ["not a url", "ftp://jobs.example.com/a", "javascript:alert(1)", ""]) {
+      expect(await readJobPage(url, { http: stub.http, openPage: makeOpenPage({ opened: 0, closed: 0 }) })).toEqual({ ok: false, reason: "error" });
+    }
+    expect(stub.get).not.toHaveBeenCalled();
+  });
+});
+
+describe("readJobPage: render when the text is thin", () => {
+  test("a JS page is rendered with openPage after fetch gave thin text", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    const result = await readJobPage(server.url("/search-js-job.html"), {
+      http: realHttp(),
+      openPage,
+      allowPrivateHosts: true,
+      renderTimeoutMs: 10_000,
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.text).toContain("Platform Engineer");
+      expect(result.text).toContain("Kubernetes");
+      expect(result.text.length).toBeGreaterThanOrEqual(MIN_DESCRIPTION_CHARS);
+    }
+    expect(openPage).toHaveBeenCalledTimes(1);
+    // Fetch first (one request), then the browser's own request.
+    expect(server.requests.filter((r) => r.url === "/search-js-job.html").length).toBeGreaterThanOrEqual(2);
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+
+  test("still thin after the render is unreadable, and the page is closed", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    const result = await readJobPage(server.url("/neutral.html"), { http: realHttp(), openPage, allowPrivateHosts: true });
+    expect(result).toEqual({ ok: false, reason: "unreadable" });
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+
+  test("the render waits for the pipeline queue (exclusive)", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const busy = exclusive(() => gate);
+    const reading = readJobPage(server.url("/search-js-job.html"), { http: realHttp(), openPage, allowPrivateHosts: true });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(openPage).not.toHaveBeenCalled();
+    release();
+    await busy;
+    const result = await reading;
+    expect(result.ok).toBe(true);
+    expect(openPage).toHaveBeenCalledTimes(1);
+  });
+
+  test("a render that cannot open the browser is an error", async () => {
+    const openPage = vi.fn<PipelineDeps["openPage"]>(async () => {
+      throw new Error("browser crashed with secret detail");
+    });
+    const stub = stubHttp(okText("thin"));
+    expect(await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage })).toEqual({ ok: false, reason: "error" });
+  });
+
+  test("a page that is too slow is an error and is still closed", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    const url = server.url("/slow?ms=4000");
+    const stub = stubHttp(okText("thin", url));
+    const result = await readJobPage(url, { http: stub.http, openPage, allowPrivateHosts: true, renderTimeoutMs: 400 });
+    expect(result).toEqual({ ok: false, reason: "error" });
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+});
+
+describe("readJobPage: refusals", () => {
+  test("LinkedIn is refused without a request", async () => {
+    const stub = stubHttp(okText(LONG));
+    const openPage = makeOpenPage({ opened: 0, closed: 0 });
+    for (const url of [
+      "https://www.linkedin.com/jobs/view/123",
+      "https://LinkedIn.com/jobs",
+      "https://lnkd.in/abc",
+      "https://foo.lnkd.in/abc",
+      "https://www.linkedin.com./jobs/1",
+    ]) {
+      expect(await readJobPage(url, { http: stub.http, openPage })).toEqual({ ok: false, reason: "linkedin" });
+    }
+    expect(stub.get).not.toHaveBeenCalled();
+    expect(openPage).not.toHaveBeenCalled();
+  });
+
+  test("a robots-blocked page is not rendered", async () => {
+    server.robots = "disallow-js-job";
+    const openPage = makeOpenPage({ opened: 0, closed: 0 });
+    const result = await readJobPage(server.url("/search-js-job.html"), { http: realHttp(), openPage, allowPrivateHosts: true });
+    expect(result).toEqual({ ok: false, reason: "blocked" });
+    expect(openPage).not.toHaveBeenCalled();
+    expect(server.requests.some((r) => r.url === "/search-js-job.html")).toBe(false);
+  });
+
+  test("loopback and private hosts are refused without a request, by default", async () => {
+    const stub = stubHttp(okText(LONG));
+    const openPage = makeOpenPage({ opened: 0, closed: 0 });
+    for (const url of [
+      server.url("/search-job.html"),
+      "http://localhost:4477/",
+      "http://app.localhost/",
+      "http://10.0.0.5/jobs",
+      "http://192.168.1.20/jobs",
+      "http://172.16.4.1/jobs",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://0.0.0.0/",
+      "http://2130706433/",
+      "http://0x7f.1/",
+      "http://[::1]/",
+      "http://[::ffff:127.0.0.1]/",
+      "http://[fd00::1]/",
+      "http://[fe80::1]/",
+      "http://intranet/jobs",
+      "http://printer.local/",
+      "http://wiki.internal/",
+    ]) {
+      expect(await readJobPage(url, { http: stub.http, openPage }), url).toEqual({ ok: false, reason: "blocked" });
+    }
+    expect(stub.get).not.toHaveBeenCalled();
+    expect(openPage).not.toHaveBeenCalled();
+  });
+
+  test("a fetch that ended on a private address is discarded", async () => {
+    const stub = stubHttp(okText(LONG, "http://192.168.0.7/secret"));
+    const openPage = makeOpenPage({ opened: 0, closed: 0 });
+    expect(await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage })).toEqual({ ok: false, reason: "blocked" });
+  });
+
+  test("a fetch that ended on LinkedIn is discarded", async () => {
+    const stub = stubHttp(okText(LONG, "https://www.linkedin.com/jobs/view/1"));
+    expect(await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage: makeOpenPage({ opened: 0, closed: 0 }) })).toEqual({ ok: false, reason: "linkedin" });
+  });
+
+  test("the browser is not allowed to follow a redirect to another host", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    const elsewhere = `http://localhost:${new URL(server.url("/")).port}/search-js-job.html`;
+    const start = server.url(`/redirect?to=${encodeURIComponent(elsewhere)}`);
+    const stub = stubHttp(okText("thin", start));
+    const result = await readJobPage(start, { http: stub.http, openPage, allowPrivateHosts: true, renderTimeoutMs: 5_000 });
+    expect(result).toEqual({ ok: false, reason: "blocked" });
+    expect(server.requests.some((r) => r.url === "/search-js-job.html")).toBe(false);
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+
+  test("the browser never reaches LinkedIn through a redirect", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    const start = server.url(`/redirect?to=${encodeURIComponent("https://www.linkedin.com/jobs/view/1")}`);
+    const stub = stubHttp(okText("thin", start));
+    const result = await readJobPage(start, { http: stub.http, openPage, allowPrivateHosts: true, renderTimeoutMs: 5_000 });
+    expect(result).toEqual({ ok: false, reason: "linkedin" });
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+});
+
+describe("isPrivateHost", () => {
+  test("public hosts pass", () => {
+    for (const host of ["jobs.example.com", "careers.capgemini.com", "8.8.8.8", "1.1.1.1", "172.32.0.1", "11.0.0.1", "100.63.0.1", "[2606:4700::1111]"]) {
+      expect(isPrivateHost(new URL(`https://${host}/`)), host).toBe(false);
+    }
+  });
+});
