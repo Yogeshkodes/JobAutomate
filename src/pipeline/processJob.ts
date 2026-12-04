@@ -242,7 +242,7 @@ function finish(deps: PipelineDeps, jobId: number, outcome: Outcome): JobRow {
 
 // Reasons are shown in the UI and stored, so unexpected errors never carry their raw message
 // (it could echo configuration). Known error types already have safe, hand-written messages.
-function failureReason(err: unknown): string {
+export function failureReason(err: unknown): string {
   if (err instanceof AiRefusalError || err instanceof EmailSendError) return err.message;
   if (err instanceof SetupRequiredError) return "Finish setup first.";
   // Anthropic SDK errors carry the server's message text, so only the kind (class or status) is used.
@@ -503,7 +503,7 @@ export class PipelineClosedError extends Error {
   }
 }
 
-function exclusive<T>(run: () => Promise<T>): Promise<T> {
+export function exclusive<T>(run: () => Promise<T>): Promise<T> {
   if (!accepting) return Promise.reject(new PipelineClosedError());
   const result = queue.then(run, run);
   queue = result.catch(() => undefined);
@@ -522,7 +522,7 @@ async function exclusiveRun(deps: PipelineDeps, run: () => Promise<JobRow>): Pro
   return job;
 }
 
-async function tellStateChange(deps: PipelineDeps, job: JobRow): Promise<void> {
+export async function tellStateChange(deps: PipelineDeps, job: JobRow): Promise<void> {
   if (!deps.onStateChange) return;
   try {
     await deps.onStateChange(job);
@@ -760,6 +760,19 @@ async function retryFormOnceNow(jobId: number, deps: PipelineDeps): Promise<JobR
   return guarded(deps, jobId, () =>
     runChannels(job, storedTriage(job), deps, plan, { allowUnconfirmedRetry: true }),
   );
+}
+
+/**
+ * Runs the career-form channel of a job now and keeps what the email channel recorded. Used when a
+ * portal page points to the company's own site (the portal hand-off adds that link to the job's
+ * apply links first). The form channel applies its own dedup, cap and unconfirmed-submit rules.
+ */
+export function runFormChannel(jobId: number, deps: PipelineDeps): Promise<JobRow> {
+  return exclusiveRun(deps, async () => {
+    const job = mustGetJob(jobId, deps);
+    const email = parsePendingData(job.pendingData)?.channels?.email ?? { state: "skipped" as const, reason: null };
+    return guarded(deps, jobId, () => runChannels(job, storedTriage(job), deps, { email, form: "run" }));
+  });
 }
 
 /**
