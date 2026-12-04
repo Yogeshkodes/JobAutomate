@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Ai, EmailDraft, FormAnswers, Triage } from "../../src/ai/types.js";
 import { Vault } from "../../src/accounts/vault.js";
@@ -750,6 +751,33 @@ describe("outcome messages", () => {
     expect(job.state).toBe("sent");
     expect(h.client.sent).toEqual([]);
   });
+
+  test("a job whose intake summary the bot recorded (it came from Telegram) gets its later outcomes", async () => {
+    const h = harness();
+    const job = await h.submit();
+    expect(h.client.sent).toEqual([]);
+    // What the bot does after replying to a message that created the job.
+    h.state.rememberMessage(900, { jobId: job.id, kind: "summary" });
+
+    await h.notifier.onStateChange(h.repo.update(job.id, { state: "failed", reason: "form: unconfirmed_submit" }));
+    expect(h.client.sent).toHaveLength(1);
+    expect(lastSent(h).text).toContain("Status: failed");
+    expect(lastSent(h).text).not.toContain("purple-monkey");
+    expect(ref(h, lastSent(h).messageId)).toMatchObject({ jobId: job.id, kind: "summary" });
+  });
+
+  test("an expired job gets a final message only when the chat knew the job", async () => {
+    const h = harness();
+    const known = parked(h, "What is your notice period?", { kind: "question" });
+    h.state.rememberMessage(900, { jobId: known.id, kind: "summary" });
+    const unknown = parked(h, "What is your expected CTC?", { kind: "question" });
+    await h.notifier.sweep(at(7 * 24 + 1));
+    expect(h.repo.get(known.id)?.state).toBe("expired");
+    expect(h.repo.get(unknown.id)?.state).toBe("expired");
+    expect(h.client.sent).toHaveLength(1);
+    expect(lastSent(h).text).toMatch(/expired/i);
+    expect(lastSent(h).text).toContain(`job ${known.id}`);
+  });
 });
 
 describe("best-effort delivery (D10)", () => {
@@ -824,8 +852,344 @@ describe("Telegram is optional", () => {
     expect(h.client.sent).toEqual([]);
   });
 
-  test("sweep exists and resolves (Task 5 fills it)", async () => {
+  test("sweep with nothing to do resolves and sends nothing", async () => {
     const h = harness();
     await expect(h.notifier.sweep(new Date())).resolves.toBeUndefined();
+    expect(h.client.sent).toEqual([]);
+  });
+});
+
+// The fake clock: the sweep is told what time it is, so no test waits or touches the real timer.
+const HOUR = 60 * 60 * 1000;
+const at = (hours: number): Date => new Date(Date.now() + hours * HOUR);
+
+/** The job's row as the database holds it, with the timestamps pushed back like an old row. */
+function rewind(h: H, jobId: number, columns: { state_changed_at?: string | null; updated_at?: string }): void {
+  const db = (h.repo as unknown as { db: DatabaseSync }).db;
+  for (const [column, value] of Object.entries(columns)) {
+    db.prepare(`UPDATE jobs SET ${column} = ? WHERE id = ?`).run(value, jobId);
+  }
+}
+
+describe("sweep: reminders and expiry (D6)", () => {
+  async function askedJob(h: H): Promise<JobRow> {
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const job = await h.submit();
+    expect(job.state).toBe("needs_input");
+    expect(h.client.sent).toHaveLength(1);
+    return job;
+  }
+
+  test("no reminder before the job has waited 24 hours", async () => {
+    const h = harness();
+    const job = await askedJob(h);
+    await h.notifier.sweep(at(23));
+    expect(h.client.sent).toHaveLength(1);
+    expect(h.repo.get(job.id)?.remindedAt).toBeNull();
+  });
+
+  test("one reminder at 24 hours: the question again, with company and role, that can be answered by reply", async () => {
+    const h = harness();
+    const job = await askedJob(h);
+    const now = at(25);
+    await h.notifier.sweep(now);
+
+    expect(h.client.sent).toHaveLength(2);
+    const reminder = lastSent(h);
+    expect(reminder.chatId).toBe(CHAT);
+    expect(reminder.text).toMatch(/reminder/i);
+    expect(reminder.text).toContain("What is your notice period?");
+    expect(reminder.text).toContain("Acme");
+    expect(reminder.text).toContain("React Developer");
+    expect(reminder.text).not.toContain("purple-monkey");
+    expect(h.repo.get(job.id)?.remindedAt).toBe(now.toISOString());
+    expect(ref(h, reminder.messageId)).toMatchObject({ jobId: job.id, kind: "question" });
+
+    // The reminder is a real question message: replying to it answers the job.
+    h.ai.draft = { subject: "A", body: "Hello, I would like to apply.", factsUsed: [], unknownQuestion: null };
+    await reply(h, reminder, "30 days");
+    expect(h.repo.get(job.id)?.state).toBe("sent");
+  });
+
+  test("a confirmation question's reminder keeps its Yes / No buttons", async () => {
+    const h = harness();
+    const job = factCheckJob(h);
+    await h.notifier.onStateChange(job);
+    await h.notifier.sweep(at(25));
+    expect(h.client.sent).toHaveLength(2);
+    const reminder = lastSent(h);
+    expect(buttonTexts(reminder)).toEqual(["Yes", "No"]);
+    h.ai.draft = { subject: "A", body: "Hello, I would like to apply.", factsUsed: [], unknownQuestion: null };
+    await press(h, reminder, buttonData(reminder)[0] ?? "");
+    expect(h.repo.get(job.id)?.state).toBe("sent");
+  });
+
+  test("a second sweep does not remind again", async () => {
+    const h = harness();
+    await askedJob(h);
+    await h.notifier.sweep(at(25));
+    await h.notifier.sweep(at(26));
+    await h.notifier.sweep(at(100));
+    expect(h.client.sent).toHaveLength(2);
+  });
+
+  test("a hand-off job is reminded too, without sending the resume file again, and Mark as done still works", async () => {
+    const h = harness();
+    const job = handoffJob(h);
+    await h.notifier.onStateChange(job);
+    expect(h.client.docs).toHaveLength(1);
+    await h.notifier.sweep(at(25));
+
+    expect(h.client.docs).toHaveLength(1);
+    expect(h.client.sent).toHaveLength(2);
+    const reminder = lastSent(h);
+    expect(reminder.text).toMatch(/reminder/i);
+    expect(reminder.text).toContain("Acme");
+    expect(reminder.text).toContain(APPLY);
+    expect(reminder.text).not.toContain("hunter2-secret");
+    expect(buttonTexts(reminder)).toContain("Mark as done");
+    expect(h.repo.get(job.id)?.remindedAt).not.toBeNull();
+
+    await press(h, reminder, buttonData(reminder)[0] ?? "");
+    expect(h.repo.get(job.id)?.state).toBe("sent");
+  });
+
+  test("jobs that are not waiting are never reminded", async () => {
+    const h = harness();
+    const sent = await h.submit();
+    expect(sent.state).toBe("sent");
+    await h.notifier.sweep(at(25));
+    expect(h.client.sent).toEqual([]);
+    expect(h.repo.get(sent.id)?.remindedAt).toBeNull();
+  });
+
+  test("expiry at 7 days: the job becomes expired (no_answer_7d) and the chat gets a final message", async () => {
+    const h = harness();
+    const job = await askedJob(h);
+    await h.notifier.sweep(at(7 * 24 + 1));
+
+    expect(h.repo.get(job.id)).toMatchObject({ state: "expired", reason: "no_answer_7d", pendingQuestion: null });
+    // The question, then one final message: no reminder on the way out.
+    expect(h.client.sent).toHaveLength(2);
+    const last = lastSent(h);
+    expect(last.text).toMatch(/expired/i);
+    expect(last.text).toContain("Acme");
+    expect(last.text).toContain(`/jobs/${job.id}`);
+    expect(last.text).not.toContain("purple-monkey");
+    expect(last.buttons).toBeUndefined();
+
+    await h.notifier.sweep(at(7 * 24 + 2));
+    expect(h.client.sent).toHaveLength(2);
+  });
+
+  test("a hand-off job expires after 7 days too, and 6 days 23 hours is still waiting", async () => {
+    const h = harness();
+    const job = handoffJob(h);
+    await h.notifier.onStateChange(job);
+    await h.notifier.sweep(at(7 * 24 - 1));
+    expect(h.repo.get(job.id)?.state).toBe("needs_user");
+    await h.notifier.sweep(at(7 * 24 + 1));
+    expect(h.repo.get(job.id)).toMatchObject({ state: "expired", reason: "no_answer_7d" });
+  });
+
+  test("a reply or a button on an expired job is refused with 'This job expired'", async () => {
+    const h = harness();
+    const question = await askedJob(h);
+    const q = lastSent(h);
+    await h.notifier.sweep(at(7 * 24 + 1));
+    await reply(h, q, "30 days");
+    expect(lastSent(h).text).toBe("This job expired");
+    expect(loadProfile(h.paths)?.answers["what is your notice period?"]).toBeUndefined();
+    expect(h.repo.get(question.id)?.state).toBe("expired");
+
+    const confirm = factCheckJob(h);
+    await h.notifier.onStateChange(confirm);
+    const withButtons = lastSent(h);
+    await h.notifier.sweep(at(7 * 24 + 1));
+    expect(h.repo.get(confirm.id)?.state).toBe("expired");
+    await press(h, withButtons, buttonData(withButtons)[0] ?? "", CHAT, "late");
+    expect(h.client.answered.at(-1)).toEqual({ id: "late", text: "This job expired" });
+
+    const handoff = handoffJob(h);
+    await h.notifier.onStateChange(handoff);
+    const doneButtons = lastSent(h);
+    await h.notifier.sweep(at(7 * 24 + 1));
+    await press(h, doneButtons, buttonData(doneButtons)[0] ?? "", CHAT, "late2");
+    expect(h.client.answered.at(-1)).toEqual({ id: "late2", text: "This job expired" });
+    expect(h.repo.get(handoff.id)?.state).toBe("expired");
+    expect(h.repo.applicationsFor(handoff.id).filter((a) => a.status === "sent")).toEqual([]);
+  });
+
+  test("an old row without state_changed_at is aged by updated_at", async () => {
+    const h = harness();
+    const job = await askedJob(h);
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * HOUR).toISOString();
+    rewind(h, job.id, { state_changed_at: null, updated_at: eightDaysAgo });
+    expect(h.repo.get(job.id)?.stateChangedAt).toBeNull();
+    await h.notifier.sweep(new Date());
+    expect(h.repo.get(job.id)?.state).toBe("expired");
+
+    const second = await (async () => {
+      const other = factCheckJob(h);
+      await h.notifier.onStateChange(other);
+      return other;
+    })();
+    const thirtyHoursAgo = new Date(Date.now() - 30 * HOUR).toISOString();
+    rewind(h, second.id, { state_changed_at: null, updated_at: thirtyHoursAgo });
+    const before = h.client.sent.length;
+    await h.notifier.sweep(new Date());
+    expect(h.client.sent.length).toBe(before + 1);
+    expect(h.repo.get(second.id)?.remindedAt).not.toBeNull();
+    // Writing the reminder must not make the old row look new: its age is kept.
+    expect(h.repo.get(second.id)?.stateChangedAt).toBe(thirtyHoursAgo);
+  });
+
+  test("a job that waits again after moving on gets a fresh reminder", async () => {
+    const h = harness();
+    const job = await askedJob(h);
+    await h.notifier.sweep(at(25));
+    expect(h.repo.get(job.id)?.remindedAt).not.toBeNull();
+
+    // The user answers; the run comes back with another question (same state, new question).
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your expected CTC?" };
+    await answerQuestion(job.id, "30 days", h.pipeline);
+    expect(h.repo.get(job.id)?.state).toBe("needs_input");
+    expect(h.repo.get(job.id)?.remindedAt).toBeNull();
+
+    const before = h.client.sent.length;
+    await h.notifier.sweep(at(25));
+    expect(h.client.sent.length).toBe(before + 1);
+    expect(lastSent(h).text).toContain("What is your expected CTC?");
+    expect(lastSent(h).text).toMatch(/reminder/i);
+  });
+
+  test("a question answered late in the week is not expired by the first question's age", async () => {
+    const h = harness();
+    const job = await askedJob(h);
+    // Answered, and the run asks the next question now: that wait starts now.
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your expected CTC?" };
+    await answerQuestion(job.id, "30 days", h.pipeline);
+    const stamped = h.repo.get(job.id)?.stateChangedAt ?? "";
+    expect(stamped >= (job.stateChangedAt ?? "")).toBe(true);
+    await h.notifier.sweep(at(6 * 24));
+    expect(h.repo.get(job.id)?.state).toBe("needs_input");
+  });
+
+  test("a question that failed to send is redelivered, and not also reminded in the same sweep", async () => {
+    const h = harness();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    h.client.failWith = new TelegramError("network", "Could not reach Telegram (sendMessage)");
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const job = await h.submit();
+    expect(h.state.listPendingDeliveries()).toEqual([job.id]);
+    h.client.failWith = null;
+
+    const now = at(25);
+    await h.notifier.sweep(now);
+    expect(h.client.sent).toHaveLength(1);
+    expect(lastSent(h).text).not.toMatch(/reminder/i);
+    expect(h.state.listPendingDeliveries()).toEqual([]);
+    // It was just told, so the reminder is used up.
+    expect(h.repo.get(job.id)?.remindedAt).toBe(now.toISOString());
+    await h.notifier.sweep(at(26));
+    expect(h.client.sent).toHaveLength(1);
+  });
+
+  test("a hand-off that failed to send is redelivered by the sweep", async () => {
+    const h = harness();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    h.client.failWith = new TelegramError("network", "Could not reach Telegram (sendMessage)");
+    const job = handoffJob(h);
+    await h.notifier.onStateChange(job);
+    expect(h.state.listPendingDeliveries()).toEqual([job.id]);
+    h.client.failWith = null;
+    await h.notifier.sweep(new Date());
+    expect(h.state.listPendingDeliveries()).toEqual([]);
+    expect(lastSent(h).text).toContain("Over to you");
+  });
+
+  test("a pending delivery that expires is dropped, not redelivered", async () => {
+    const h = harness();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    h.client.failWith = new TelegramError("network", "Could not reach Telegram (sendMessage)");
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const job = await h.submit();
+    h.client.failWith = null;
+    await h.notifier.sweep(at(7 * 24 + 1));
+    expect(h.repo.get(job.id)?.state).toBe("expired");
+    expect(h.state.listPendingDeliveries()).toEqual([]);
+    // The chat never heard of this job, so there is nothing to close out.
+    expect(h.client.sent).toEqual([]);
+  });
+
+  test("a pending delivery of a job that no longer exists is dropped", async () => {
+    const h = harness();
+    h.state.addPendingDelivery(9999);
+    await h.notifier.sweep(new Date());
+    expect(h.state.listPendingDeliveries()).toEqual([]);
+  });
+
+  test("a failed reminder is retried on the next sweep and never touches the job", async () => {
+    const h = harness();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const job = await askedJob(h);
+    h.client.failWith = new TelegramError("network", "bot123:SECRET-TOKEN What is your notice period?");
+    await expect(h.notifier.sweep(at(25))).resolves.toBeUndefined();
+    expect(h.repo.get(job.id)).toMatchObject({ state: "needs_input", remindedAt: null });
+    const logged = errors.mock.calls.flat().map(String).join("\n");
+    expect(logged).toContain("TelegramError");
+    expect(logged).not.toContain("SECRET");
+    expect(logged).not.toContain("notice period");
+
+    h.client.failWith = null;
+    await h.notifier.sweep(at(25));
+    expect(h.client.sent).toHaveLength(2);
+    expect(h.repo.get(job.id)?.remindedAt).not.toBeNull();
+  });
+
+  test("a failed final message does not stop the job from expiring", async () => {
+    const h = harness();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const job = await askedJob(h);
+    h.client.failWith = new TelegramError("network", "Could not reach Telegram (sendMessage)");
+    await expect(h.notifier.sweep(at(7 * 24 + 1))).resolves.toBeUndefined();
+    expect(h.repo.get(job.id)?.state).toBe("expired");
+  });
+
+  test("without a Telegram client the sweep still expires jobs but sends nothing and sets no reminder", async () => {
+    const h = harness({ noClient: true });
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const waiting = await h.submit();
+    const handoff = handoffJob(h);
+
+    await h.notifier.sweep(at(25));
+    expect(h.client.sent).toEqual([]);
+    expect(h.repo.get(waiting.id)).toMatchObject({ state: "needs_input", remindedAt: null });
+    expect(h.repo.get(handoff.id)).toMatchObject({ state: "needs_user", remindedAt: null });
+
+    await h.notifier.sweep(at(7 * 24 + 1));
+    expect(h.client.sent).toEqual([]);
+    expect(h.repo.get(waiting.id)).toMatchObject({ state: "expired", reason: "no_answer_7d" });
+    expect(h.repo.get(handoff.id)).toMatchObject({ state: "expired", reason: "no_answer_7d" });
+  });
+
+  test("without a bound chat the sweep also expires and sends nothing", async () => {
+    const h = harness({ unpaired: true });
+    const handoff = handoffJob(h);
+    await h.notifier.sweep(at(25));
+    await h.notifier.sweep(at(7 * 24 + 1));
+    expect(h.client.sent).toEqual([]);
+    expect(h.repo.get(handoff.id)?.state).toBe("expired");
+  });
+
+  test("a job answered while the sweep waited in the queue is not expired", async () => {
+    const h = harness();
+    const job = await askedJob(h);
+    h.ai.draft = { subject: "A", body: "Hello, I would like to apply.", factsUsed: [], unknownQuestion: null };
+    // The answer is queued first; the sweep's expiry re-checks the job inside the queue.
+    const answered = answerQuestion(job.id, "30 days", h.pipeline);
+    const swept = h.notifier.sweep(at(7 * 24 + 1));
+    await Promise.all([answered, swept]);
+    expect(h.repo.get(job.id)?.state).toBe("sent");
   });
 });

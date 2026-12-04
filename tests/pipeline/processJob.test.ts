@@ -25,6 +25,7 @@ import {
   RetryError,
   StaleAnswerError,
   answerQuestion,
+  expireJob,
   processJob,
   retryJob,
   retryKind,
@@ -789,6 +790,61 @@ describe("processJob", () => {
       const plain = await answerQuestion(sent.id, "x", t.deps).catch((err: unknown) => err);
       expect(plain).toBeInstanceOf(Error);
       expect(plain).not.toBeInstanceOf(StaleAnswerError);
+    });
+  });
+
+  describe("expireJob", () => {
+    const asking = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const daysAfter = (days: number): Date => new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+
+    test("expires a waiting job: state expired, reason no_answer_7d, question cleared, hook told", async () => {
+      const t = setup();
+      t.ai.draftResult = asking;
+      const waiting = await t.submit();
+      expect(waiting.state).toBe("needs_input");
+      const seen: string[] = [];
+      t.deps.onStateChange = (job) => {
+        seen.push(job.state);
+      };
+
+      const expired = await expireJob(waiting.id, t.deps, { staleBefore: daysAfter(1) });
+      expect(expired).toMatchObject({ state: "expired", reason: "no_answer_7d", pendingQuestion: null, pendingData: null });
+      expect(t.repo.get(waiting.id)).toMatchObject({ state: "expired", reason: "no_answer_7d" });
+      expect(seen).toEqual(["expired"]);
+    });
+
+    test("an answer after expiry is refused and nothing is saved", async () => {
+      const t = setup();
+      t.ai.draftResult = asking;
+      const waiting = await t.submit();
+      await expireJob(waiting.id, t.deps, { staleBefore: daysAfter(1) });
+      await expect(
+        answerQuestion(waiting.id, "30 days", t.deps, { expectedQuestion: "What is your notice period?" }),
+      ).rejects.toBeInstanceOf(StaleAnswerError);
+      expect(loadProfile(t.paths)?.answers["what is your notice period?"]).toBeUndefined();
+      expect(t.repo.get(waiting.id)?.state).toBe("expired");
+    });
+
+    test("does nothing to a job that is not waiting, or whose wait started after the cutoff", async () => {
+      const t = setup();
+      const sent = await t.submit();
+      const seen: string[] = [];
+      t.deps.onStateChange = (job) => {
+        seen.push(job.state);
+      };
+      expect(await expireJob(sent.id, t.deps, { staleBefore: daysAfter(30) })).toBeNull();
+      expect(t.repo.get(sent.id)?.state).toBe("sent");
+
+      t.ai.draftResult = asking;
+      t.ai.triageResult = baseTriage({ company: "Globex", role: "Node Developer", postText: "Globex post" });
+      const fresh = await t.submit("Globex needs a Node developer. Mail hr@acme.com");
+      expect(fresh.state).toBe("needs_input");
+      seen.length = 0;
+      // Cutoff in the past: the question was asked after it, so the job is not stale.
+      expect(await expireJob(fresh.id, t.deps, { staleBefore: daysAfter(-1) })).toBeNull();
+      expect(t.repo.get(fresh.id)).toMatchObject({ state: "needs_input", pendingQuestion: "What is your notice period?" });
+      expect(seen).toEqual([]);
+      expect(await expireJob(9999, t.deps, { staleBefore: daysAfter(1) })).toBeNull();
     });
   });
 

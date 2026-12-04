@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { TriageSchema, type Triage } from "../ai/types.js";
 import type { Secrets } from "../config/secrets.js";
-import type { JobRow } from "../db/jobs.js";
+import { waitingSince, type JobRow } from "../db/jobs.js";
 import { pickApplyUrl } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
@@ -16,6 +16,7 @@ import {
   canRetryFormOnce,
   channelMemosOf,
   chooseResume,
+  expireJob,
   markFormDone,
   pendingKindOf,
   retryFormOnce,
@@ -35,17 +36,24 @@ import type { MessageRef, TelegramState } from "./state.js";
  * - needs_user, or a failed job whose submit was unconfirmed: the hand-off (D5) with the apply
  *   link, the prepared answers, the resume file and the "Mark as done" / "Retry form once" buttons,
  *   which call the same pipeline functions as the web page.
- * - sent / practiced / dropped / failed: a short outcome, only for jobs Telegram already knows.
+ * - sent / practiced / dropped / failed / expired: a short outcome, only for jobs Telegram already
+ *   knows: those with a remembered message (a question, a hand-off, or the bot's own intake summary).
  *
  * Each job gets one message per state it enters: the key of what was last sent is stored, so a
  * re-run that ends on the same question or the same hand-off sends nothing. Sending is best effort
  * (D10): a question or hand-off that fails is queued in `pendingDeliveries` for the sweep, and no
  * failure ever reaches the job. Messages never carry the job post, passwords or secrets, and logs
  * carry the error kind only.
+ *
+ * The sweep (D6, every 15 minutes) closes jobs nobody answered for 7 days, redelivers what failed
+ * to send, and reminds once after 24 hours. Expiry needs no Telegram; messages do.
  */
 
 export const QUESTION_CLOSED = "That question is no longer open";
 export const JOB_EXPIRED = "This job expired";
+const REMIND_AFTER_MS = 24 * 60 * 60 * 1000;
+const EXPIRE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+const REMINDER_PREFIX = "Reminder: this is still waiting for you.";
 const BUTTON_STALE = "This button is no longer valid";
 const NOT_A_QUESTION =
   "That message is not a question. To answer one, reply to the question; to add a job, send the post as a new message.";
@@ -101,7 +109,11 @@ export type NotifierDeps = {
 export type TelegramNotifier = Notifier & {
   /** Called with the stored row after every pipeline run (PipelineDeps.onStateChange). Never throws. */
   onStateChange(job: JobRow): Promise<void>;
-  /** Periodic work (Task 5: redelivery, reminders, expiry). */
+  /**
+   * Periodic work, given the current time: expires jobs that waited 7 days, redelivers questions and
+   * hand-offs that failed to send, and sends one reminder per job that waited 24 hours. Works with
+   * no Telegram set up (jobs still expire; nothing is sent). Never throws.
+   */
   sweep(now: Date): Promise<void>;
 };
 
@@ -109,6 +121,7 @@ type Plan =
   | { kind: "question"; key: string }
   | { kind: "handoff"; key: string; retryForm: boolean }
   | { kind: "outcome"; key: string }
+  | { kind: "expired"; key: string }
   | { kind: "none" };
 
 type Target = { client: TelegramClient; chatId: number };
@@ -185,7 +198,16 @@ function logFailure(what: string, err: unknown): void {
   console.error(`${what} (${describeError(err)}).`);
 }
 
-function questionText(job: JobRow, triage: Triage | null): string {
+function expiredText(job: JobRow, triage: Triage | null): string {
+  return [
+    `Expired: ${jobTitle(job, triage)}`,
+    "Nobody answered for 7 days, so the tool stopped waiting.",
+    "If you still want to apply, send the job post again.",
+    `Job page: /jobs/${job.id}`,
+  ].join("\n");
+}
+
+function questionText(job: JobRow, triage: Triage | null, reminder: boolean): string {
   const kind = askKindOf(job);
   const question = clip(job.pendingQuestion ?? "", MAX_QUESTION_CHARS);
   const hint =
@@ -198,7 +220,8 @@ function questionText(job: JobRow, triage: Triage | null): string {
           : job.pendingQuestion === NO_RESUME_QUESTION
             ? "Upload a resume on the setup page, then reply to this message (any text) to continue."
             : "Reply to this message with your answer.";
-  return `Question about ${jobTitle(job, triage)}:\n\n${question}\n\n${hint}`;
+  const text = `Question about ${jobTitle(job, triage)}:\n\n${question}\n\n${hint}`;
+  return reminder ? `${REMINDER_PREFIX}\n\n${text}` : text;
 }
 
 export function createNotifier(deps: NotifierDeps): TelegramNotifier {
@@ -220,6 +243,7 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
       const retryForm = canRetryFormOnce(job, applications, pipeline.getSettings().practiceMode);
       return { kind: "handoff", key: `h:${job.state}:${job.reason ?? ""}:${retryForm ? 1 : 0}`, retryForm };
     }
+    if (job.state === "expired") return { kind: "expired", key: "x:expired" };
     if (job.state === "sent" || job.state === "practiced" || job.state === "dropped" || job.state === "failed") {
       return { kind: "outcome", key: `o:${job.state}:${job.reason ?? ""}` };
     }
@@ -262,13 +286,15 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
   function handoffText(
     job: JobRow,
     triage: Triage | null,
-    resume: { label: string; attached: boolean } | null,
+    resume: { label: string; file: "attached" | "missing" | "sent_before" } | null,
     retryForm: boolean,
+    reminder: boolean,
   ): string {
     const reason = channelMemosOf(job).form?.reason ?? job.reason ?? "";
     const why = HANDOFF_WHY[reason] ?? (reason ? `The tool stopped here (${clip(reason, 120)}).` : "The tool needs you to finish this one.");
     const link = triage ? pickApplyUrl(triage.applyUrls) : null;
     const lines = [
+      ...(reminder ? [REMINDER_PREFIX, ""] : []),
       `Over to you: ${jobTitle(job, triage)}`,
       `Why: ${why}`,
       `Apply here: ${link ? link.href : "no apply link was found"}`,
@@ -289,17 +315,18 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
 
     lines.push("");
     if (resume === null) lines.push("Resume: none uploaded yet.");
-    else if (resume.attached) lines.push(`Resume: ${clip(resume.label, 100)} (sent above).`);
+    else if (resume.file === "attached") lines.push(`Resume: ${clip(resume.label, 100)} (sent above).`);
+    else if (resume.file === "sent_before") lines.push(`Resume: ${clip(resume.label, 100)} (sent with the first message).`);
     else lines.push(`Resume: ${clip(resume.label, 100)} (the file could not be attached; it is on the setup page).`);
     lines.push("After you apply, tap Mark as done.");
     if (retryForm) lines.push("Retry form once submits the form one more time. Use it only if the first submit did not go through.");
     return lines.join("\n");
   }
 
-  async function sendQuestion({ client, chatId }: Target, job: JobRow): Promise<void> {
+  async function sendQuestion({ client, chatId }: Target, job: JobRow, reminder = false): Promise<void> {
     const yesNo = askKindOf(job) !== "question";
     const nonce = yesNo ? newNonce() : undefined;
-    const text = questionText(job, readTriage(job));
+    const text = questionText(job, readTriage(job), reminder);
     const sent =
       nonce === undefined
         ? await client.sendMessage(chatId, text)
@@ -319,19 +346,28 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     });
   }
 
-  async function sendHandoff({ client, chatId }: Target, job: JobRow, retryForm: boolean): Promise<void> {
+  async function sendHandoff(
+    { client, chatId }: Target,
+    job: JobRow,
+    retryForm: boolean,
+    reminder = false,
+  ): Promise<void> {
     const triage = readTriage(job);
     const profile = pipeline.getProfile();
     const resume = triage ? chooseResume(profile, triage) : (profile.resumes[0] ?? null);
     const file = resume ? resumeFile(resume) : null;
-    if (resume && file !== null) {
+    // A reminder does not upload the file a second time.
+    if (!reminder && resume && file !== null) {
       await client.sendDocument(chatId, file, resume.fileName, `Resume for ${jobTitle(job, triage)}`);
     }
 
     const nonce = newNonce();
     const buttons: Button[][] = [[{ text: "Mark as done", data: callbackData(job.id, "done", nonce) }]];
     if (retryForm) buttons.push([{ text: "Retry form once", data: callbackData(job.id, "retryform", nonce) }]);
-    const text = handoffText(job, triage, resume ? { label: resume.label, attached: file !== null } : null, retryForm);
+    const resumeInfo = resume
+      ? { label: resume.label, file: file === null ? ("missing" as const) : reminder ? ("sent_before" as const) : ("attached" as const) }
+      : null;
+    const text = handoffText(job, triage, resumeInfo, retryForm, reminder);
     const sent = await client.sendMessage(chatId, text, { buttons });
     state.rememberMessage(sent.messageId, { jobId: job.id, kind: "handoff", nonce });
   }
@@ -350,19 +386,21 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
       return;
     }
 
-    if (plan.kind === "outcome") {
+    if (plan.kind === "outcome" || plan.kind === "expired") {
       state.removePendingDelivery(job.id);
-      // Only jobs the chat has heard about: the bot's own intake reply covers a job's first run.
+      // Only jobs the chat has heard about: a question, a hand-off, or the bot's own intake summary
+      // (which the bot records for every job that came from Telegram) gives the job a message.
       if (!state.jobHasMessages(job.id)) {
         if (previous !== undefined) state.setNotified(job.id, null);
         return;
       }
       try {
-        const sent = await to.client.sendMessage(to.chatId, formatSummary(job));
+        const text = plan.kind === "expired" ? expiredText(job, readTriage(job)) : formatSummary(job);
+        const sent = await to.client.sendMessage(to.chatId, text);
         state.rememberMessage(sent.messageId, { jobId: job.id, kind: "summary" });
       } catch (err) {
         // Outcomes are not redelivered (D10 covers questions and hand-offs only).
-        logFailure(`The Telegram outcome message for job ${job.id} was not sent`, err);
+        logFailure(`The Telegram ${plan.kind === "expired" ? "expiry" : "outcome"} message for job ${job.id} was not sent`, err);
       }
       state.setNotified(job.id, plan.key);
       return;
@@ -383,8 +421,14 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
   // One notification at a time, so two runs finishing close together cannot both send the same message.
   let tail: Promise<void> = Promise.resolve();
 
+  function serial(run: () => Promise<void>): Promise<void> {
+    const result = tail.then(run, run);
+    tail = result.catch(() => undefined);
+    return result;
+  }
+
   function onStateChange(job: JobRow): Promise<void> {
-    const run = async (): Promise<void> => {
+    return serial(async () => {
       const to = target();
       if (to === null) return;
       try {
@@ -392,10 +436,87 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
       } catch (err) {
         logFailure(`Telegram notification for job ${job.id} failed`, err);
       }
-    };
-    const result = tail.then(run, run);
-    tail = result.catch(() => undefined);
-    return result;
+    });
+  }
+
+  const isWaiting = (job: JobRow): boolean => job.state === "needs_input" || job.state === "needs_user";
+
+  /**
+   * Sends the one reminder of a job that has waited since `remindBefore` or longer, and records it.
+   * The job is read again here, in line with the other notifications, so a job answered meanwhile
+   * is left alone. A send that fails records nothing: the next sweep tries again.
+   */
+  async function remind(to: Target, jobId: number, remindBefore: string, now: Date): Promise<void> {
+    const job = repo.get(jobId);
+    if (!job || !isWaiting(job) || job.remindedAt !== null || waitingSince(job) > remindBefore) return;
+    const plan = planFor(job);
+    try {
+      if (plan.kind === "question") await sendQuestion(to, job, true);
+      else if (plan.kind === "handoff") await sendHandoff(to, job, plan.retryForm, true);
+      else return;
+    } catch (err) {
+      logFailure(`The Telegram reminder for job ${job.id} was not sent; it will be retried on the next sweep`, err);
+      return;
+    }
+    // A reminder is the whole question or hand-off, so a job the chat was never told about (or whose
+    // first message was queued for redelivery) counts as told now: it must not be sent again.
+    if (state.listPendingDeliveries().includes(job.id) || state.getNotified(job.id) === undefined) {
+      state.setNotified(job.id, plan.key);
+      state.removePendingDelivery(job.id);
+    }
+    repo.update(job.id, { remindedAt: now.toISOString() });
+  }
+
+  async function sweep(now: Date): Promise<void> {
+    const staleBefore = new Date(now.getTime() - EXPIRE_AFTER_MS);
+    const remindBefore = new Date(now.getTime() - REMIND_AFTER_MS).toISOString();
+
+    try {
+      // Expiry first, and without Telegram: an expired job is neither redelivered nor reminded.
+      for (const job of repo.listWaiting()) {
+        if (waitingSince(job) > staleBefore.toISOString()) continue;
+        try {
+          // Checked again in the pipeline queue, where an answer that came first wins.
+          await expireJob(job.id, pipeline, { staleBefore });
+        } catch (err) {
+          logFailure(`Expiring job ${job.id} failed`, err);
+        }
+      }
+
+      const to = target();
+      if (to === null) return;
+
+      // Questions and hand-offs that failed to send (D10) go out again; `notify` decides what is due.
+      const redelivered = new Set<number>();
+      for (const id of state.listPendingDeliveries()) {
+        const job = repo.get(id);
+        if (!job) {
+          state.removePendingDelivery(id);
+          continue;
+        }
+        const before = state.getNotified(id);
+        await onStateChange(job);
+        if (!state.listPendingDeliveries().includes(id) && state.getNotified(id) !== before) redelivered.add(id);
+      }
+
+      for (const job of repo.listWaiting()) {
+        if (job.remindedAt !== null || waitingSince(job) > remindBefore) continue;
+        if (redelivered.has(job.id)) {
+          // It was just told, so the reminder would only repeat the message.
+          repo.update(job.id, { remindedAt: now.toISOString() });
+          continue;
+        }
+        await serial(async () => {
+          try {
+            await remind(to, job.id, remindBefore, now);
+          } catch (err) {
+            logFailure(`The reminder for job ${job.id} failed`, err);
+          }
+        });
+      }
+    } catch (err) {
+      logFailure("The Telegram sweep failed", err);
+    }
   }
 
   /**
@@ -556,7 +677,6 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     onStateChange,
     handleReply,
     handleCallback,
-    // Task 5 fills this in (redelivery of pendingDeliveries, reminders, expiry).
-    sweep: async () => undefined,
+    sweep,
   };
 }

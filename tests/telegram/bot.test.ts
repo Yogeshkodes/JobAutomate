@@ -509,6 +509,31 @@ describe("intake from the bound chat", () => {
     expect(h.state.getOffset()).toBe(2);
   });
 
+  test("the summary is remembered as the job's message, so the notifier knows the job came from Telegram", async () => {
+    const h = harness({ paired: true });
+    h.client.updates = [text(1, CHAT, POST)];
+    await h.bot.pollOnce();
+    const job = h.repo.list()[0];
+    expect(job).toBeDefined();
+    // The fake client numbers its messages from 1000; the summary is the only message sent.
+    expect(h.client.sent).toHaveLength(1);
+    expect(h.state.lookupMessage(1000)).toEqual({ jobId: job?.id, kind: "summary" });
+    expect(h.state.jobHasMessages(job?.id ?? -1)).toBe(true);
+  });
+
+  test("a failed job's summary is remembered too, and a message that is not a job leaves no record", async () => {
+    const h = harness({ paired: true });
+    h.pipeline.ai.triage = async () => {
+      throw new SetupRequiredError();
+    };
+    h.client.updates = [text(1, CHAT, POST), text(2, CHAT, "https://www.linkedin.com/jobs/view/123")];
+    await h.bot.pollOnce();
+    const job = h.repo.list()[0];
+    expect(h.state.lookupMessage(1000)).toEqual({ jobId: job?.id, kind: "summary" });
+    // The LinkedIn rejection (second message) belongs to no job.
+    expect(h.state.lookupMessage(1001)).toBeUndefined();
+  });
+
   test("a job that fails in the pipeline still gets a summary with the state and a safe reason", async () => {
     const h = harness({ paired: true });
     h.pipeline.ai.triage = async () => {

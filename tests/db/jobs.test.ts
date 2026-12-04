@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, test } from "vitest";
 import { openDb } from "../../src/db/db.js";
-import { JobRepo, makeDedupKey } from "../../src/db/jobs.js";
+import { JobRepo, makeDedupKey, waitingSince, type JobRow } from "../../src/db/jobs.js";
 
 function newRepo() {
   const db = openDb(":memory:");
@@ -410,6 +410,76 @@ describe("state_changed_at and reminded_at", () => {
   test("updating a missing job still throws", () => {
     const { repo } = newRepo();
     expect(() => repo.update(404, { state: "failed" })).toThrow(/not found/i);
+  });
+
+  test("a real state change clears remindedAt, so a job that waits again gets a fresh reminder", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    const stamp = "2026-12-01T10:00:00.000Z";
+    repo.update(job.id, { state: "needs_input", pendingQuestion: "Notice period?" });
+    expect(repo.update(job.id, { remindedAt: stamp }).remindedAt).toBe(stamp);
+
+    // Same state, or no state in the patch: the reminder stays on record.
+    expect(repo.update(job.id, { state: "needs_input", reason: "still" }).remindedAt).toBe(stamp);
+    expect(repo.update(job.id, { reason: "other" }).remindedAt).toBe(stamp);
+
+    // The job moves on: the old reminder no longer applies.
+    expect(repo.update(job.id, { state: "sent" }).remindedAt).toBeNull();
+    expect(repo.update(job.id, { state: "needs_input", pendingQuestion: "CTC?" }).remindedAt).toBeNull();
+  });
+
+  test("an explicit remindedAt in the same patch as a state change wins", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    const stamp = "2026-12-01T10:00:00.000Z";
+    expect(repo.update(job.id, { state: "needs_user", remindedAt: stamp }).remindedAt).toBe(stamp);
+  });
+
+  test("a new question restarts the waiting clock and the reminder even when the state stays needs_input", async () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    const asked = repo.update(job.id, { state: "needs_input", pendingQuestion: "Notice period?" });
+    repo.update(job.id, { remindedAt: "2026-12-01T10:00:00.000Z" });
+
+    // Answering clears the question (nothing new yet): the clock keeps its value.
+    await pause();
+    const cleared = repo.update(job.id, { pendingQuestion: null, pendingData: null });
+    expect(cleared.stateChangedAt).toBe(asked.stateChangedAt);
+
+    // The run comes back with another question in the same state: the user was just active.
+    await pause();
+    const next = repo.update(job.id, { state: "needs_input", pendingQuestion: "Expected CTC?" });
+    expect((next.stateChangedAt ?? "") > (asked.stateChangedAt ?? "")).toBe(true);
+    expect(next.remindedAt).toBeNull();
+  });
+
+  test("a write to a row without state_changed_at pins its age instead of renewing it", () => {
+    const { db, repo } = newRepo();
+    const job = newJob(repo);
+    const old = "2026-11-01T10:00:00.000Z";
+    db.prepare("UPDATE jobs SET state_changed_at = NULL, updated_at = ? WHERE id = ?").run(old, job.id);
+    const after = repo.update(job.id, { remindedAt: "2026-12-01T10:00:00.000Z" });
+    expect(after.stateChangedAt).toBe(old);
+    expect(after.updatedAt > old).toBe(true);
+    expect(waitingSince(after)).toBe(old);
+  });
+
+  test("listWaiting returns only needs_input and needs_user jobs", () => {
+    const { repo } = newRepo();
+    const make = (state: JobRow["state"]) => repo.update(newJob(repo).id, { state });
+    const input = make("needs_input");
+    const user = make("needs_user");
+    make("sent");
+    make("expired");
+    make("failed");
+    expect(repo.listWaiting().map((j) => j.id).sort()).toEqual([input.id, user.id].sort());
+  });
+
+  test("waitingSince falls back to updatedAt for rows that predate state_changed_at", () => {
+    const { repo } = newRepo();
+    const job = newJob(repo);
+    expect(waitingSince(job)).toBe(job.stateChangedAt);
+    expect(waitingSince({ ...job, stateChangedAt: null })).toBe(job.updatedAt);
   });
 });
 

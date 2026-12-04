@@ -16,7 +16,7 @@ import type { Paths } from "../config/paths.js";
 import type { Secrets } from "../config/secrets.js";
 import type { Settings } from "../config/settings.js";
 import type { ApplicationRow, JobRepo, JobRow } from "../db/jobs.js";
-import { makeDedupKey } from "../db/jobs.js";
+import { makeDedupKey, waitingSince } from "../db/jobs.js";
 import {
   CONFIRMED_ANSWER_PREFIX,
   FACT_CHECK_QUESTION_PREFIX,
@@ -518,15 +518,18 @@ function exclusive<T>(run: () => Promise<T>): Promise<T> {
  */
 async function exclusiveRun(deps: PipelineDeps, run: () => Promise<JobRow>): Promise<JobRow> {
   const job = await exclusive(run);
-  if (deps.onStateChange) {
-    try {
-      await deps.onStateChange(job);
-    } catch (err) {
-      // The class only: a message could quote a token, a URL or the user's text.
-      console.error(`The job state-change hook failed (${err instanceof Error ? err.name : typeof err}).`);
-    }
-  }
+  await tellStateChange(deps, job);
   return job;
+}
+
+async function tellStateChange(deps: PipelineDeps, job: JobRow): Promise<void> {
+  if (!deps.onStateChange) return;
+  try {
+    await deps.onStateChange(job);
+  } catch (err) {
+    // The class only: a message could quote a token, a URL or the user's text.
+    console.error(`The job state-change hook failed (${err instanceof Error ? err.name : typeof err}).`);
+  }
 }
 
 /**
@@ -698,6 +701,26 @@ async function answerQuestionNow(
   }
   const cleared = deps.repo.update(jobId, { pendingQuestion: null, pendingData: null });
   return guarded(deps, jobId, () => runChannels(cleared, storedTriage(cleared), deps, resumePlan(data)));
+}
+
+/** The reason an unanswered job is closed with (D6). */
+export const EXPIRED_REASON = "no_answer_7d";
+
+/**
+ * The sweep's expiry (D6): closes a job that has waited on the user since `staleBefore` or longer.
+ * The job is read again inside the pipeline queue, so an answer or button press that was queued
+ * first (and moved the job on, or started a new wait) wins: then nothing changes and this returns
+ * null. The hook is told afterwards, like after any other run.
+ */
+export async function expireJob(jobId: number, deps: PipelineDeps, opts: { staleBefore: Date }): Promise<JobRow | null> {
+  const expired = await exclusive(async (): Promise<JobRow | null> => {
+    const job = deps.repo.get(jobId);
+    if (!job || (job.state !== "needs_input" && job.state !== "needs_user")) return null;
+    if (waitingSince(job) > opts.staleBefore.toISOString()) return null;
+    return deps.repo.update(jobId, { state: "expired", reason: EXPIRED_REASON, pendingQuestion: null, pendingData: null });
+  });
+  if (expired) await tellStateChange(deps, expired);
+  return expired;
 }
 
 /** A retry that cannot happen; the message is safe to show to the user. */

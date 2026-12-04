@@ -11,6 +11,7 @@ import { pickApplyUrl } from "../pipeline/applyForm.js";
 import {
   NO_RESUME_QUESTION,
   PipelineClosedError,
+  StaleAnswerError,
   answerQuestion,
   canMarkDone,
   canRetryFormOnce,
@@ -56,6 +57,12 @@ const SECURITY_HEADERS: Record<string, string> = {
 
 const LINKEDIN_MESSAGE =
   "LinkedIn links can't be opened by the tool. Paste the post text or upload a screenshot.";
+
+const STALE_ANSWER_MESSAGE = "That question changed — please answer the new one.";
+const EXPIRED_MESSAGE = "This job expired. It can't be answered any more.";
+
+/** Browsers post line breaks as CRLF; the stored question uses LF. */
+const unifyBreaks = (text: string): string => text.replace(/\r\n?/g, "\n");
 
 function readTriage(job: JobRow): Triage | null {
   if (job.triageJson === null) return null;
@@ -233,7 +240,7 @@ export function createApp(deps: AppDeps): Hono {
     );
   }
 
-  function jobPage(c: Context, job: JobRow, opts: { error?: string; status?: 200 | 400 } = {}) {
+  function jobPage(c: Context, job: JobRow, opts: { error?: string; status?: 200 | 400 | 409 } = {}) {
     const triage = readTriage(job);
     const applications = deps.repo.applicationsFor(job.id);
     const practiceMode = deps.getSettings().practiceMode;
@@ -412,16 +419,33 @@ export function createApp(deps: AppDeps): Hono {
     const id = parseId(c.req.param("id"));
     const job = id === null ? null : deps.repo.get(id);
     if (!job) return c.text("Job not found.", 404);
+    if (job.state === "expired") return jobPage(c, job, { error: EXPIRED_MESSAGE, status: 400 });
     if (job.state !== "needs_input" || job.pendingQuestion === null) {
       return jobPage(c, job, { error: "This job is not waiting for an answer.", status: 400 });
     }
 
-    const rawAnswer = (await c.req.parseBody())["answer"];
+    const body = await c.req.parseBody();
+    const rawAnswer = body["answer"];
     const answer = typeof rawAnswer === "string" ? rawAnswer.trim() : "";
+    // The form names the question it showed. An answer for any other question (an old tab, a
+    // second click after the job moved on) must not be filed under the one that is open now.
+    const shown = body["expectedQuestion"];
+    if (typeof shown !== "string" || unifyBreaks(shown) !== unifyBreaks(job.pendingQuestion)) {
+      return jobPage(c, job, { error: STALE_ANSWER_MESSAGE, status: 409 });
+    }
     if (answer === "" && job.pendingQuestion !== NO_RESUME_QUESTION) {
       return jobPage(c, job, { error: "Type an answer first.", status: 400 });
     }
-    await answerQuestion(job.id, answer, deps);
+    try {
+      // Checked again inside the pipeline queue, where this answer may have waited behind other runs.
+      await answerQuestion(job.id, answer, deps, { expectedQuestion: job.pendingQuestion });
+    } catch (err) {
+      if (!(err instanceof StaleAnswerError)) throw err;
+      const now = deps.repo.get(job.id) ?? job;
+      return now.state === "expired"
+        ? jobPage(c, now, { error: EXPIRED_MESSAGE, status: 400 })
+        : jobPage(c, now, { error: STALE_ANSWER_MESSAGE, status: 409 });
+    }
     return c.redirect(`/jobs/${job.id}`);
   });
 

@@ -152,6 +152,16 @@ function post(app: ReturnType<typeof createApp>, url: string, fields: Record<str
   return req(app, url, { method: "POST", body, headers: { ...headers, ...extra } });
 }
 
+/** Posts an answer the way the job page does: with the question it showed as a hidden field. */
+function answerForm(app: ReturnType<typeof createApp>, id: number, answer: string, expectedQuestion: string) {
+  return post(app, `/jobs/${id}/answer`, { answer, expectedQuestion });
+}
+
+/** The same, for the question the job is parked on right now. */
+function answerNow(app: ReturnType<typeof createApp>, repo: JobRepo, id: number, answer: string) {
+  return answerForm(app, id, answer, repo.get(id)?.pendingQuestion ?? "");
+}
+
 function multipart(fields: Record<string, string | File>) {
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) form.append(k, v);
@@ -730,7 +740,7 @@ describe("needs input", () => {
     expect(page).toContain(`/jobs/${id}/answer`);
 
     ai.draftResult = { subject: "Hello", body: "Notice period is 30 days.", factsUsed: [], unknownQuestion: null };
-    const res = await post(app, `/jobs/${id}/answer`, { answer: "30 days" });
+    const res = await answerNow(app, repo, id, "30 days");
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe(`/jobs/${id}`);
     expect(repo.get(id)?.state).toBe("practiced");
@@ -757,7 +767,11 @@ describe("needs input", () => {
     expect(page).toContain('class="question"');
     expect(page).toContain("Type yes");
 
-    const res = await post(app, `/jobs/${id}/answer`, { answer: "yes" });
+    // The question is carried in a hidden field, escaped like every other value on the page.
+    expect(page).toContain('<input type="hidden" name="expectedQuestion" value="');
+    expect(page).toMatch(/name="expectedQuestion" value="[^"]*&lt;b&gt;years&lt;\/b&gt;/);
+
+    const res = await answerNow(app, repo, id, "yes");
     expect(res.status).toBe(302);
     expect(repo.get(id)?.state).toBe("practiced");
     expect(Object.values(loadProfile(paths)?.answers ?? {})).toEqual(["Confirmed: 7"]);
@@ -776,7 +790,7 @@ describe("needs input", () => {
     expect(page).toContain("matches the screenshot exactly");
     expect(sender.sent).toHaveLength(0);
 
-    await post(app, `/jobs/${id}/answer`, { answer: "yes" });
+    await answerNow(app, repo, id, "yes");
     expect(repo.get(id)?.state).toBe("sent");
     expect(sender.sent.map((m) => m.to)).toEqual(["hr@acme.com"]);
   });
@@ -787,8 +801,8 @@ describe("needs input", () => {
     const created = await post(app, "/jobs", { text: POST });
     const location = created.headers.get("location") ?? "";
     const id = Number(location.split("/").pop());
-    await post(app, `/jobs/${id}/answer`, { answer: "no" });
-    await post(app, `/jobs/${id}/answer`, { answer: "no" });
+    await answerNow(app, repo, id, "no");
+    await answerNow(app, repo, id, "no");
     expect(repo.get(id)).toMatchObject({ state: "failed", reason: "fact_check_unresolved" });
 
     const page = await (await req(app, location)).text();
@@ -808,9 +822,11 @@ describe("needs input", () => {
     expect(page).toContain('href="/setup"');
     expect(page).toContain("Retry");
     expect(page).not.toContain('name="answer"');
+    // The Retry form names the question too, so a click on an old page cannot resume a different one.
+    expect(page).toContain(`<input type="hidden" name="expectedQuestion" value="${NO_RESUME_QUESTION}">`);
 
     addResume(paths, "General", "cv.pdf", new Uint8Array([1, 2, 3]));
-    const res = await post(app, `/jobs/${id}/answer`, { answer: "" });
+    const res = await answerForm(app, id, "", NO_RESUME_QUESTION);
     expect(res.status).toBe(302);
     expect(repo.get(id)?.state).toBe("practiced");
     expect(loadProfile(paths)?.answers[NO_RESUME_QUESTION.toLowerCase()]).toBeUndefined();
@@ -820,8 +836,142 @@ describe("needs input", () => {
     const { app } = setup();
     const created = await post(app, "/jobs", { text: POST });
     const location = created.headers.get("location") ?? "";
-    const res = await post(app, `${location}/answer`, { answer: "x" });
+    const res = await post(app, `${location}/answer`, { answer: "x", expectedQuestion: "Notice period?" });
     expect(res.status).toBe(400);
+  });
+
+  describe("the question the answer was given for", () => {
+    const parkOn = async (question: string) => {
+      const t = setup();
+      t.ai.draftResult = { subject: "s", body: "b", factsUsed: [], unknownQuestion: question };
+      const created = await post(t.app, "/jobs", { text: POST });
+      const location = created.headers.get("location") ?? "";
+      return { ...t, id: Number(location.split("/").pop()), location };
+    };
+
+    test("the answer form carries the question as a hidden field (escaped)", async () => {
+      const { app, location } = await parkOn('What is your "notice" period & <b>CTC</b>?');
+      const page = await (await req(app, location)).text();
+      expect(page).toContain(
+        '<input type="hidden" name="expectedQuestion" value="What is your &quot;notice&quot; period &amp; &lt;b&gt;CTC&lt;/b&gt;?">',
+      );
+      expect(page).not.toContain("<b>CTC</b>");
+    });
+
+    test("an answer for a question that is no longer open shows a friendly page and saves nothing", async () => {
+      const { app, repo, paths, id } = await parkOn("What is your notice period?");
+      const res = await answerForm(app, id, "30 days", "A question from an older page?");
+      expect(res.status).toBe(409);
+      const html = await res.text();
+      expect(html).toContain("That question changed");
+      expect(html).toContain("please answer the new one");
+      // The page shows the open question with a fresh form.
+      expect(html).toContain("What is your notice period?");
+      expect(html).toContain(`/jobs/${id}/answer`);
+      expect(repo.get(id)).toMatchObject({ state: "needs_input", pendingQuestion: "What is your notice period?" });
+      expect(loadProfile(paths)?.answers["what is your notice period?"]).toBeUndefined();
+    });
+
+    test("an answer posted without the question is treated the same way", async () => {
+      const { app, repo, paths, id } = await parkOn("What is your notice period?");
+      const res = await post(app, `/jobs/${id}/answer`, { answer: "30 days" });
+      expect(res.status).toBe(409);
+      expect(await res.text()).toContain("That question changed");
+      expect(repo.get(id)?.state).toBe("needs_input");
+      expect(loadProfile(paths)?.answers["what is your notice period?"]).toBeUndefined();
+    });
+
+    test("the posted question is never put on the page unescaped", async () => {
+      const { app, id } = await parkOn("What is your notice period?");
+      const res = await answerForm(app, id, "x", '<img src=x onerror="alert(1)"><script>alert(2)</script>');
+      expect(res.status).toBe(409);
+      const html = await res.text();
+      expect(html).not.toContain("<img src=x");
+      expect(html).not.toContain("<script>alert(2)");
+    });
+
+    test("a question with line breaks matches although browsers post them as CRLF", async () => {
+      const { app, ai, repo, id } = await parkOn("Describe your role.\nBe brief?");
+      expect(repo.get(id)?.pendingQuestion).toBe("Describe your role.\nBe brief?");
+      ai.draftResult = { subject: "s", body: "b", factsUsed: [], unknownQuestion: null };
+      const res = await answerForm(app, id, "Backend", "Describe your role.\r\nBe brief?");
+      expect(res.status).toBe(302);
+      expect(repo.get(id)?.state).toBe("practiced");
+    });
+
+    test("an answer that waited in the queue behind another one is refused with the friendly page, not a 500", async () => {
+      const { app, ai, repo, paths, id } = await parkOn("Q1?");
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      ai.writeEmail = async () => {
+        await gate;
+        return { subject: "s", body: "b", factsUsed: [], unknownQuestion: "Q2?" };
+      };
+      const first = answerForm(app, id, "a1", "Q1?");
+      const second = answerForm(app, id, "a2", "Q1?");
+      // Both handlers have read the job and the second is queued before the first run ends.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      release();
+      const [one, two] = await Promise.all([first, second]);
+
+      expect(one.status).toBe(302);
+      expect(two.status).toBe(409);
+      expect(await two.text()).toContain("That question changed");
+      expect(repo.get(id)).toMatchObject({ state: "needs_input", pendingQuestion: "Q2?" });
+      const answers = loadProfile(paths)?.answers ?? {};
+      expect(answers["q1?"]).toBe("a1");
+      expect(Object.values(answers)).not.toContain("a2");
+    });
+  });
+});
+
+describe("expired jobs", () => {
+  async function expiredJob() {
+    const t = setup();
+    t.ai.draftResult = { subject: "s", body: "b", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const created = await post(t.app, "/jobs", { text: POST });
+    const id = Number((created.headers.get("location") ?? "").split("/").pop());
+    const question = t.repo.get(id)?.pendingQuestion ?? "";
+    t.repo.update(id, { state: "expired", reason: "no_answer_7d", pendingQuestion: null, pendingData: null });
+    return { ...t, id, question };
+  }
+
+  test("the jobs list and the job page show the expired state with an explanation and no buttons", async () => {
+    const { app, id } = await expiredJob();
+    const list = await (await req(app, "/jobs")).text();
+    expect(list).toContain("expired");
+    expect(list).toContain("no_answer_7d");
+
+    const page = await (await req(app, `/jobs/${id}`)).text();
+    expect(page).toContain("expired");
+    expect(page).toContain("no_answer_7d");
+    expect(page).toMatch(/7 days/);
+    expect(page).not.toContain(`/jobs/${id}/answer`);
+    expect(page).not.toContain(`/jobs/${id}/retry`);
+    expect(page).not.toContain(`/jobs/${id}/done`);
+    expect(page).not.toContain('name="answer"');
+  });
+
+  test("an answer is refused with a clear message and nothing is saved", async () => {
+    const { app, repo, paths, id, question } = await expiredJob();
+    const res = await answerForm(app, id, "30 days", question);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("This job expired");
+    expect(repo.get(id)?.state).toBe("expired");
+    expect(loadProfile(paths)?.answers["what is your notice period?"]).toBeUndefined();
+  });
+
+  test("Mark as done, Retry and Retry form once are refused", async () => {
+    const { app, repo, sender, id } = await expiredJob();
+    for (const action of ["done", "retry", "retry-form"]) {
+      const res = await post(app, `/jobs/${id}/${action}`, {});
+      expect(res.status, action).toBe(400);
+    }
+    expect(repo.get(id)?.state).toBe("expired");
+    expect(repo.applicationsFor(id)).toEqual([]);
+    expect(sender.sent).toEqual([]);
   });
 });
 

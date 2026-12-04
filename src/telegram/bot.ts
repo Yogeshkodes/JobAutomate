@@ -227,7 +227,10 @@ export function createBot(deps: BotDeps): Bot {
       sourceUrl: input.kind === "text" ? input.url : null,
     });
     const done = await processJob(job.id, input, deps.pipeline);
-    await say(chatId, formatSummary(done));
+    const sent = await say(chatId, formatSummary(done));
+    // The notifier sends later outcomes (a retry, a daily-sweep send, an expiry) only for jobs the chat
+    // has heard about: this record is how a job that came from Telegram becomes one of them.
+    state.rememberMessage(sent.messageId, { jobId: job.id, kind: "summary" });
   }
 
   async function intake(chatId: number, msg: Message): Promise<void> {

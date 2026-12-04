@@ -484,10 +484,11 @@ export function renderJob(view: {
       job.pendingQuestion === view.noResumeQuestion
         ? `<div class="warn"><strong>A resume is needed.</strong>
 <p><a href="/setup">Upload a resume on the Setup page</a>, then retry.</p>
-<form method="post" action="/jobs/${id}/answer"><button type="submit">Retry</button></form></div>`
+<form method="post" action="/jobs/${id}/answer"><input type="hidden" name="expectedQuestion" value="${e(job.pendingQuestion)}"><button type="submit">Retry</button></form></div>`
         : `<div class="warn"><strong>The tool needs an answer:</strong>
 <p class="question">${e(job.pendingQuestion)}</p>
 <form method="post" action="/jobs/${id}/answer">
+<input type="hidden" name="expectedQuestion" value="${e(job.pendingQuestion)}">
 <label for="answer">${answerLabel(view.pendingKind)}</label>
 <input type="text" id="answer" name="answer" required>
 <p><button type="submit">Save answer and continue</button></p></form></div>`;
@@ -510,7 +511,13 @@ export function renderJob(view: {
     }
     action = parts.join("\n");
   }
-  const unconfirmedNote = job.state === "failed" ? reasonHelp(job.reason) : "";
+  const unconfirmedNote =
+    job.state === "failed"
+      ? reasonHelp(job.reason)
+      : job.state === "expired"
+        ? `<div class="warn"><strong>This job expired.</strong>
+<p>Nobody answered for 7 days, so the tool stopped waiting. Nothing more will happen on its own. If you still want to apply, paste the post again on the <a href="/jobs">Jobs page</a>.</p></div>`
+        : "";
 
   const apps = view.applications.length
     ? view.applications.map(renderApplication).join("")

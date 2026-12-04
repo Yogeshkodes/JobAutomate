@@ -27,11 +27,16 @@ export type JobRow = {
   pendingData: string | null;
   /** How many times this job's draft email failed the fact check. Never reset. */
   factCheckRounds: number;
-  /** When the user was last reminded about this job (Telegram sweep); null if never. */
+  /**
+   * When the user was last reminded about this job (Telegram sweep); null if never. Cleared by
+   * `JobRepo.update` whenever the job starts waiting on something new (see `stateChangedAt`).
+   */
   remindedAt: string | null;
   /**
-   * When `state` last changed. Set at insert and by `JobRepo.update` on a real state change; null
-   * only on rows that predate migration 4, where readers use `updatedAt` instead.
+   * When the job last started waiting on something new: set at insert and by `JobRepo.update` on a
+   * real state change, or when a needs_input job is given a different question (so a user who is
+   * answering a form question by question is not expired for the age of the first one). Null only
+   * on rows that predate migration 4: readers use `waitingSince`, which falls back to `updatedAt`.
    */
   stateChangedAt: string | null;
   createdAt: string;
@@ -73,6 +78,11 @@ const PATCH_COLUMNS: Record<keyof JobPatch, string> = {
   sourceText: "source_text",
   remindedAt: "reminded_at",
 };
+
+/** When the job started waiting on its current state; rows without `stateChangedAt` use `updatedAt`. */
+export function waitingSince(job: Pick<JobRow, "stateChangedAt" | "updatedAt">): string {
+  return job.stateChangedAt ?? job.updatedAt;
+}
 
 /** Same company + role written with different case, spacing or punctuation gives the same key. */
 const norm = (s: string) =>
@@ -174,20 +184,42 @@ export class JobRepo {
         values.push(value);
       }
     }
-    if (patch.state !== undefined) {
-      // Only a real change counts: re-saving the same state must not restart the reminder clock.
-      const current = this.db.prepare("SELECT state FROM jobs WHERE id = ?").get(id) as { state: string } | undefined;
+    const newQuestion = typeof patch.pendingQuestion === "string";
+    let restarted = false;
+    if (patch.state !== undefined || newQuestion) {
+      // Only a real change counts: re-saving the same state or question must not restart the clock.
+      const current = this.db.prepare("SELECT state, pending_question FROM jobs WHERE id = ?").get(id) as
+        | { state: string; pending_question: string | null }
+        | undefined;
       if (current === undefined) throw new Error(`Job ${id} not found`);
-      if (current.state !== patch.state) {
+      const stateChanged = patch.state !== undefined && current.state !== patch.state;
+      const questionChanged = newQuestion && current.pending_question !== patch.pendingQuestion;
+      if (stateChanged || questionChanged) {
+        restarted = true;
         sets.push("state_changed_at = ?");
         values.push(now);
+        // The job waits on something new, so an earlier reminder no longer covers it. A reminder
+        // written in the same patch is the caller's choice and stays.
+        if (patch.remindedAt === undefined) sets.push("reminded_at = NULL");
       }
     }
+    // A row from before migration 4 has no state_changed_at and is aged by updated_at. Any write
+    // bumps updated_at, so that age is pinned here first (SET reads the old row): writing a reminder
+    // must not give an old job a fresh 7 days.
+    if (!restarted) sets.push("state_changed_at = COALESCE(state_changed_at, updated_at)");
     sets.push("updated_at = ?");
     values.push(now);
     const res = this.db.prepare(`UPDATE jobs SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
     if (res.changes === 0) throw new Error(`Job ${id} not found`);
     return this.mustGet(id);
+  }
+
+  /** Jobs that wait on the user (needs_input, needs_user): the ones the sweep reminds and expires. */
+  listWaiting(): JobRow[] {
+    return this.db
+      .prepare("SELECT * FROM jobs WHERE state IN ('needs_input', 'needs_user') ORDER BY id ASC")
+      .all()
+      .map(toJob);
   }
 
   findByDedupKey(key: string, excludeId: number): JobRow | null {
