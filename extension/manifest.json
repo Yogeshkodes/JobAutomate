@@ -2,9 +2,15 @@
   "manifest_version": 3,
   "name": "JobAutomate: send job posts",
   "version": "0.1.0",
-  "description": "Send the job post you are reading to your local JobAutomate app. Reads the page only when you click.",
-  "permissions": ["activeTab", "scripting", "contextMenus", "storage"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "description": "Send the job post you are reading to your local JobAutomate app. Reads the page only when you click. Optionally runs portal applications the app hands it.",
+  "permissions": ["activeTab", "alarms", "scripting", "contextMenus", "storage", "tabs"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "https://www.naukri.com/*"],
+  "web_accessible_resources": [
+    {
+      "resources": ["portals/bridge.js", "portals/index.js", "portals/naukri.js", "portals/origins.js"],
+      "matches": ["https://www.naukri.com/*"]
+    }
+  ],
   "background": {
     "service_worker": "background.js",
     "type": "module"

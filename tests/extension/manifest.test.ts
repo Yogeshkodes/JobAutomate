@@ -22,25 +22,50 @@ describe("extension manifest", () => {
     expect(manifest["description"]).toBeTruthy();
   });
 
-  it("asks for exactly activeTab, scripting, contextMenus and storage", () => {
-    expect([...manifest["permissions"]].sort()).toEqual(["activeTab", "contextMenus", "scripting", "storage"]);
+  it("asks for exactly activeTab, alarms, scripting, contextMenus, storage and tabs", () => {
+    // alarms: the 1-minute poll of the portal task runner. tabs: open and close the runner's own tab.
+    expect([...manifest["permissions"]].sort()).toEqual([
+      "activeTab",
+      "alarms",
+      "contextMenus",
+      "scripting",
+      "storage",
+      "tabs",
+    ]);
     expect(manifest["optional_permissions"]).toBeUndefined();
     expect(manifest["optional_host_permissions"]).toBeUndefined();
   });
 
-  it("limits host access to the local app and never uses <all_urls>", () => {
-    expect([...manifest["host_permissions"]].sort()).toEqual(["http://127.0.0.1/*", "http://localhost/*"]);
+  it("limits host access to the local app and naukri.com and never uses <all_urls>", () => {
+    expect([...manifest["host_permissions"]].sort()).toEqual([
+      "http://127.0.0.1/*",
+      "http://localhost/*",
+      "https://www.naukri.com/*",
+    ]);
     const text = JSON.stringify(manifest);
     expect(text).not.toContain("<all_urls>");
     expect(text).not.toContain("*://*/*");
     expect(text).not.toMatch(/https?:\/\/\*\//);
+    expect(text).not.toMatch(/linkedin|lnkd/i);
   });
 
-  it("injects nothing by itself: no content scripts, no web-accessible resources, no external pages", () => {
+  it("injects nothing by itself: no content scripts, no external pages", () => {
     expect(manifest["content_scripts"]).toBeUndefined();
-    expect(manifest["web_accessible_resources"]).toBeUndefined();
     expect(manifest["externally_connectable"]).toBeUndefined();
     expect(manifest["declarative_net_request"]).toBeUndefined();
+  });
+
+  it("exposes only the adapter modules, and only to naukri.com (the injected script imports them)", () => {
+    const entries = manifest["web_accessible_resources"] as { resources: string[]; matches: string[] }[];
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.matches).toEqual(["https://www.naukri.com/*"]);
+    expect([...(entries[0]?.resources ?? [])].sort()).toEqual([
+      "portals/bridge.js",
+      "portals/index.js",
+      "portals/naukri.js",
+      "portals/origins.js",
+    ]);
+    for (const resource of entries[0]?.resources ?? []) expect(existsSync(join(dir, resource)), resource).toBe(true);
   });
 
   it("keeps the default content security policy", () => {
@@ -72,15 +97,32 @@ describe("extension manifest", () => {
   });
 
   it("uses only the chrome APIs the manifest permissions cover and no dynamic code", () => {
-    const allowed = new Set(["runtime", "storage", "scripting", "contextMenus", "tabs", "action"]);
+    const allowed = new Set(["runtime", "storage", "scripting", "contextMenus", "tabs", "action", "alarms"]);
     for (const file of jsFiles(dir)) {
       const source = readFileSync(file, "utf8");
       for (const [, api] of source.matchAll(/\bchrome\.(\w+)/g)) {
         expect(allowed.has(api!), `${file}: chrome.${api}`).toBe(true);
       }
       expect(source, file).not.toMatch(/\beval\s*\(|new Function\s*\(/);
-      expect(source, file).not.toMatch(/onUpdated|webNavigation|MutationObserver/);
+      expect(source, file).not.toMatch(/webNavigation|MutationObserver/);
+      // Only the task runner waits for its own tab to finish loading.
+      if (!file.endsWith(join("lib", "portalRunner.js"))) expect(source, file).not.toMatch(/onUpdated/);
     }
+  });
+
+  it("keeps the portal runner opt-in: nothing starts a poll unless the stored switch is on", () => {
+    const background = readFileSync(join(dir, "background.js"), "utf8");
+    expect(background).toMatch(/loadRunnerEnabled/);
+    const runner = readFileSync(join(dir, "lib", "portalRunner.js"), "utf8");
+    expect(runner).toMatch(/stored\[RUNNER_ENABLED_KEY\] === true/);
+  });
+
+  it("has an options checkbox for the runner that starts unchecked", () => {
+    const html = readFileSync(join(dir, "options.html"), "utf8");
+    const box = /<input\b[^>]*id="portal-runner"[^>]*>/.exec(html)?.[0] ?? "";
+    expect(box).toMatch(/type="checkbox"/);
+    expect(box).not.toMatch(/\bchecked\b/);
+    expect(html).toContain("Let JobAutomate use this browser for portal applications");
   });
 
   it("does not reference chrome.* from the unit-tested helpers", () => {

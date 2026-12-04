@@ -8,6 +8,9 @@
     body { font: 15px/1.5 system-ui, sans-serif; max-width: 460px; margin: 32px auto; padding: 0 16px; color: #1b1b1f; background: #fff; }
     label { display: block; margin: 16px 0 4px; font-weight: 600; }
     input { font: inherit; width: 100%; box-sizing: border-box; padding: 8px; }
+    h2 { margin-top: 32px; font-size: 1.1em; }
+    label.check { display: flex; gap: 8px; align-items: center; margin: 8px 0 4px; }
+    label.check input { width: auto; }
     button { font: inherit; margin-top: 18px; padding: 8px 16px; border: 0; border-radius: 6px; background: #2457d6; color: #fff; cursor: pointer; }
     small { color: #5b5b66; }
     #status { margin-top: 12px; min-height: 1.4em; }
@@ -34,6 +37,12 @@
     <small>Stored only in this browser profile. It is not synced.</small>
     <div><button type="submit">Save</button></div>
   </form>
+  <h2>Portal applications</h2>
+  <label class="check" for="portal-runner">
+    <input id="portal-runner" type="checkbox">
+    Let JobAutomate use this browser for portal applications
+  </label>
+  <small>Off by default. When on, this browser checks the app once a minute. If the app has a Naukri task, it opens the job page in a background tab, reads it, and does only what the app says, one step at a time. It closes the tab afterwards and stops at the first problem. The browser must stay open. Automating a portal can break its terms and get your account restricted.</small>
   <p id="status" role="status" aria-live="polite"></p>
   <script type="module" src="options.js"></script>
 </body>
