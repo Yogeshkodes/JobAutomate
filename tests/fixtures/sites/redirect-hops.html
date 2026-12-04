@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Frontend Developer - Example Corp</title></head>
+<body>
+  <h1>Frontend Developer</h1>
+  <p>Example Corp is hiring a Frontend Developer to build the screens our customers use every day.</p>
+  <p>You will work with React and TypeScript, review code with a small team, and help keep the design system tidy.</p>
+  <p>We value clear writing, small steady changes and care for accessibility. The role is remote friendly within India.</p>
+  <p>You should have three or more years of experience shipping web applications and enjoy working closely with designers.</p>
+  <form action="/submit/redirect-hops" method="post">
+    <input name="name" type="text"><input name="email" type="email"><input name="cv" type="file">
+  </form>
+  <script>
+    // Every link below is a real redirect from this server to another host name. Tests map those
+    // names to 127.0.0.1, so a hop the browser guard fails to stop shows up as a local request.
+    var port = location.port;
+    function via(host, path) {
+      return "/redirect?to=" + encodeURIComponent("http://" + host + ":" + port + path);
+    }
+    var mode = new URLSearchParams(location.search).get("mode") || "frames";
+    if (mode === "frames") {
+      var frame = document.createElement("iframe");
+      frame.src = via("www.linkedin.com", "/embed/apply");
+      document.body.appendChild(frame);
+      var privateFrame = document.createElement("iframe");
+      privateFrame.src = via("wiki.internal", "/secret");
+      document.body.appendChild(privateFrame);
+      var pixel = document.createElement("img");
+      pixel.src = via("lnkd.in", "/pixel.png");
+      document.body.appendChild(pixel);
+    } else if (mode === "popup") {
+      window.open(via("www.linkedin.com", "/jobs/view/2"));
+    }
+  </script>
+</body>
+</html>

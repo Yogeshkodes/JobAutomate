@@ -20,7 +20,14 @@ type Setup = {
 };
 
 function setup(
-  over: { fetchImpl?: FetchLike; timeoutMs?: number; maxBytes?: number; hostGapMs?: Record<string, number> } = {},
+  over: {
+    fetchImpl?: FetchLike;
+    timeoutMs?: number;
+    maxBytes?: number;
+    hostGapMs?: Record<string, number>;
+    /** The fixture server listens on 127.0.0.1, so most tests need the test-only escape hatch. */
+    allowPrivate?: boolean;
+  } = {},
 ): Setup {
   const repo = new SearchRepo(openDb(":memory:"));
   let t = START;
@@ -42,6 +49,7 @@ function setup(
     ...(over.timeoutMs !== undefined ? { timeoutMs: over.timeoutMs } : {}),
     ...(over.maxBytes !== undefined ? { maxBytes: over.maxBytes } : {}),
     ...(over.hostGapMs !== undefined ? { hostGapMs: over.hostGapMs } : {}),
+    testOnlyAllowPrivateHosts: over.allowPrivate ?? true,
   });
   return { http, repo, sleeps, seenUrls, advance: (ms) => (t += ms), clock: () => t };
 }
@@ -179,6 +187,77 @@ describe("redirects", () => {
   });
 });
 
+describe("addresses on this machine or its network", () => {
+  type Answer = { status: number; location?: string };
+  /** A fetch stub that answers by URL; robots.txt is 404 everywhere unless listed. */
+  function routes(answers: Record<string, Answer>): FetchLike {
+    return async (url) => {
+      const answer = answers[url] ?? (url.endsWith("/robots.txt") ? { status: 404 } : { status: 200 });
+      return {
+        status: answer.status,
+        headers: { get: (name) => (name.toLowerCase() === "location" ? (answer.location ?? null) : null) },
+        text: async () => "ok",
+      };
+    };
+  }
+  const isPrivateRequest = (url: string) => !new URL(url).hostname.endsWith("example.com");
+
+  test("a loopback, private or link-local start URL is refused before any request, by default", async () => {
+    const s = setup({ allowPrivate: false, fetchImpl: routes({}) });
+    for (const url of [
+      server.url("/status/200"),
+      "http://localhost:4477/",
+      "http://10.0.0.5/jobs",
+      "http://192.168.1.20/jobs",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[::1]/",
+      "http://2130706433/",
+    ]) {
+      expect(await s.http.get(url), url).toEqual({ kind: "blocked", why: "private_host" });
+    }
+    expect(await s.http.postJson("http://10.1.2.3/api", {})).toEqual({ kind: "blocked", why: "private_host" });
+    expect(s.seenUrls).toEqual([]);
+    expect(server.requests).toHaveLength(0);
+  });
+
+  test("a redirect from a public page to a private address is refused before that hop is sent", async () => {
+    for (const target of [
+      "http://127.0.0.1:4477/settings",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://192.168.1.1/",
+      "http://[::ffff:127.0.0.1]/",
+      "//localhost/x",
+      "http://intranet/",
+    ]) {
+      const s = setup({ allowPrivate: false, fetchImpl: routes({ "https://jobs.example.com/a": { status: 302, location: target } }) });
+      expect(await s.http.get("https://jobs.example.com/a"), target).toEqual({ kind: "blocked", why: "private_host" });
+      expect(s.seenUrls).toContain("https://jobs.example.com/a");
+      expect(s.seenUrls.filter(isPrivateRequest), target).toEqual([]);
+    }
+  });
+
+  test("a redirect deeper in the chain to a private address is refused too", async () => {
+    const s = setup({
+      allowPrivate: false,
+      fetchImpl: routes({
+        "https://jobs.example.com/a": { status: 301, location: "https://www.example.com/b" },
+        "https://www.example.com/b": { status: 307, location: "http://10.0.0.1/c" },
+      }),
+    });
+    expect(await s.http.postJson("https://jobs.example.com/a", { q: 1 })).toEqual({ kind: "blocked", why: "private_host" });
+    expect(s.seenUrls.filter(isPrivateRequest)).toEqual([]);
+  });
+
+  test("a robots.txt that redirects to a private address is not followed", async () => {
+    const s = setup({
+      allowPrivate: false,
+      fetchImpl: routes({ "https://jobs.example.com/robots.txt": { status: 302, location: "http://127.0.0.1/robots.txt" } }),
+    });
+    expect(await s.http.get("https://jobs.example.com/a")).toEqual({ kind: "blocked", why: "robots" });
+    expect(s.seenUrls.filter(isPrivateRequest)).toEqual([]);
+  });
+});
+
 describe("robots.txt", () => {
   test("robots disallow blocks", async () => {
     server.robots = "disallow-private";
@@ -283,6 +362,7 @@ describe("robots.txt", () => {
       repo: first.repo,
       now: () => new Date(first.clock()),
       sleep: async () => {},
+      testOnlyAllowPrivateHosts: true,
     });
     expect(await second.get(server.url("/private/x"))).toEqual({ kind: "blocked", why: "robots" });
     expect(robotsRequests()).toHaveLength(1);

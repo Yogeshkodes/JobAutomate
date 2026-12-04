@@ -152,6 +152,34 @@ function parseJobLines(text: string): JobLine[] {
 
 type RequestOutcome = { finds: WebFind[]; searchesUsed: number };
 
+/**
+ * Thrown when every web search request of a run failed. `searchesUsed` holds the searches that were
+ * billed before the failures (a paused turn that was resumed and then failed), so the caller can
+ * still count them against the day's budget. The message carries the error class only.
+ */
+export class WebSearchError extends Error {
+  readonly searchesUsed: number;
+
+  constructor(cause: unknown, searchesUsed: number) {
+    super(`web search failed: ${describeFailure(cause)}`, { cause });
+    this.name = "WebSearchError";
+    this.searchesUsed = searchesUsed;
+  }
+}
+
+/** The searches a failed `findJobs` call still spent; 0 for any other error. */
+export function searchesUsedBy(err: unknown): number {
+  return err instanceof WebSearchError ? err.searchesUsed : 0;
+}
+
+/** A request that threw after some of its turns had already used searches. */
+class RequestFailure {
+  constructor(
+    readonly cause: unknown,
+    readonly searchesUsed: number,
+  ) {}
+}
+
 async function runRequest(
   client: Anthropic,
   model: string,
@@ -165,22 +193,31 @@ async function runRequest(
   let text = "";
   let searchesUsed = 0;
   let refused = false;
+  const allowance = tool.max_uses ?? 0;
 
   for (let resumed = 0; ; resumed += 1) {
-    const res = await client.messages.create({
-      model,
-      max_tokens: MAX_TOKENS,
-      system: SYSTEM_RULES,
-      // A copy, because the loop below appends to messages after the call.
-      messages: [...messages],
-      tools: [tool],
-      output_config: { effort: "low" },
-    });
+    let res: Anthropic.Message;
+    try {
+      res = await client.messages.create({
+        model,
+        max_tokens: MAX_TOKENS,
+        system: SYSTEM_RULES,
+        // A copy, because the loop below appends to messages after the call.
+        messages: [...messages],
+        // max_uses limits one API call, not the conversation: a resumed turn gets only what is left.
+        tools: [{ ...tool, max_uses: allowance - searchesUsed }],
+        output_config: { effort: "low" },
+      });
+    } catch (err) {
+      throw new RequestFailure(err, searchesUsed);
+    }
     searchesUsed += res.usage.server_tool_use?.web_search_requests ?? 0;
     if (res.stop_reason === "refusal") {
       refused = true;
       break;
     }
+    // A reply cut off before its JOB lines would otherwise look the same as "no openings".
+    if (res.stop_reason === "max_tokens") log("web search reply cut off: max_tokens");
     for (const block of res.content) {
       if (block.type === "text") {
         text += `${block.text}\n`;
@@ -197,6 +234,8 @@ async function runRequest(
       }
     }
     if (res.stop_reason !== "pause_turn" || resumed >= MAX_PAUSE_RESUMES) break;
+    // Out of searches: resuming could only spend more, so the paused turn is read as it is.
+    if (searchesUsed >= allowance) break;
     messages.push({ role: "assistant", content: res.content as Anthropic.ContentBlockParam[] });
   }
 
@@ -229,22 +268,28 @@ export function createClaudeJobSearch(
 ): JobSearchAi {
   return {
     async findJobs(plan, terms) {
-      const requests: { tool: SearchTool; prompt: string }[] = [];
-      for (const company of plan.companies) {
-        const kind = { name: company.name, domains: company.domains };
-        requests.push({ tool: buildTool(kind, company.maxUses, terms), prompt: describeRequest(kind, terms) });
-      }
-      if (plan.general) {
-        requests.push({ tool: buildTool("general", plan.general.maxUses, terms), prompt: describeRequest("general", terms) });
-      }
+      const requests: { kind: "general" | { name: string; domains: string[] }; maxUses: number }[] = [
+        ...plan.companies.map((company) => ({ kind: { name: company.name, domains: company.domains }, maxUses: company.maxUses })),
+        ...(plan.general ? [{ kind: "general" as const, maxUses: plan.general.maxUses }] : []),
+      ];
+      // The plan fits the day's budget; a request that used more than it was given takes it out of the later ones.
+      const planned = requests.reduce((sum, request) => sum + request.maxUses, 0);
 
       const finds = new Map<string, WebFind>();
       let searchesUsed = 0;
       let firstError: unknown = null;
       let succeeded = 0;
       for (const request of requests) {
+        const maxUses = Math.min(request.maxUses, planned - searchesUsed);
+        if (maxUses <= 0) break;
         try {
-          const outcome = await runRequest(client, getSettings().models.triage, request.tool, request.prompt, log);
+          const outcome = await runRequest(
+            client,
+            getSettings().models.triage,
+            buildTool(request.kind, maxUses, terms),
+            describeRequest(request.kind, terms),
+            log,
+          );
           succeeded += 1;
           searchesUsed += outcome.searchesUsed;
           for (const find of outcome.finds) {
@@ -252,12 +297,15 @@ export function createClaudeJobSearch(
             if (key !== null && !finds.has(key)) finds.set(key, find);
           }
         } catch (err) {
-          firstError ??= err;
-          log(`web search request failed: ${describeFailure(err)}`);
+          const failure = err instanceof RequestFailure ? err : new RequestFailure(err, 0);
+          // Searches billed before the failure still count against the day's budget.
+          searchesUsed += failure.searchesUsed;
+          firstError ??= failure.cause;
+          log(`web search request failed: ${describeFailure(failure.cause)}`);
         }
       }
       // One failed request keeps the others' finds; when every request failed the caller has to hear about it.
-      if (succeeded === 0 && firstError !== null) throw firstError;
+      if (succeeded === 0 && firstError !== null) throw new WebSearchError(firstError, searchesUsed);
       return { finds: [...finds.values()], searchesUsed };
     },
   };

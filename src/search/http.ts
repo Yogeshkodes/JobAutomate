@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { isLinkedIn } from "../intake/intake.js";
+import { isPrivateHost } from "./hostGuard.js";
 import type { SearchRepo } from "./repo.js";
 import { contentSignals, crawlDelaySeconds, parseRobots, robotsAllows, type RobotsRules } from "./robots.js";
 
@@ -21,7 +22,7 @@ export type HttpHeaders = { get(name: string): string | null };
 export type HttpOutcome =
   | { kind: "ok"; status: number; url: string; text: string; headers: HttpHeaders }
   | { kind: "not_modified" }
-  | { kind: "blocked"; why: "linkedin" | "robots" | "content_signal" | "forbidden" }
+  | { kind: "blocked"; why: "linkedin" | "private_host" | "robots" | "content_signal" | "forbidden" }
   | { kind: "rate_limited"; retryAfterMs: number }
   | {
       kind: "error";
@@ -61,6 +62,11 @@ export type SearchHttpDeps = {
   hostGapMs?: Record<string, number>;
   timeoutMs?: number;
   maxBytes?: number;
+  /**
+   * Tests only: lets requests reach loopback and private addresses (the fixture server listens on
+   * 127.0.0.1). App code never sets this; without it every hop to such an address is refused.
+   */
+  testOnlyAllowPrivateHosts?: boolean;
 };
 
 const DEFAULT_GAP_MS = 2_000;
@@ -129,6 +135,7 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = deps.maxBytes ?? DEFAULT_MAX_BYTES;
   const hostGaps = { ...BUILTIN_HOST_GAPS, ...deps.hostGapMs };
+  const allowPrivateHosts = deps.testOnlyAllowPrivateHosts === true;
 
   const lastSlot = new Map<string, number>();
   // Parsed robots.txt per origin; `null` rules means "could not be read, stay out for now".
@@ -192,8 +199,9 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
   }
 
   /**
-   * Sends the request and follows up to 3 redirects by hand. Every hop is checked for LinkedIn first
-   * and then by `check` (the robots check), before any network call for that hop.
+   * Sends the request and follows up to 3 redirects by hand. Every hop (robots.txt requests included)
+   * is checked for LinkedIn, then for an address on this machine's own network, then by `check` (the
+   * robots check), before any network call for that hop.
    */
   async function transport(
     method: "GET" | "POST",
@@ -209,6 +217,7 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
     let headers = baseHeaders;
     for (let followed = 0; ; followed += 1) {
       if (isLinkedIn(url)) return { kind: "blocked", why: "linkedin" };
+      if (!allowPrivateHosts && isPrivateHost(url)) return { kind: "blocked", why: "private_host" };
       if (check) {
         const blocked = await check(url);
         if (blocked) return blocked;

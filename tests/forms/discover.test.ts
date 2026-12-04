@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Page } from "playwright";
+import { chromium, type Browser, type Page } from "playwright";
 import { launchTestBrowser } from "../../src/browser/browser.js";
 import { findApplicationForm, isBlocker } from "../../src/forms/discover.js";
 import { isLinkedIn } from "../../src/intake/intake.js";
@@ -369,6 +369,70 @@ describe("findApplicationForm", () => {
       });
       await findApplicationForm(page, `${MOCK_ORIGIN}/job`);
       expect(reached).toEqual([]);
+    });
+
+    describe("every redirect hop", () => {
+      // LinkedIn's names resolve to the local fixture server in this browser, so a hop the guard
+      // failed to stop shows up in `server.requests` instead of leaving the machine.
+      const SINK_HOSTS = ["www.linkedin.com", "linkedin.com", "lnkd.in"];
+      let sinkBrowser: Browser;
+      let sinkPage: Page;
+
+      beforeAll(async () => {
+        sinkBrowser = await chromium.launch({
+          headless: true,
+          args: [`--host-resolver-rules=${SINK_HOSTS.map((host) => `MAP ${host} 127.0.0.1`).join(", ")}`],
+        });
+      });
+      afterAll(async () => {
+        await sinkBrowser.close();
+      });
+      beforeEach(async () => {
+        sinkPage = await (await sinkBrowser.newContext()).newPage();
+        server.requests.length = 0;
+      });
+      afterEach(async () => {
+        await sinkPage.context().close();
+      });
+
+      const sinkUrl = (host: string, path: string): string => {
+        const url = new URL(server.url(path));
+        url.hostname = host;
+        return url.toString();
+      };
+      const via = (target: string) => server.url(`/redirect?to=${encodeURIComponent(target)}`);
+      const linkedinRequests = () =>
+        server.requests
+          .filter((r) => SINK_HOSTS.some((host) => String(r.headers.host ?? "").startsWith(`${host}:`)))
+          .map((r) => `${String(r.headers.host)} ${r.url}`);
+
+      it("stops a start URL that redirects to LinkedIn before the hop is sent", async () => {
+        const blocker = expectBlocker(await findApplicationForm(sinkPage, via(sinkUrl("www.linkedin.com", "/jobs/view/1"))));
+        expect(blocker.kind).toBe("linkedin");
+        expect(server.requests.some((r) => r.url.startsWith("/redirect?"))).toBe(true);
+        expect(linkedinRequests()).toEqual([]);
+      });
+
+      it("stops a chain of redirects that ends on LinkedIn", async () => {
+        const blocker = expectBlocker(await findApplicationForm(sinkPage, via(via(sinkUrl("lnkd.in", "/abc")))));
+        expect(blocker.kind).toBe("linkedin");
+        expect(server.requests.filter((r) => r.url.startsWith("/redirect?"))).toHaveLength(2);
+        expect(linkedinRequests()).toEqual([]);
+      });
+
+      it("never sends the LinkedIn hop of a redirecting iframe or image, and still finds the form", async () => {
+        const handle = expectForm(await findApplicationForm(sinkPage, server.url("/redirect-hops.html?mode=frames")));
+        expect(handle.frame).toBe(sinkPage.mainFrame());
+        expect(server.requests.filter((r) => r.url.startsWith("/redirect?")).length).toBeGreaterThanOrEqual(3);
+        expect(linkedinRequests()).toEqual([]);
+      });
+
+      it("never sends the LinkedIn hop of a popup's redirect", { timeout: 20_000 }, async () => {
+        await findApplicationForm(sinkPage, server.url("/redirect-hops.html?mode=popup"));
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(server.requests.some((r) => r.url.startsWith("/redirect?"))).toBe(true);
+        expect(linkedinRequests()).toEqual([]);
+      });
     });
 
     it("removes its route when discovery ends", async () => {

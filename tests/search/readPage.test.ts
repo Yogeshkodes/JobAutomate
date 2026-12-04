@@ -1,22 +1,48 @@
-import type { Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
-import { launchTestBrowser } from "../../src/browser/browser.js";
 import { openDb } from "../../src/db/db.js";
 import { exclusive, type PipelineDeps } from "../../src/pipeline/processJob.js";
-import { createSearchHttp, type HttpOutcome, type SearchHttp } from "../../src/search/http.js";
-import { MIN_DESCRIPTION_CHARS, isPrivateHost, readJobPage } from "../../src/search/readPage.js";
+import { isPrivateHost } from "../../src/search/hostGuard.js";
+import { createSearchHttp, type FetchLike, type HttpOutcome, type SearchHttp } from "../../src/search/http.js";
+import { MIN_DESCRIPTION_CHARS, readJobPage } from "../../src/search/readPage.js";
 import { SearchRepo } from "../../src/search/repo.js";
 import { startFixtureServer, type FixtureServer } from "../helpers/fixtureServer.js";
 
+/** The fixture server's host: the only private address these tests let through. */
+const FIXTURE_HOSTS = ["127.0.0.1"];
+/**
+ * LinkedIn's names and a private-looking name resolve to the local fixture server in this browser,
+ * so a request the guard failed to stop shows up in `server.requests` instead of leaving the machine.
+ */
+const SINK_HOSTS = ["www.linkedin.com", "linkedin.com", "lnkd.in", "wiki.internal"];
+
 let server: FixtureServer;
-let browser: Awaited<ReturnType<typeof launchTestBrowser>>;
+let browser: { context: BrowserContext; close(): Promise<void> };
 
 beforeAll(async () => {
-  browser = await launchTestBrowser();
+  const launched: Browser = await chromium.launch({
+    headless: true,
+    args: [`--host-resolver-rules=${SINK_HOSTS.map((host) => `MAP ${host} 127.0.0.1`).join(", ")}`],
+  });
+  browser = { context: await launched.newContext(), close: () => launched.close() };
 });
 afterAll(async () => {
   await browser.close();
 });
+
+/** The fixture server's URL for `path` under another host name (one of `SINK_HOSTS`). */
+function sinkUrl(host: string, path: string): string {
+  const url = new URL(server.url(path));
+  url.hostname = host;
+  return url.toString();
+}
+
+/** Requests that reached the fixture server under one of the sink names. */
+function sinkRequests(): string[] {
+  return server.requests
+    .filter((r) => SINK_HOSTS.some((host) => String(r.headers.host ?? "").startsWith(`${host}:`)))
+    .map((r) => `${String(r.headers.host)} ${r.url}`);
+}
 beforeEach(async () => {
   server = await startFixtureServer();
 });
@@ -26,9 +52,18 @@ afterEach(async () => {
 
 type Opened = { opened: number; closed: number };
 
-function makeOpenPage(counts: Opened) {
+/** A fake job site the browser can open; pages are served by a route, so nothing leaves the machine. */
+const MOCK_ORIGIN = "http://jobs.example.test";
+
+function makeOpenPage(counts: Opened, site: Record<string, string> = {}) {
   return vi.fn<PipelineDeps["openPage"]>(async () => {
     const page: Page = await browser.context.newPage();
+    await page.route(`${MOCK_ORIGIN}/**`, (route) => {
+      const body = site[new URL(route.request().url()).pathname];
+      return body === undefined
+        ? route.fulfill({ status: 404, contentType: "text/plain", body: "Not found" })
+        : route.fulfill({ status: 200, contentType: "text/html", body });
+    });
     counts.opened += 1;
     return {
       page,
@@ -40,13 +75,14 @@ function makeOpenPage(counts: Opened) {
   });
 }
 
-function realHttp(): SearchHttp {
+function realHttp(fetchImpl: FetchLike = (url, init) => fetch(url, init), allowFixture = true): SearchHttp {
   return createSearchHttp({
-    fetchImpl: (url, init) => fetch(url, init),
+    fetchImpl,
     repo: new SearchRepo(openDb(":memory:")),
     now: () => new Date(),
     sleep: async () => undefined,
     hostGapMs: { "127.0.0.1": 0, localhost: 0 },
+    ...(allowFixture ? { testOnlyAllowPrivateHosts: true } : {}),
   });
 }
 
@@ -70,7 +106,7 @@ describe("readJobPage: fetch first", () => {
   test("a server page is read with fetch and the browser is not opened", async () => {
     const counts = { opened: 0, closed: 0 };
     const openPage = makeOpenPage(counts);
-    const result = await readJobPage(server.url("/search-job.html"), { http: realHttp(), openPage, allowPrivateHosts: true });
+    const result = await readJobPage(server.url("/search-job.html"), { http: realHttp(), openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS });
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.text).toContain("Senior React Developer");
@@ -122,7 +158,7 @@ describe("readJobPage: render when the text is thin", () => {
     const result = await readJobPage(server.url("/search-js-job.html"), {
       http: realHttp(),
       openPage,
-      allowPrivateHosts: true,
+      testOnlyAllowedPrivateHosts: FIXTURE_HOSTS,
       renderTimeoutMs: 10_000,
     });
     expect(result.ok).toBe(true);
@@ -140,7 +176,7 @@ describe("readJobPage: render when the text is thin", () => {
   test("still thin after the render is unreadable, and the page is closed", async () => {
     const counts = { opened: 0, closed: 0 };
     const openPage = makeOpenPage(counts);
-    const result = await readJobPage(server.url("/neutral.html"), { http: realHttp(), openPage, allowPrivateHosts: true });
+    const result = await readJobPage(server.url("/neutral.html"), { http: realHttp(), openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS });
     expect(result).toEqual({ ok: false, reason: "unreadable" });
     expect(counts).toEqual({ opened: 1, closed: 1 });
   });
@@ -151,7 +187,7 @@ describe("readJobPage: render when the text is thin", () => {
     let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => (release = resolve));
     const busy = exclusive(() => gate);
-    const reading = readJobPage(server.url("/search-js-job.html"), { http: realHttp(), openPage, allowPrivateHosts: true });
+    const reading = readJobPage(server.url("/search-js-job.html"), { http: realHttp(), openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS });
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(openPage).not.toHaveBeenCalled();
     release();
@@ -174,7 +210,7 @@ describe("readJobPage: render when the text is thin", () => {
     const openPage = makeOpenPage(counts);
     const url = server.url("/slow?ms=4000");
     const stub = stubHttp(okText("thin", url));
-    const result = await readJobPage(url, { http: stub.http, openPage, allowPrivateHosts: true, renderTimeoutMs: 400 });
+    const result = await readJobPage(url, { http: stub.http, openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS, renderTimeoutMs: 400 });
     expect(result).toEqual({ ok: false, reason: "error" });
     expect(counts).toEqual({ opened: 1, closed: 1 });
   });
@@ -200,7 +236,7 @@ describe("readJobPage: refusals", () => {
   test("a robots-blocked page is not rendered", async () => {
     server.robots = "disallow-js-job";
     const openPage = makeOpenPage({ opened: 0, closed: 0 });
-    const result = await readJobPage(server.url("/search-js-job.html"), { http: realHttp(), openPage, allowPrivateHosts: true });
+    const result = await readJobPage(server.url("/search-js-job.html"), { http: realHttp(), openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS });
     expect(result).toEqual({ ok: false, reason: "blocked" });
     expect(openPage).not.toHaveBeenCalled();
     expect(server.requests.some((r) => r.url === "/search-js-job.html")).toBe(false);
@@ -251,7 +287,7 @@ describe("readJobPage: refusals", () => {
     const elsewhere = `http://localhost:${new URL(server.url("/")).port}/search-js-job.html`;
     const start = server.url(`/redirect?to=${encodeURIComponent(elsewhere)}`);
     const stub = stubHttp(okText("thin", start));
-    const result = await readJobPage(start, { http: stub.http, openPage, allowPrivateHosts: true, renderTimeoutMs: 5_000 });
+    const result = await readJobPage(start, { http: stub.http, openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS, renderTimeoutMs: 5_000 });
     expect(result).toEqual({ ok: false, reason: "blocked" });
     expect(server.requests.some((r) => r.url === "/search-js-job.html")).toBe(false);
     expect(counts).toEqual({ opened: 1, closed: 1 });
@@ -262,9 +298,105 @@ describe("readJobPage: refusals", () => {
     const openPage = makeOpenPage(counts);
     const start = server.url(`/redirect?to=${encodeURIComponent("https://www.linkedin.com/jobs/view/1")}`);
     const stub = stubHttp(okText("thin", start));
-    const result = await readJobPage(start, { http: stub.http, openPage, allowPrivateHosts: true, renderTimeoutMs: 5_000 });
+    const result = await readJobPage(start, { http: stub.http, openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS, renderTimeoutMs: 5_000 });
     expect(result).toEqual({ ok: false, reason: "linkedin" });
     expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+
+  test("the fetch step never requests a private address a public page redirects to", async () => {
+    const privateTarget = server.url("/search-job.html");
+    // The public page is answered here; anything else goes to the real network stack, which only reaches the fixture server.
+    const fetchImpl: FetchLike = async (url, init) =>
+      url.startsWith("https://jobs.example.com/")
+        ? { status: url.endsWith("/robots.txt") ? 404 : 302, headers: { get: (name) => (name === "location" ? privateTarget : null) }, text: async () => "" }
+        : fetch(url, init);
+    const openPage = makeOpenPage({ opened: 0, closed: 0 });
+    const result = await readJobPage("https://jobs.example.com/a", { http: realHttp(fetchImpl, false), openPage });
+    expect(result).toEqual({ ok: false, reason: "blocked" });
+    expect(server.requests).toEqual([]);
+    expect(openPage).not.toHaveBeenCalled();
+  });
+});
+
+describe("readJobPage: the browser guard holds for every redirect hop", () => {
+  const read = (start: string, openPage: PipelineDeps["openPage"]) =>
+    readJobPage(start, {
+      http: stubHttp(okText("thin", start)).http,
+      openPage,
+      testOnlyAllowedPrivateHosts: FIXTURE_HOSTS,
+      renderTimeoutMs: 5_000,
+    });
+
+  test("a top-level chain of redirects that ends on LinkedIn is stopped before the last hop is sent", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const linkedin = sinkUrl("www.linkedin.com", "/jobs/view/1");
+    const start = server.url(`/redirect?to=${encodeURIComponent(server.url(`/redirect?to=${encodeURIComponent(linkedin)}`))}`);
+    expect(await read(start, makeOpenPage(counts))).toEqual({ ok: false, reason: "linkedin" });
+    expect(sinkRequests()).toEqual([]);
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+
+  test("iframes and images that redirect to LinkedIn or a private address are never requested there", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const result = await read(server.url("/redirect-hops.html?mode=frames"), makeOpenPage(counts));
+        expect(result.ok).toBe(true);
+    // Each redirect itself was answered by the fixture server; the hop behind it never left the browser.
+    expect(server.requests.filter((r) => r.url.startsWith("/redirect?")).length).toBe(3);
+    expect(sinkRequests()).toEqual([]);
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+
+  test("a popup that redirects to LinkedIn is stopped, closed, and does not spoil the read", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const popups: Page[] = [];
+    const onPage = (page: Page) => popups.push(page);
+    browser.context.on("page", onPage);
+    try {
+      const result = await read(server.url("/redirect-hops.html?mode=popup"), makeOpenPage(counts));
+      expect(result.ok).toBe(true);
+    } finally {
+      browser.context.off("page", onPage);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // The popup asked for the redirect; the hop behind it was never sent.
+    expect(server.requests.filter((r) => r.url.startsWith("/redirect?")).length).toBe(1);
+    expect(sinkRequests()).toEqual([]);
+    expect(popups.length).toBeGreaterThanOrEqual(2);
+    expect(popups.every((page) => page.isClosed())).toBe(true);
+  });
+});
+
+describe("readJobPage: a page that never finishes", () => {
+  test("is given up at the deadline, closed, and the pipeline queue is free again", { timeout: 30_000 }, async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    const started = Date.now();
+    const result = await readJobPage(server.url("/search-spin-job.html"), {
+      http: realHttp(),
+      openPage,
+      testOnlyAllowedPrivateHosts: FIXTURE_HOSTS,
+      renderTimeoutMs: 1_000,
+    });
+    expect(result).toEqual({ ok: false, reason: "error" });
+    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+    const queued = await Promise.race([
+      exclusive(async () => "ran"),
+      new Promise((resolve) => setTimeout(() => resolve("still blocked"), 2_000)),
+    ]);
+    expect(queued).toBe("ran");
+  });
+
+  test("an openPage that never answers does not hold the queue either", { timeout: 30_000 }, async () => {
+    const openPage = vi.fn<PipelineDeps["openPage"]>(() => new Promise(() => undefined));
+    const stub = stubHttp(okText("thin"));
+    const result = await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage, renderTimeoutMs: 500 });
+    expect(result).toEqual({ ok: false, reason: "error" });
+    const queued = await Promise.race([
+      exclusive(async () => "ran"),
+      new Promise((resolve) => setTimeout(() => resolve("still blocked"), 2_000)),
+    ]);
+    expect(queued).toBe("ran");
   });
 });
 

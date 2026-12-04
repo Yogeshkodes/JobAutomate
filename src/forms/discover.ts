@@ -1,4 +1,5 @@
-import { errors, type Frame, type Locator, type Page, type Request, type Route } from "playwright";
+import { errors, type Frame, type Locator, type Page } from "playwright";
+import { installHopGuard } from "../browser/hopGuard.js";
 import { isLinkedIn } from "../intake/intake.js";
 import {
   APPLY_CANDIDATES_SCRIPT,
@@ -106,58 +107,24 @@ type LinkedInGuard = {
 };
 
 /**
- * Aborts every request to a LinkedIn address (frames, redirects, popups and script-started loads
- * included) until `remove()` is called, so the persistent browser profile is never used there.
- * The page route runs ahead of any other route; the context route covers popups, which do not
- * inherit page routes.
+ * Stops every request to a LinkedIn address until `remove()` is called, so the persistent browser
+ * profile is never used there. That covers each redirect hop, not only the first request: the
+ * page's own navigations, iframes and subresources are checked hop by hop through the browser's
+ * request interception, and its popups are fetched by the guard one hop at a time (see
+ * `installHopGuard`). The guard's routes run ahead of any route added before it.
  */
 async function installLinkedInGuard(page: Page): Promise<LinkedInGuard> {
-  let blockedNavigation: string | null = null;
-
-  const handler = async (route: Route): Promise<void> => {
-    const request = route.request();
-    const target = parseHttpUrl(request.url());
-    if (!target || !isLinkedIn(target)) {
-      await route.fallback().catch(ignoreClosedPage);
-      return;
-    }
-    if (request.isNavigationRequest() && isTopLevelRequest(request)) {
-      blockedNavigation ??= request.url();
-    }
-    await route.abort("blockedbyclient").catch(ignoreClosedPage);
-  };
-
-  const context = page.context();
-  await page.route("**/*", handler);
-  try {
-    await context.route("**/*", handler);
-  } catch (err) {
-    // Never leave the page route behind if the context route could not be installed.
-    await page.unroute("**/*", handler).catch(ignoreClosedPage);
-    throw err;
-  }
+  const guard = await installHopGuard<"linkedin">(page, {
+    timeoutMs: NAVIGATION_TIMEOUT_MS,
+    decide: (url) => (isLinkedIn(url) ? "linkedin" : null),
+  });
   return {
     get blockedNavigation() {
-      return blockedNavigation;
+      return guard.refused()?.url ?? null;
     },
-    remove: async () => {
-      await page.unroute("**/*", handler).catch(ignoreClosedPage);
-      await context.unroute("**/*", handler).catch(ignoreClosedPage);
-    },
+    remove: () => guard.remove(),
   };
 }
-
-/** True for a navigation of a page itself (this page or a popup), not of an iframe inside it. */
-function isTopLevelRequest(request: Request): boolean {
-  try {
-    return request.frame().parentFrame() === null;
-  } catch {
-    return false;
-  }
-}
-
-/** Routing calls fail once the page or context is gone; there is nothing left to guard then. */
-function ignoreClosedPage(): void {}
 
 type PageScan = {
   captchaNames: string[];
@@ -326,6 +293,10 @@ async function settle(page: Page): Promise<void> {
   }
 }
 
+/**
+ * A last check of where the page ended up. The guard already stops every hop to LinkedIn before it
+ * is sent, so this only matters if a navigation slipped past it; by then the request has been made.
+ */
 function redirectedToLinkedIn(page: Page): Blocker | null {
   const current = parseHttpUrl(page.url());
   return current && isLinkedIn(current) ? linkedinBlocker(page.url()) : null;

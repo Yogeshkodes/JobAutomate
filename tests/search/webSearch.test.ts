@@ -4,8 +4,10 @@ import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 import { deriveSearchTerms, type SearchTerms } from "../../src/search/terms.js";
 import {
+  WebSearchError,
   createClaudeJobSearch,
   planWebSearch,
+  searchesUsedBy,
   webFindToListing,
   type WebSearchPlan,
 } from "../../src/search/webSearch.js";
@@ -346,14 +348,109 @@ describe("turn handling and usage", () => {
 
   test("searchesUsed sums usage.server_tool_use.web_search_requests", async () => {
     t.create
-      .mockResolvedValueOnce(reply({ content: [textBlock("a")], stop_reason: "pause_turn", searches: 2 }))
+      .mockResolvedValueOnce(reply({ content: [textBlock("a")], stop_reason: "pause_turn", searches: 1 }))
       .mockResolvedValueOnce(reply({ content: [textBlock("b")], searches: 1 }))
       .mockResolvedValueOnce(reply({ content: [textBlock("c")], searches: 3 }));
     const out = await t.ai.findJobs(
       { general: { maxUses: 3 }, companies: [{ name: "Acme", domains: ["acme.example"], maxUses: 2 }] },
       t.terms,
     );
-    expect(out.searchesUsed).toBe(6);
+    expect(out.searchesUsed).toBe(5);
+  });
+
+  test("a pause_turn resume gets only the searches that are left, never the full max_uses again", async () => {
+    t.create
+      .mockResolvedValueOnce(reply({ content: [textBlock("a")], stop_reason: "pause_turn", searches: 1 }))
+      .mockResolvedValueOnce(reply({ content: [textBlock("b")], stop_reason: "pause_turn", searches: 1 }))
+      .mockResolvedValueOnce(reply({ content: [textBlock("c")], searches: 1 }));
+    const out = await t.ai.findJobs(GENERAL, t.terms);
+    expect(t.create).toHaveBeenCalledTimes(3);
+    expect([0, 1, 2].map((call) => tool(t.body(call)).max_uses)).toEqual([3, 2, 1]);
+    expect(out.searchesUsed).toBe(3);
+  });
+
+  test("no resume is sent once the request has used all of its searches", async () => {
+    t.create.mockResolvedValue(reply({ content: [textBlock("still going")], stop_reason: "pause_turn", searches: 3 }));
+    const out = await t.ai.findJobs(GENERAL, t.terms);
+    expect(t.create).toHaveBeenCalledTimes(1);
+    expect(out.searchesUsed).toBe(3);
+  });
+
+  test("a request never spends more than its max_uses, even when the API reports more than it was given", async () => {
+    t.create
+      .mockResolvedValueOnce(reply({ content: [textBlock("a")], stop_reason: "pause_turn", searches: 2 }))
+      .mockResolvedValueOnce(reply({ content: [textBlock("b")], stop_reason: "pause_turn", searches: 5 }))
+      .mockResolvedValue(reply({ content: [textBlock("c")], searches: 1 }));
+    await t.ai.findJobs(GENERAL, t.terms);
+    expect(t.create).toHaveBeenCalledTimes(2);
+    expect(tool(t.body(1)).max_uses).toBe(1);
+  });
+
+  test("the run stops starting requests once the plan's searches are spent", async () => {
+    // The first company request reports more searches than it was given (2): the plan total (4) is then used up.
+    t.create
+      .mockResolvedValueOnce(reply({ content: [textBlock("a")], searches: 4 }))
+      .mockResolvedValue(reply({ content: [textBlock("b")], searches: 1 }));
+    const out = await t.ai.findJobs(
+      {
+        general: { maxUses: 1 },
+        companies: [
+          { name: "A Corp", domains: ["a.example"], maxUses: 2 },
+          { name: "B Corp", domains: ["b.example"], maxUses: 1 },
+        ],
+      },
+      t.terms,
+    );
+    expect(t.create).toHaveBeenCalledTimes(1);
+    expect(out.searchesUsed).toBe(4);
+  });
+
+  test("a later request gets less than its planned max_uses when earlier ones used more than planned", async () => {
+    t.create
+      .mockResolvedValueOnce(reply({ content: [textBlock("a")], searches: 3 }))
+      .mockResolvedValue(reply({ content: [textBlock("b")], searches: 1 }));
+    await t.ai.findJobs(
+      { general: { maxUses: 3 }, companies: [{ name: "A Corp", domains: ["a.example"], maxUses: 2 }] },
+      t.terms,
+    );
+    expect(t.create).toHaveBeenCalledTimes(2);
+    expect(tool(t.body(1)).max_uses).toBe(2);
+  });
+
+  test("searches billed before a resumed call threw are still counted", async () => {
+    t.create
+      .mockResolvedValueOnce(reply({ content: [textBlock("a")], stop_reason: "pause_turn", searches: 1 }))
+      .mockRejectedValueOnce(Object.assign(new Error("overloaded"), { name: "InternalServerError", status: 529 }))
+      .mockResolvedValueOnce(reply({ content: [resultBlock(["https://jobs.example.com/a"]), textBlock("JOB https://jobs.example.com/a | A | Dev")], searches: 1 }));
+    const out = await t.ai.findJobs(
+      { general: { maxUses: 2 }, companies: [{ name: "A Corp", domains: ["a.example"], maxUses: 2 }] },
+      t.terms,
+    );
+    expect(t.create).toHaveBeenCalledTimes(3);
+    expect(out.searchesUsed).toBe(2);
+    expect(out.finds).toHaveLength(1);
+  });
+
+  test("when every request fails, the thrown error still carries the searches already billed", async () => {
+    t.create
+      .mockResolvedValueOnce(reply({ content: [textBlock("a")], stop_reason: "pause_turn", searches: 2 }))
+      .mockRejectedValue(Object.assign(new Error("secret body sk-ant-123"), { name: "APIConnectionError" }));
+    const err = await t.ai.findJobs(GENERAL, t.terms).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(WebSearchError);
+    expect((err as WebSearchError).searchesUsed).toBe(2);
+    expect((err as WebSearchError).message).toBe("web search failed: APIConnectionError");
+    expect((err as WebSearchError).message).not.toContain("sk-ant");
+    expect(searchesUsedBy(err)).toBe(2);
+    expect(searchesUsedBy(new Error("other"))).toBe(0);
+  });
+
+  test("a reply cut off at max_tokens is logged by code", async () => {
+    t.create.mockResolvedValue(reply({ content: [textBlock("JOB https://jobs.exa")], stop_reason: "max_tokens" }));
+    expect((await t.ai.findJobs(GENERAL, t.terms)).finds).toEqual([]);
+    expect(t.log).toHaveBeenCalledWith("web search reply cut off: max_tokens");
   });
 
   test("a missing server_tool_use counts as zero searches", async () => {
@@ -375,9 +472,16 @@ describe("turn handling and usage", () => {
     expect(JSON.stringify(t.log.mock.calls)).not.toContain("sk-ant");
   });
 
-  test("when every request fails the error is thrown", async () => {
-    t.create.mockRejectedValue(new Error("down"));
-    await expect(t.ai.findJobs(GENERAL, t.terms)).rejects.toThrow("down");
+  test("when every request fails the error is thrown, with the first failure as its cause", async () => {
+    const down = new Error("down");
+    t.create.mockRejectedValue(down);
+    const err = await t.ai.findJobs(GENERAL, t.terms).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(WebSearchError);
+    expect((err as WebSearchError).cause).toBe(down);
+    expect((err as WebSearchError).searchesUsed).toBe(0);
   });
 });
 
