@@ -24,6 +24,7 @@ export const HELP_TEXT = "Send the job post as text, a link or a screenshot.";
 
 const PAIR_HINT = "To pair this chat, send /start followed by the pairing code shown on the setup page.";
 const WRONG_CODE = "Wrong code";
+const UNKNOWN_REPLY = "I don't remember that message — send the job post again, or answer from the job page";
 const PAIRED = "Paired";
 const IMAGE_TOO_LARGE = "That image is too large. Send a screenshot under 5 MB.";
 const DOWNLOAD_FAILED = "Could not download that image. It must be under 5 MB. Send it again or paste the text instead.";
@@ -186,8 +187,13 @@ export function createBot(deps: BotDeps): Bot {
 
   const say = (chatId: number, text: string) => client.sendMessage(chatId, text);
 
-  /** `/start <code>` while nobody is paired. Any other message from a stranger is ignored. */
+  /**
+   * `/start <code>` while nobody is paired. Any other message from a stranger is ignored. Only a
+   * private chat can pair: a group would let every member create jobs and press hand-off buttons,
+   * so `/start` from a group, supergroup or channel is ignored and does not use up the code.
+   */
   async function pairing(chatId: number, msg: Message): Promise<void> {
+    if (msg.chat.type !== "private") return;
     const start = msg.text === undefined ? null : START_COMMAND.exec(msg.text.trim());
     if (start === null) return;
     const code = start[1];
@@ -277,6 +283,10 @@ export function createBot(deps: BotDeps): Bot {
         });
         return;
       }
+      // Older than the newest 500, sent before an Unpair, or its link was never saved: treating the
+      // reply ("yes", "5 years") as a job post would run triage on it and leave a junk job.
+      await say(chatId, UNKNOWN_REPLY);
+      return;
     }
     if (msg.text !== undefined && ANY_COMMAND.test(msg.text.trimStart())) {
       await say(chatId, HELP_TEXT);

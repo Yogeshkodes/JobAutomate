@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createTelegramClient, TelegramError, type TelegramClient } from "../../src/telegram/client.js";
 
 const TOKEN = "123456:SECRET-token_value";
@@ -136,6 +136,41 @@ describe("getUpdates", () => {
     const { client } = make(ok([{ nothing: true }, { update_id: "x" }, null, good]));
     const got = await client.getUpdates(0, 30);
     expect(got.map((u) => u.update_id)).toEqual([4]);
+  });
+
+  test("an update of an unrecognised shape is logged by its field names only, and skipped (final review M-e)", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const bad = { update_id: 11, message: { message_id: "not a number", chat: { id: 42 }, text: "SECRET-TEXT" }, weird_kind: { x: "SECRET-TOO" } };
+    const noId = { edited_message: { text: "SECRET-NOID" }, "evil key with SECRET spaces": 1 };
+    const good = { update_id: 12, message: { message_id: 1, chat: { id: 42 }, text: "ok" } };
+    const { client } = make(ok([bad, noId, good]));
+    const got = await client.getUpdates(0, 30);
+    vi.restoreAllMocks();
+
+    expect(got.map((u) => u.update_id)).toEqual([11, 12]);
+    expect(got[0]?.message).toBeUndefined();
+    expect(log).toHaveBeenCalledTimes(2);
+    const logged = JSON.stringify(log.mock.calls);
+    expect(logged).toContain("11");
+    expect(logged).toContain("update_id, message, weird_kind");
+    expect(logged).toContain("edited_message");
+    expect(logged).not.toMatch(/SECRET/);
+    expect(logged).not.toContain(TOKEN);
+  });
+
+  test("a well-formed update of a kind the bot does not use is not logged", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { client } = make(ok([{ update_id: 3, my_chat_member: { anything: true } }]));
+    const got = await client.getUpdates(0, 30);
+    vi.restoreAllMocks();
+    expect(got.map((u) => u.update_id)).toEqual([3]);
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  test("a message carries the chat type", async () => {
+    const { client } = make(ok([{ update_id: 1, message: { message_id: 1, chat: { id: 42, type: "private" }, text: "hi" } }]));
+    const got = await client.getUpdates(0, 30);
+    expect(got[0]?.message?.chat.type).toBe("private");
   });
 
   test("a result that is not a list fails as a network error without the token", async () => {

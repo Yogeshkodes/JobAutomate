@@ -220,11 +220,11 @@ function harness(opts: HarnessOpts = {}) {
 type Msg = NonNullable<TelegramUpdate["message"]>;
 const text = (updateId: number, chatId: number, body: string, extra: Record<string, unknown> = {}): TelegramUpdate => ({
   update_id: updateId,
-  message: { message_id: updateId * 10, chat: { id: chatId }, text: body, ...extra } as Msg,
+  message: { message_id: updateId * 10, chat: { id: chatId, type: "private" }, text: body, ...extra } as Msg,
 });
 const message = (updateId: number, chatId: number, fields: Record<string, unknown>): TelegramUpdate => ({
   update_id: updateId,
-  message: { message_id: updateId * 10, chat: { id: chatId }, ...fields } as Msg,
+  message: { message_id: updateId * 10, chat: { id: chatId, type: "private" }, ...fields } as Msg,
 });
 
 const lastReply = (h: { client: FakeClient }): string => h.client.sent.at(-1)?.text ?? "";
@@ -288,6 +288,38 @@ describe("pairing", () => {
     await h.bot.pollOnce();
     expect(h.savedChatIds).toEqual([CHAT]);
     expect(h.client.sent.map((s) => s.chatId)).toEqual([CHAT]);
+  });
+
+  test.each(["group", "supergroup", "channel"])(
+    "/start <code> from a %s chat is ignored without a reply and without using the code (final review M-c)",
+    async (type) => {
+      const h = harness();
+      const code = h.state.getPairingCode();
+      h.client.updates = [
+        { update_id: 1, message: { message_id: 10, chat: { id: -100123, type }, text: `/start ${code}` } },
+        { update_id: 2, message: { message_id: 20, chat: { id: -100123, type }, text: "/start" } },
+        { update_id: 3, message: { message_id: 30, chat: { id: -100123, type }, text: "/start WRONGCODE" } },
+      ];
+      await h.bot.pollOnce();
+      expect(h.savedChatIds).toEqual([]);
+      expect(h.client.sent).toEqual([]);
+      expect(h.state.getPairingCode()).toBe(code);
+      expect(h.state.getOffset()).toBe(4);
+
+      // The code still works from the owner's private chat.
+      h.client.updates = [text(5, CHAT, `/start ${code}`)];
+      await h.bot.pollOnce();
+      expect(h.savedChatIds).toEqual([CHAT]);
+    },
+  );
+
+  test("a chat without a type is not a private chat and cannot pair", async () => {
+    const h = harness();
+    const code = h.state.getPairingCode();
+    h.client.updates = [{ update_id: 1, message: { message_id: 10, chat: { id: CHAT }, text: `/start ${code}` } }];
+    await h.bot.pollOnce();
+    expect(h.savedChatIds).toEqual([]);
+    expect(h.state.getPairingCode()).toBe(code);
   });
 
   test("with no saved setup at all the bot ignores every update", async () => {
@@ -561,11 +593,23 @@ describe("replies and buttons go to the notifier", () => {
     expect(h.client.sent).toEqual([]);
   });
 
-  test("a reply to a message the bot does not track is a normal new post", async () => {
+  test("a reply to a message the bot does not remember gets a hint and creates no job (final review M-b)", async () => {
     const h = harness({ paired: true });
-    h.client.updates = [text(1, CHAT, POST, { reply_to_message: { message_id: 51 } })];
+    h.client.updates = [text(1, CHAT, "yes", { reply_to_message: { message_id: 51 } })];
     await h.bot.pollOnce();
     expect(h.replies).toEqual([]);
+    expect(h.repo.list()).toHaveLength(0);
+    expect(h.ai.triageCalls).toBe(0);
+    expect(h.client.sent).toEqual([
+      { chatId: CHAT, text: "I don't remember that message — send the job post again, or answer from the job page" },
+    ]);
+    expect(h.state.getOffset()).toBe(2);
+  });
+
+  test("a forwarded post that is not a reply is still a normal new post", async () => {
+    const h = harness({ paired: true });
+    h.client.updates = [text(1, CHAT, POST, { forward_origin: { type: "user" } })];
+    await h.bot.pollOnce();
     expect(h.repo.list()).toHaveLength(1);
   });
 

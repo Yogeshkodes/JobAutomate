@@ -28,7 +28,7 @@ const UpdateSchema = z.looseObject({
   message: z
     .looseObject({
       message_id: z.number().int(),
-      chat: z.looseObject({ id: z.number().int() }),
+      chat: z.looseObject({ id: z.number().int(), type: z.string().optional() }),
       text: z.string().optional(),
       caption: z.string().optional(),
       photo: z
@@ -71,7 +71,22 @@ export type TelegramUpdate = z.infer<typeof UpdateSchema>;
 // the offset past it. Without this one odd update would be re-delivered, and fail, forever.
 const UpdateIdSchema = z.looseObject({ update_id: z.number().int() });
 
-/** Keeps every well-formed update; a malformed one is reduced to `{ update_id }`; entries with no id are dropped. */
+/**
+ * The top-level field names of an entry (Telegram's own names, such as "message"), never any value,
+ * so a log line says what kind of update was skipped without quoting what a user wrote.
+ */
+function describeKind(entry: unknown): string {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    return entry === null ? "null" : Array.isArray(entry) ? "array" : typeof entry;
+  }
+  const names = Object.keys(entry).filter((key) => /^[A-Za-z0-9_]{1,40}$/.test(key));
+  return `fields: ${names.slice(0, 20).join(", ") || "none"}`;
+}
+
+/**
+ * Keeps every well-formed update; a malformed one is reduced to `{ update_id }` and logged by field
+ * names only; entries with no id are dropped (and logged the same way).
+ */
 function parseUpdates(result: unknown): TelegramUpdate[] | null {
   if (!Array.isArray(result)) return null;
   const updates: TelegramUpdate[] = [];
@@ -82,7 +97,12 @@ function parseUpdates(result: unknown): TelegramUpdate[] | null {
       continue;
     }
     const idOnly = UpdateIdSchema.safeParse(entry);
-    if (idOnly.success) updates.push({ update_id: idOnly.data.update_id });
+    if (idOnly.success) {
+      console.error(`Telegram update ${idOnly.data.update_id} has an unrecognised shape and was skipped (${describeKind(entry)}).`);
+      updates.push({ update_id: idOnly.data.update_id });
+    } else {
+      console.error(`A Telegram update without a usable id was dropped (${describeKind(entry)}).`);
+    }
   }
   return updates;
 }
