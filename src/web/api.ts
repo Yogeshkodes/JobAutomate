@@ -1,23 +1,19 @@
-import { timingSafeEqual } from "node:crypto";
-import type { Context, Hono, MiddlewareHandler } from "hono";
+import type { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { MAX_TEXT_CHARS } from "../intake/fetchPage.js";
 import type { JobInput } from "../intake/intake.js";
 import { processJob, type PipelineDeps } from "../pipeline/processJob.js";
+import { createExtensionGuards, EXTENSION_RATE_LIMIT, type ExtensionGuards } from "./extensionGuards.js";
 
 export const INTAKE_PATH = "/api/intake";
 
 /** Combined JSON body cap. Each text field is still limited to MAX_TEXT_CHARS on its own. */
 export const MAX_INTAKE_BODY_BYTES = 120 * 1024;
-export const INTAKE_RATE_LIMIT = 30;
-const RATE_WINDOW_MS = 60_000;
+export const INTAKE_RATE_LIMIT = EXTENSION_RATE_LIMIT;
 
 const MAX_URL_CHARS = 2000;
 const MAX_TITLE_CHARS = 500;
-
-// Chrome extension ids are 32 letters from a to p. Only these origins get CORS headers.
-const EXTENSION_ORIGIN = /^chrome-extension:\/\/[a-p]{32}$/;
 
 const HttpUrl = z
   .string()
@@ -39,18 +35,6 @@ const IntakeBodySchema = z.object({
   selection: z.string().max(MAX_TEXT_CHARS).optional(),
 });
 
-function tokensMatch(presented: string, expected: string): boolean {
-  const a = Buffer.from(presented);
-  const b = Buffer.from(expected);
-  // timingSafeEqual needs equal lengths; the token length is not a secret (always 64 hex characters).
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-function bearerOf(header: string | undefined): string | null {
-  const match = header === undefined ? null : /^Bearer (\S+)$/i.exec(header);
-  return match?.[1] ?? null;
-}
-
 /** The page text the user is looking at: the selection when there is one, else the whole page. */
 function buildSourceText(body: z.infer<typeof IntakeBodySchema>): string {
   const selection = body.selection?.trim() ?? "";
@@ -65,66 +49,17 @@ function buildSourceText(body: z.infer<typeof IntakeBodySchema>): string {
 
 /**
  * Mounts POST and OPTIONS /api/intake for the browser extension.
- * The caller's Host guard runs first and the CSRF guard skips this path: here the Origin must be an
- * extension and the bearer token must match, which is a stronger check than the same-site rule.
+ * The checks (Origin, token, rate limit, CORS) live in `extensionGuards.ts` and are shared with the
+ * portal routes; pass one `guards` object to both so they share one rate limit.
  */
-export function mountIntakeApi(app: Hono, deps: PipelineDeps): void {
-  const windows = new Map<string, { start: number; count: number }>();
+export function mountIntakeApi(
+  app: Hono,
+  deps: PipelineDeps,
+  guards: ExtensionGuards = createExtensionGuards(deps),
+): void {
+  const { cors, refuse, originGuard, authenticate, rateLimit } = guards;
 
-  function cors(c: Context): void {
-    const origin = c.req.header("origin");
-    if (origin !== undefined && EXTENSION_ORIGIN.test(origin)) {
-      c.header("Access-Control-Allow-Origin", origin);
-      c.header("Vary", "Origin");
-    }
-  }
-
-  const refuse = (c: Context, status: 401 | 403 | 413 | 415) => {
-    cors(c);
-    c.header("Cache-Control", "no-store");
-    return c.body(null, status);
-  };
-
-  const originGuard: MiddlewareHandler = async (c, next) => {
-    const origin = c.req.header("origin");
-    if (origin !== undefined && !EXTENSION_ORIGIN.test(origin)) return refuse(c, 403);
-    await next();
-  };
-
-  app.options(INTAKE_PATH, (c) => {
-    const origin = c.req.header("origin");
-    if (origin === undefined || !EXTENSION_ORIGIN.test(origin)) return c.body(null, 403);
-    cors(c);
-    c.header("Access-Control-Allow-Methods", "POST");
-    c.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
-    c.header("Access-Control-Max-Age", "600");
-    return c.body(null, 204);
-  });
-
-  const authenticate: MiddlewareHandler = async (c, next) => {
-    const expected = deps.getSecrets()?.extensionToken;
-    const presented = bearerOf(c.req.header("authorization"));
-    if (expected === undefined || presented === null || !tokensMatch(presented, expected)) {
-      return refuse(c, 401);
-    }
-    await next();
-  };
-
-  // Only requests with a valid token count, so a stranger guessing tokens cannot lock the owner out.
-  const rateLimit: MiddlewareHandler = async (c, next) => {
-    const key = bearerOf(c.req.header("authorization")) ?? "";
-    const now = deps.now().getTime();
-    const current = windows.get(key);
-    const window = current && now - current.start < RATE_WINDOW_MS ? current : { start: now, count: 0 };
-    window.count += 1;
-    windows.set(key, window);
-    if (window.count > INTAKE_RATE_LIMIT) {
-      cors(c);
-      c.header("Retry-After", String(Math.max(1, Math.ceil((window.start + RATE_WINDOW_MS - now) / 1000))));
-      return c.body(null, 429);
-    }
-    await next();
-  };
+  app.options(INTAKE_PATH, guards.preflight("POST"));
 
   const limitBody = bodyLimit({ maxSize: MAX_INTAKE_BODY_BYTES, onError: (c) => refuse(c, 413) });
 

@@ -28,6 +28,8 @@ import { addResume, loadProfile, resumePath, saveProfile } from "../profile/stor
 import { getPairingCode, rotatePairingCode } from "../telegram/pairing.js";
 import { createTelegramState } from "../telegram/state.js";
 import { INTAKE_PATH, mountIntakeApi } from "./api.js";
+import { createExtensionGuards } from "./extensionGuards.js";
+import { PORTAL_REPORT_PATH, mountPortalApi, type PortalApiDeps } from "./portalApi.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
 import { renderJob, renderJobs, renderLogins, renderReveal, renderSetup, type JobSummary } from "./views.js";
 
@@ -36,6 +38,8 @@ export type AppDeps = PipelineDeps & {
   onSecretsChanged(s: Secrets): void;
   /** Host header values the server answers to, e.g. "127.0.0.1:4477" and "localhost:4477". */
   allowedHosts: string[];
+  /** The portal task queue and its decision function. Without it the /api/portal routes are not mounted. */
+  portal?: PortalApiDeps;
 };
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -147,9 +151,9 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   // CSRF guard: a form posted from another site carries that site's Origin.
-  // The extension intake route is exempt: it checks for an extension Origin and a bearer token itself.
+  // The extension routes (intake and portal report) are exempt: they check for an extension Origin and a bearer token themselves.
   app.use("*", async (c, next) => {
-    if (c.req.method === "POST" && c.req.path !== INTAKE_PATH) {
+    if (c.req.method === "POST" && c.req.path !== INTAKE_PATH && c.req.path !== PORTAL_REPORT_PATH) {
       const origin = c.req.header("origin");
       if (origin !== undefined && !allowedOrigins.has(origin.toLowerCase())) {
         return c.text("Forbidden: cross-site request.", 403);
@@ -158,7 +162,10 @@ export function createApp(deps: AppDeps): Hono {
     await next();
   });
 
-  mountIntakeApi(app, deps);
+  // One guards object for every extension route, so intake and portal share one rate limit.
+  const extensionGuards = createExtensionGuards(deps);
+  mountIntakeApi(app, deps, extensionGuards);
+  if (deps.portal) mountPortalApi(app, deps, deps.portal, extensionGuards);
 
   app.onError((err, c) => {
     if (err instanceof PipelineClosedError) return c.text("The app is shutting down. Try again after it restarts.", 503);

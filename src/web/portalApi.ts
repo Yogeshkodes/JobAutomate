@@ -1,0 +1,143 @@
+import type { Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import type { PipelineDeps } from "../pipeline/processJob.js";
+import {
+  PortalActionSchema,
+  ReportBodySchema,
+  TASK_CLOSED_ACTION,
+  type NextTask,
+  type PortalAction,
+  type PortalObservation,
+} from "../portal/protocol.js";
+import { stepAfter, type PortalTaskRepo, type PortalTaskRow } from "../portal/tasks.js";
+import { createExtensionGuards, type ExtensionGuards } from "./extensionGuards.js";
+
+export const PORTAL_NEXT_PATH = "/api/portal/next";
+export const PORTAL_REPORT_PATH = "/api/portal/report";
+
+/** A report is one page's observation: a few dozen questions at most. */
+export const MAX_REPORT_BODY_BYTES = 256 * 1024;
+
+export type PortalApiDeps = {
+  tasks: PortalTaskRepo;
+  /**
+   * The app's one decision maker: given the task and what the extension sees, the next action.
+   * It may change the job (and say so in its own logs); this module only closes the task. A throw
+   * or an action that breaks the schema stops the task.
+   */
+  decide(task: PortalTaskRow, observation: PortalObservation): Promise<PortalAction>;
+  /**
+   * Told about tasks that passed their deadline (timed out here, never run again), so the caller can
+   * fail their jobs with `portal_timeout`. Errors are logged by class and otherwise ignored.
+   */
+  onExpired?(tasks: PortalTaskRow[]): void | Promise<void>;
+};
+
+const errorName = (err: unknown): string => (err instanceof Error ? err.name : typeof err);
+
+/**
+ * Mounts the task protocol for the browser extension (D4):
+ *
+ * - `GET /api/portal/next` → `{ taskId, url, mode, step }`, or 204 when there is no task, pacing
+ *   holds the next one back, or `portalApplyMode` is `off`.
+ * - `POST /api/portal/report` `{ taskId, observation }` → `{ action }`.
+ *
+ * Same guards as `/api/intake` (extension Origin, bearer token, one shared rate limit), through the
+ * `guards` object. The caller's CSRF guard must skip `PORTAL_REPORT_PATH`.
+ */
+export function mountPortalApi(
+  app: Hono,
+  deps: PipelineDeps,
+  portal: PortalApiDeps,
+  guards: ExtensionGuards = createExtensionGuards(deps),
+): void {
+  const { cors, refuse, originGuard, authenticate, rateLimit } = guards;
+  const limitBody = bodyLimit({ maxSize: MAX_REPORT_BODY_BYTES, onError: (c) => refuse(c, 413) });
+
+  /** Times out stale tasks and tells the caller. Runs before every lookup so a stale task is never used. */
+  function expireStale(now: Date): void {
+    const expired = portal.tasks.expireStale(now);
+    if (expired.length === 0) return;
+    try {
+      const pending = portal.onExpired?.(expired);
+      if (pending instanceof Promise) {
+        pending.catch((err: unknown) => console.error(`Portal expiry handler failed (${errorName(err)}).`));
+      }
+    } catch (err) {
+      console.error(`Portal expiry handler failed (${errorName(err)}).`);
+    }
+  }
+
+  function reply(c: Context, action: PortalAction) {
+    return c.json({ action });
+  }
+
+  app.options(PORTAL_NEXT_PATH, guards.preflight("GET"));
+  app.options(PORTAL_REPORT_PATH, guards.preflight("POST"));
+
+  app.get(PORTAL_NEXT_PATH, originGuard, authenticate, rateLimit, (c) => {
+    cors(c);
+    c.header("Cache-Control", "no-store");
+    const now = deps.now();
+    expireStale(now);
+    const settings = deps.getSettings();
+    if (settings.portalApplyMode === "off") return c.body(null, 204);
+    const task = portal.tasks.nextOpen(now, settings.portalPacingSeconds);
+    if (task === null) return c.body(null, 204);
+    const body: NextTask = { taskId: task.id, url: task.url, mode: task.mode, step: task.step };
+    return c.json(body);
+  });
+
+  app.post(PORTAL_REPORT_PATH, originGuard, authenticate, rateLimit, limitBody, async (c) => {
+    cors(c);
+    c.header("Cache-Control", "no-store");
+    if (!(c.req.header("content-type") ?? "").toLowerCase().startsWith("application/json")) {
+      return refuse(c, 415);
+    }
+
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return c.json({ error: "The body is not valid JSON." }, 400);
+    }
+    const parsed = ReportBodySchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "The request does not match the expected shape." }, 400);
+    const { taskId, observation } = parsed.data;
+
+    const now = deps.now();
+    expireStale(now);
+    const task = portal.tasks.get(taskId);
+    if (task === null || task.status !== "open") return reply(c, TASK_CLOSED_ACTION);
+
+    if (deps.getSettings().portalApplyMode === "off") {
+      portal.tasks.close(task.id, "failed", now);
+      return reply(c, { type: "stop", reason: "portal_off" });
+    }
+
+    let action: PortalAction;
+    try {
+      const decided = PortalActionSchema.safeParse(await portal.decide(task, observation));
+      if (decided.success) {
+        action = decided.data;
+      } else {
+        portal.tasks.close(task.id, "failed", now);
+        return reply(c, { type: "stop", reason: "invalid_action" });
+      }
+    } catch (err) {
+      // Only the error class is logged: the message could echo page text or a secret.
+      console.error(`Portal decision failed (${errorName(err)}).`);
+      portal.tasks.close(task.id, "failed", now);
+      return reply(c, { type: "stop", reason: "decision_error" });
+    }
+
+    // The task may have been closed while decide ran; then this answer no longer applies.
+    if (action.type === "stop" || action.type === "done") {
+      const closed = portal.tasks.close(task.id, action.type === "done" ? "done" : "failed", now);
+      return reply(c, closed ? action : TASK_CLOSED_ACTION);
+    }
+    const step = stepAfter(action);
+    const recorded = step === null ? null : portal.tasks.record(task.id, step, now);
+    return reply(c, recorded === null ? TASK_CLOSED_ACTION : action);
+  });
+}
