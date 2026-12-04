@@ -38,13 +38,19 @@ type Observation = {
 type ActResult = { ok: boolean; performed: string; reason?: string; filled?: number };
 
 // What the page script sees: the adapter module, loaded once per page.
+type Adapter = {
+  observe(document: Document, options?: object): Observation;
+  act(document: Document, action: unknown, options?: object): Promise<ActResult>;
+};
 declare global {
   interface Window {
-    __portal: {
-      observe(document: Document, options?: object): Observation;
-      act(document: Document, action: unknown, options?: object): Promise<ActResult>;
-    };
+    /** The shipping module (naukri.js): fixed allowlist. */
+    __portal: Adapter;
+    /** The test adapter (testing.js) with the fixture origin allowlisted. */
+    __adapter: Adapter;
     __clicks: string[];
+    /** Runs inside the injected delay, so a test can change the page while the adapter waits. */
+    __onDelay?: () => void;
   }
 }
 
@@ -98,7 +104,10 @@ async function loadModule(page: Page, file: string, name: string, base = origin)
 
 async function loadAdapter(page: Page): Promise<void> {
   await loadModule(page, "naukri.js", "__portal");
+  await loadModule(page, "testing.js", "__testing");
   await page.evaluate(() => {
+    const testing = (window as unknown as { __testing: { createAdapterForTests(o: object): Adapter } }).__testing;
+    window.__adapter = testing.createAdapterForTests({ allowlist: [location.origin] });
     window.__clicks = [];
     document.addEventListener(
       "click",
@@ -111,13 +120,8 @@ async function loadAdapter(page: Page): Promise<void> {
   });
 }
 
-const options = () => ({ allowlist: [origin] });
-
-function observeIn(page: Page, extra: object = {}): Promise<Observation> {
-  return page.evaluate(
-    ([opts]) => window.__portal.observe(document, opts as object),
-    [{ ...options(), ...extra }],
-  );
+function observeIn(page: Page): Promise<Observation> {
+  return page.evaluate(() => window.__adapter.observe(document));
 }
 
 /** Runs one action with a recording delay (so tests never wait 2-8 s). */
@@ -125,17 +129,15 @@ async function actIn(
   page: Page,
   action: unknown,
 ): Promise<{ result: ActResult; delays: [number, number][] }> {
-  return page.evaluate(
-    async ([act, opts]) => {
-      const delays: [number, number][] = [];
-      const delay = async (min: number, max: number) => {
-        delays.push([min, max]);
-      };
-      const result = await window.__portal.act(document, act, { ...(opts as object), delay });
-      return { result, delays };
-    },
-    [action, options()] as const,
-  );
+  return page.evaluate(async (act) => {
+    const delays: [number, number][] = [];
+    const delay = async (min: number, max: number) => {
+      delays.push([min, max]);
+      if (window.__onDelay) window.__onDelay();
+    };
+    const result = await window.__adapter.act(document, act, { delay });
+    return { result, delays };
+  }, action);
 }
 
 const clicks = (page: Page) => page.evaluate(() => window.__clicks);
@@ -468,6 +470,225 @@ describe("naukri adapter: act", () => {
   );
 });
 
+/** Makes the injected delay run `body` (with `n` = which pause this is), so the page changes while the adapter waits. */
+async function onDelay(page: Page, body: string): Promise<void> {
+  await page.evaluate((code) => {
+    let n = 0;
+    window.__onDelay = () => {
+      n += 1;
+      new Function("n", code)(n);
+    };
+  }, body);
+}
+
+describe("naukri adapter: the page is checked again after every pause", () => {
+  it.each([
+    ["the button turns into 'Apply on company site'", `document.getElementById("apply-button").textContent = "Apply on company site";`],
+    ["the button is removed", `document.getElementById("apply-button").remove();`],
+    [
+      "the button is swapped for a look-alike",
+      `const old = document.getElementById("apply-button"); old.replaceWith(old.cloneNode(true));`,
+    ],
+    ["the button gets disabled", `document.getElementById("apply-button").disabled = true;`],
+    ["the button is hidden", `document.getElementById("apply-button").style.display = "none";`],
+    ["the chat drawer opens", `document.body.insertAdjacentHTML("beforeend", '<div class="chatbot_Drawer"><ul><li class="chatbot_ListItem botItem"><div class="msg">Question?</div><input type="text"></li></ul></div>');`],
+  ])("click_apply clicks nothing when %s during the pause", async (_name, change) => {
+    const page = await open("naukri-apply.html");
+    await onDelay(page, change);
+    const { result, delays } = await actIn(page, { type: "click_apply" });
+    expect(result).toMatchObject({ ok: false, performed: "none", reason: "page_changed" });
+    expect(delays).toHaveLength(1);
+    expect(await clicks(page)).toEqual([]);
+    await page.close();
+  });
+
+  it("click_apply still clicks when an unrelated part of the page changes", async () => {
+    const page = await open("naukri-apply.html");
+    await onDelay(page, `document.querySelector("h1").textContent = "Senior Engineer (updated)";`);
+    const { result } = await actIn(page, { type: "click_apply" });
+    expect(result).toMatchObject({ ok: true, performed: "click_apply" });
+    expect(await clicks(page)).toEqual(["apply-button"]);
+    await page.close();
+  });
+
+  it.each([
+    ["Apply and 'Apply on company site'", `<button id="company-site-button">Apply on company site</button>`],
+    ["Apply and 'Applied'", `<button id="already-applied">Applied</button>`],
+  ])("click_apply clicks nothing when one container holds %s", async (_name, extra) => {
+    const page = await open("naukri-apply.html");
+    await page.evaluate((html) => {
+      document.querySelector("[class*=apply-button-container]")?.insertAdjacentHTML("beforeend", html);
+    }, extra);
+    const { result } = await actIn(page, { type: "click_apply" });
+    expect(result.ok).toBe(false);
+    expect(await clicks(page)).toEqual([]);
+    await page.close();
+  });
+
+  it.each([
+    ["the Save button is removed", `document.querySelector(".sendMsg").remove();`],
+    ["the Save button is hidden", `document.querySelector(".sendMsg").style.display = "none";`],
+    ["the Save button is disabled", `document.querySelector(".sendMsg").setAttribute("aria-disabled", "true");`],
+    ["the Save button is swapped for a look-alike", `const old = document.querySelector(".sendMsg"); old.replaceWith(old.cloneNode(true));`],
+    ["a question disappears", `document.getElementById("q-tools").remove();`],
+    [
+      "a new question appears",
+      `document.getElementById("q-ctc").insertAdjacentHTML("afterend", '<li class="chatbot_ListItem botItem"><div class="msg">Anything else?</div><input type="text"></li>');`,
+    ],
+  ])("submit clicks nothing when %s during the pause", async (_name, change) => {
+    const page = await open("naukri-questionnaire.html");
+    await onDelay(page, change);
+    const { result, delays } = await actIn(page, { type: "submit" });
+    expect(result).toMatchObject({ ok: false, performed: "none", reason: "page_changed" });
+    expect(delays).toHaveLength(1);
+    expect(await clicks(page)).toEqual([]);
+    await page.close();
+  });
+
+  it("answer fills nothing when the question set changes during the first pause", async () => {
+    const page = await open("naukri-questionnaire.html");
+    await onDelay(page, `document.getElementById("q-tools").remove();`);
+    const { result, delays } = await actIn(page, {
+      type: "answer",
+      fields: [
+        { id: "preferred-work-location", value: "Pune" },
+        { id: "what-is-your-expected-ctc-in-lpa", value: "24" },
+      ],
+    });
+    expect(result).toMatchObject({ ok: false, performed: "none", reason: "page_changed" });
+    expect(delays).toHaveLength(1);
+    expect(await page.evaluate(() => (document.querySelector("select[name=city]") as HTMLSelectElement).value)).toBe("");
+    await page.close();
+  });
+
+  it("answer stops filling when a control goes away during a later pause, and says how many it filled", async () => {
+    const page = await open("naukri-questionnaire.html");
+    await onDelay(page, `if (n === 2) document.querySelector("select[name=city]").remove();`);
+    const { result, delays } = await actIn(page, {
+      type: "answer",
+      fields: [
+        { id: "what-is-your-notice-period", value: "Immediate" },
+        { id: "preferred-work-location", value: "Pune" },
+        { id: "what-is-your-expected-ctc-in-lpa", value: "24" },
+      ],
+    });
+    expect(result).toMatchObject({ ok: false, performed: "answer", reason: "page_changed", filled: 1 });
+    expect(delays).toHaveLength(2);
+    const state = await page.evaluate(() => ({
+      radio: (document.querySelector("input[name=noticePeriod]:checked") as HTMLInputElement | null)?.id ?? null,
+      ctc: document.querySelector(".textArea")?.textContent,
+    }));
+    expect(state).toEqual({ radio: "np-immediate", ctc: "" });
+    await page.close();
+  });
+
+  it.each([
+    ["a radio option is disabled", `document.getElementById("np-30").disabled = true;`, "what-is-your-notice-period", "1 Month / 30 days"],
+    ["a radio option is disabled by a class", `document.getElementById("np-30").classList.add("disabled");`, "what-is-your-notice-period", "1 Month / 30 days"],
+    ["a select is disabled", `document.querySelector("select[name=city]").disabled = true;`, "preferred-work-location", "Pune"],
+    ["a select option is disabled", `document.querySelector("option[value=pune]").disabled = true;`, "preferred-work-location", "Pune"],
+  ])("answer refuses before touching anything when %s", async (_name, change, id, value) => {
+    const page = await open("naukri-questionnaire.html");
+    await page.evaluate((code) => new Function(code)(), change);
+    const { result, delays } = await actIn(page, { type: "answer", fields: [{ id, value }] });
+    expect(result.ok).toBe(false);
+    expect(result.performed).toBe("none");
+    expect(delays).toEqual([]);
+    expect(await page.evaluate(() => document.querySelectorAll("input:checked").length)).toBe(0);
+    expect(await page.evaluate(() => (document.querySelector("select[name=city]") as HTMLSelectElement).value)).toBe("");
+    await page.close();
+  });
+});
+
+describe("naukri adapter: every fill is read back", () => {
+  it("a radio that does not stay checked is reported as fill_failed, and later fields are left alone", async () => {
+    const page = await open("naukri-questionnaire.html");
+    // The page swallows the click, like a custom radio that ignores it.
+    await page.evaluate(() => {
+      document.getElementById("np-30")?.addEventListener("click", (e) => e.preventDefault());
+    });
+    const { result, delays } = await actIn(page, {
+      type: "answer",
+      fields: [
+        { id: "what-is-your-notice-period", value: "1 Month / 30 days" },
+        { id: "preferred-work-location", value: "Pune" },
+        { id: "what-is-your-expected-ctc-in-lpa", value: "24" },
+      ],
+    });
+    expect(result).toEqual({
+      ok: false,
+      performed: "answer",
+      reason: "fill_failed",
+      fieldId: "what-is-your-notice-period",
+      filled: 0,
+    });
+    expect(delays).toHaveLength(1);
+    expect(await page.evaluate(() => (document.querySelector("select[name=city]") as HTMLSelectElement).value)).toBe("");
+    expect(await page.evaluate(() => document.querySelector(".textArea")?.textContent)).toBe("");
+    await page.close();
+  });
+
+  it("a select the page resets is reported as fill_failed, with an accurate count of earlier fills", async () => {
+    const page = await open("naukri-questionnaire.html");
+    await page.evaluate(() => {
+      const select = document.querySelector("select[name=city]") as HTMLSelectElement;
+      select.addEventListener("change", () => (select.value = ""));
+    });
+    const { result } = await actIn(page, {
+      type: "answer",
+      fields: [
+        { id: "what-is-your-notice-period", value: "Immediate" },
+        { id: "preferred-work-location", value: "Mumbai" },
+        { id: "what-is-your-expected-ctc-in-lpa", value: "24" },
+      ],
+    });
+    expect(result).toMatchObject({ ok: false, reason: "fill_failed", fieldId: "preferred-work-location", filled: 1 });
+    expect(await page.evaluate(() => document.querySelector(".textArea")?.textContent)).toBe("");
+    await page.close();
+  });
+
+  it("a text answer the page erases is reported as fill_failed", async () => {
+    const page = await open("naukri-questionnaire.html");
+    await page.evaluate(() => {
+      const box = document.querySelector(".textArea") as HTMLElement;
+      box.addEventListener("input", () => (box.textContent = ""));
+    });
+    const { result } = await actIn(page, {
+      type: "answer",
+      fields: [{ id: "what-is-your-expected-ctc-in-lpa", value: "24" }],
+    });
+    expect(result).toMatchObject({ ok: false, reason: "fill_failed", fieldId: "what-is-your-expected-ctc-in-lpa", filled: 0 });
+    await page.close();
+  });
+
+  it("a check box that does not tick is reported as fill_failed", async () => {
+    const page = await open("naukri-questionnaire.html");
+    await page.evaluate(() => {
+      document.querySelector("input[value=git]")?.addEventListener("click", (e) => e.preventDefault());
+    });
+    const { result } = await actIn(page, {
+      type: "answer",
+      fields: [{ id: "which-of-these-tools-have-you-used-git", value: "yes" }],
+    });
+    expect(result).toMatchObject({ ok: false, reason: "fill_failed", fieldId: "which-of-these-tools-have-you-used-git" });
+    await page.close();
+  });
+
+  it("a normal fill passes the read-back and counts every answer", async () => {
+    const page = await open("naukri-questionnaire.html");
+    const { result } = await actIn(page, {
+      type: "answer",
+      fields: [
+        { id: "what-is-your-notice-period", value: "Immediate" },
+        { id: "preferred-work-location", value: "Mumbai" },
+        { id: "what-is-your-expected-ctc-in-lpa", value: "24" },
+      ],
+    });
+    expect(result).toEqual({ ok: true, performed: "answer", filled: 3 });
+    await page.close();
+  });
+});
+
 describe("naukri adapter: origin allowlist", () => {
   it("refuses to observe or act on an origin that is not allowlisted (default list)", async () => {
     const page = await open("naukri-apply.html");
@@ -490,11 +711,12 @@ describe("naukri adapter: origin allowlist", () => {
     await page.close();
   });
 
-  it("refuses when the injected allowlist names a different origin", async () => {
+  it("refuses when the test adapter's allowlist names a different origin", async () => {
     const page = await open("naukri-apply.html");
     const code = await page.evaluate(() => {
+      const testing = (window as unknown as { __testing: { createAdapterForTests(o: object): Adapter } }).__testing;
       try {
-        window.__portal.observe(document, { allowlist: ["http://127.0.0.1:1"] });
+        testing.createAdapterForTests({ allowlist: ["http://127.0.0.1:1"] }).observe(document);
         return "no error";
       } catch (error) {
         return (error as { code?: string }).code;
@@ -502,6 +724,71 @@ describe("naukri adapter: origin allowlist", () => {
     });
     expect(code).toBe("origin_not_allowed");
     await page.close();
+  });
+
+  it("ignores an allowlist passed to the shipping entry points (naukri.js and index.js)", async () => {
+    const page = await open("naukri-apply.html");
+    await loadModule(page, "index.js", "__index");
+    const outcome = await page.evaluate(async () => {
+      const index = (window as unknown as { __index: Record<string, (...args: unknown[]) => unknown> }).__index;
+      const widened = { allowlist: [location.origin], delay: async () => {} };
+      const seen: Record<string, string> = {};
+      const attempts: [string, () => unknown][] = [
+        ["naukri.observe", () => window.__portal.observe(document, widened)],
+        ["naukri.act", () => window.__portal.act(document, { type: "click_apply" }, widened)],
+        ["observePage", () => index["observePage"]?.(document, widened)],
+        ["actOnPage", () => index["actOnPage"]?.(document, { type: "click_apply" }, widened)],
+      ];
+      for (const [name, run] of attempts) {
+        try {
+          await run();
+          seen[name] = "no error";
+        } catch (error) {
+          seen[name] = (error as { code?: string }).code ?? String(error);
+        }
+      }
+      return {
+        seen,
+        adapterForPage: (index["adapterFor"] as (o: unknown, a?: unknown) => unknown)(location.origin, [location.origin]),
+        portalForPage: (index["portalFor"] as (o: unknown, a?: unknown) => unknown)(location.origin, [location.origin]),
+      };
+    });
+    expect(outcome.seen).toEqual({
+      "naukri.observe": "origin_not_allowed",
+      "naukri.act": "origin_not_allowed",
+      observePage: "origin_not_allowed",
+      actOnPage: "origin_not_allowed",
+    });
+    expect(outcome.adapterForPage).toBeNull();
+    expect(outcome.portalForPage).toBeNull();
+    expect(await clicks(page)).toEqual([]);
+    await page.close();
+  });
+
+  it("only the test module can widen the allowlist, and no runtime file imports it", () => {
+    const extensionDir = path.resolve(portalsDir, "..");
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (/\.(js|html|json)$/.test(entry.name)) files.push(full);
+      }
+    };
+    walk(extensionDir);
+    const testing = path.join(portalsDir, "testing.js");
+    expect(files).toContain(testing);
+    for (const file of files) {
+      if (file === testing) continue;
+      const source = fs.readFileSync(file, "utf8");
+      const name = path.relative(extensionDir, file);
+      expect(source, name).not.toMatch(/testing\.js|createAdapterForTests/);
+      // The factory that takes an origin rule is built only by naukri.js itself (fixed rule) and the test module.
+      if (name !== path.join("portals", "naukri.js")) expect(source, name).not.toMatch(/createNaukriAdapter/);
+      // Nothing that ships reads an allowlist from a caller's options.
+      expect(source, name).not.toMatch(/options\.allowlist|\{[^}]*\ballowlist\b[^}]*\}\s*=\s*options/);
+    }
+    expect(fs.readFileSync(testing, "utf8")).toMatch(/must never be imported by the extension/i);
   });
 
   it("works on https://www.naukri.com with the default list (page answered by the test, no network)", async () => {
@@ -557,27 +844,44 @@ describe("portal dispatch (index.js)", () => {
     expect(adapterFor("https://www.linkedin.com")).toBeNull();
   });
 
-  it("observePage and actOnPage run the adapter and keep the origin check", async () => {
-    const page = await open("naukri-apply.html");
+  it("observePage and actOnPage run the Naukri adapter on https://www.naukri.com (page answered by the test)", async () => {
+    await context.route("https://www.naukri.com/**", async (route) => {
+      await route.fulfill({ status: 200, contentType: "text/html", body: fixtureHtml("naukri-apply.html") });
+    });
+    const page = await context.newPage();
+    await page.goto("https://www.naukri.com/job-listings-senior-engineer-123");
     await loadModule(page, "index.js", "__index");
-    const outcome = await page.evaluate(
-      async () => {
-        const index = (window as unknown as { __index: unknown }).__index as {
-          observePage(document: Document, options?: object): Promise<{ applyButton: string }>;
-          actOnPage(document: Document, action: unknown, options?: object): Promise<{ ok: boolean }>;
-        };
-        const allowed = { allowlist: [location.origin], delay: async () => {} };
-        const observation = await index.observePage(document, allowed);
-        const result = await index.actOnPage(document, { type: "click_apply" }, allowed);
-        let refused = "";
-        try {
-          await index.observePage(document, { allowlist: [] });
-        } catch (error) {
-          refused = (error as { code?: string }).code ?? "";
-        }
-        return { apply: observation.applyButton, ok: result.ok, refused };
-      },
-    );
+    await loadAdapter(page);
+    const outcome = await page.evaluate(async () => {
+      const index = (window as unknown as { __index: unknown }).__index as {
+        observePage(document: Document): Observation;
+        actOnPage(document: Document, action: unknown, options?: object): Promise<ActResult>;
+      };
+      const observation = index.observePage(document);
+      const result = await index.actOnPage(document, { type: "click_apply" }, { delay: async () => {} });
+      return { apply: observation.applyButton, ok: result.ok };
+    });
+    expect(outcome).toEqual({ apply: "apply", ok: true });
+    expect(await clicks(page)).toEqual(["apply-button"]);
+    await page.close();
+    await context.unroute("https://www.naukri.com/**");
+  });
+
+  it("the test adapter dispatches and keeps the origin check on a fixture origin", async () => {
+    const page = await open("naukri-apply.html");
+    const outcome = await page.evaluate(async () => {
+      const testing = (window as unknown as { __testing: { createAdapterForTests(o: object): Adapter } }).__testing;
+      const ok = testing.createAdapterForTests({ allowlist: [location.origin], delay: async () => {} });
+      const observation = ok.observe(document);
+      const result = await ok.act(document, { type: "click_apply" });
+      let refused = "";
+      try {
+        testing.createAdapterForTests({ allowlist: [] }).observe(document);
+      } catch (error) {
+        refused = (error as { code?: string }).code ?? "";
+      }
+      return { apply: observation.applyButton, ok: result.ok, refused };
+    });
     expect(outcome).toEqual({ apply: "apply", ok: true, refused: "origin_not_allowed" });
     expect(await clicks(page)).toEqual(["apply-button"]);
     await page.close();

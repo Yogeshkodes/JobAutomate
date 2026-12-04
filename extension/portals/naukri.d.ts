@@ -42,9 +42,9 @@ export interface ActResult {
   performed: "click_apply" | "answer" | "submit" | "none";
   reason?: string;
   filled?: number;
+  fieldId?: string;
 }
 export interface AdapterOptions {
-  allowlist?: readonly string[];
   delay?: (minMs: number, maxMs: number) => Promise<void>;
 }
 export const SELECTORS: Readonly<Record<string, string | RegExp>>;
@@ -56,5 +56,10 @@ export function fieldId(taken: Set<string>, label: string): string;
 export function optionTokens(texts: string[]): string[];
 export function parseLabel(source: unknown): { text: string; starred: boolean };
 export function pickDelayMs(min: number, max: number, random?: () => number): number;
-export function observe(document: Document, options?: AdapterOptions): Observation;
+export function observe(document: Document): Observation;
 export function act(document: Document, action: unknown, options?: AdapterOptions): Promise<ActResult>;
+/** Builds an adapter with its own origin rule. Used by the shipping entry points and the test-only module. */
+export function createNaukriAdapter(assertOrigin: (document: Document) => void): {
+  observe(document: Document): Observation;
+  act(document: Document, action: unknown, options?: AdapterOptions): Promise<ActResult>;
+};

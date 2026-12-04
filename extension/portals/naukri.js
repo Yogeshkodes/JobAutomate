@@ -1,8 +1,10 @@
 // Naukri adapter: reads a Naukri job page and performs exactly one action per call.
 //
 // It runs inside the page (injected by the extension) and never talks to the app itself: the app
-// decides, the adapter observes and acts. It refuses any origin that is not allowlisted, and a
-// call only ever clicks or fills the thing the action names (see `act`).
+// decides, the adapter observes and acts. It refuses any origin outside the built-in allowlist
+// (https://www.naukri.com only; no caller can widen it), and a call only ever clicks or fills the
+// thing the action names (see `act`). After every pause it looks at the page again and refuses
+// when the thing it was about to touch is no longer what it was.
 
 import { DEFAULT_ALLOWLIST, assertAllowedOrigin } from "./origins.js";
 
@@ -114,11 +116,12 @@ export const DELAY_MAX_MS = 8000;
  * @property {boolean} ok
  * @property {"click_apply"|"answer"|"submit"|"none"} performed What was actually done; "none" when nothing was touched.
  * @property {string} [reason] Why nothing was done (when ok is false).
- * @property {number} [filled] Number of answers entered (answer only).
+ * @property {number} [filled] Number of answers entered and read back correctly (answer only).
+ * @property {string} [fieldId] The answer that could not be entered (reason "fill_failed" only).
  *
  * @typedef {object} AdapterOptions
- * @property {readonly string[]} [allowlist] Allowed origins; default is Naukri only. Tests inject their own.
  * @property {(minMs: number, maxMs: number) => Promise<void>} [delay] Pause before an in-page step; default sleeps 2-8 s.
+ *   There is deliberately no origin option: the shipping entry points always use the built-in allowlist.
  */
 
 // ---------------------------------------------------------------------------------------------
@@ -508,13 +511,12 @@ function inspect(document) {
 
 /**
  * What the page shows now (design decision D5). Reads only: nothing is clicked or typed.
- * Throws `PortalOriginError` on an origin that is not allowlisted.
+ * @param {(document: Document) => void} assertOrigin Throws `PortalOriginError` on a page that is not allowed.
  * @param {Document} document
- * @param {AdapterOptions} [options]
  * @returns {Observation}
  */
-export function observe(document, options = {}) {
-  assertAllowedOrigin(document, options.allowlist || DEFAULT_ALLOWLIST);
+function observeWith(assertOrigin, document) {
+  assertOrigin(document);
   return inspect(document).observation;
 }
 
@@ -527,6 +529,46 @@ const refused = (reason) => ({ ok: false, performed: "none", reason });
 
 const squash = (/** @type {string} */ s) => clean(s).toLowerCase();
 const isYes = (/** @type {string} */ s) => /^\s*(?:true|yes)\s*$/i.test(s);
+const sameLines = (/** @type {string} */ s) => s.replace(/\r\n?/g, "\n");
+
+/**
+ * True when a person could use the element right now: still in the page, shown, and not disabled.
+ * Check boxes and radios may hide the input behind a visible label, so the label counts for them.
+ * @param {Element} el
+ * @param {FieldKind | "button"} kind
+ */
+function isUsable(el, kind) {
+  if (!el.isConnected || isDisabled(el)) return false;
+  return kind === "radio" || kind === "checkbox" ? controlShows(el) : isVisible(el);
+}
+
+/**
+ * The questions as one comparable string: if it changes between two looks, the page changed.
+ * @param {Question[]} questions
+ */
+const signature = (questions) =>
+  JSON.stringify(questions.map((q) => [q.field.id, q.field.kind, q.field.label, q.field.required, q.field.options]));
+
+/** @param {Element[]} a @param {Element[]} b */
+const sameElements = (a, b) => a.length === b.length && a.every((el, i) => el === b[i]);
+
+/**
+ * The control an answer would touch, and whether it can be used.
+ * @param {Question} question
+ * @param {string} value
+ * @returns {Element | null} null when there is nothing to touch or it cannot be used
+ */
+function targetOf(question, value) {
+  const { field, controls } = question;
+  if (field.kind === "radio") {
+    const index = field.options.findIndex((o) => squash(o) === squash(value));
+    const radio = controls[index];
+    return radio && isUsable(radio, "radio") ? radio : null;
+  }
+  const control = controls[0];
+  if (!control) return null;
+  return isUsable(control, field.kind === "checkbox" ? "checkbox" : "text") ? control : null;
+}
 
 /**
  * Sets a value the way typing would, so the page's own handlers see it.
@@ -550,8 +592,14 @@ function enterText(document, el, value) {
   el.dispatchEvent(new win.InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
 }
 
+/** @param {Element} el True when a radio or check box shows as chosen. */
+function isChosen(el) {
+  if (el.tagName === "INPUT") return /** @type {HTMLInputElement} */ (el).checked;
+  return el.getAttribute("aria-checked") === "true";
+}
+
 /**
- * Checks every answer against the questions on screen. Returns the reason to refuse, or null.
+ * Checks every answer against the questions on screen. Returns the reason to refuse, or the entries.
  * @param {Question[]} questions
  * @param {unknown} fields
  * @returns {{ reason: string } | { entries: { question: Question, value: string }[] }}
@@ -574,41 +622,65 @@ function validateAnswers(questions, fields) {
       return { reason: "invalid_value" };
     }
     if (kind !== "checkbox" && clean(item.value) === "") return { reason: "invalid_value" };
+    // A check box that stays empty is not touched, so it does not have to be usable.
+    if ((kind !== "checkbox" || isYes(item.value)) && !targetOf(question, item.value)) {
+      return { reason: "control_unavailable" };
+    }
     entries.push({ question, value: item.value });
   }
   return { entries };
 }
 
 /**
- * Fills one answer into its control. Never clicks the Save button.
+ * Fills one answer into its control, then reads the control back. Never clicks the Save button.
  * @param {Document} document
  * @param {Question} question
  * @param {string} value
+ * @returns {boolean} true only when the control now shows the answer
  */
 function fillAnswer(document, question, value) {
   const { field, controls } = question;
   const control = controls[0];
-  if (!control) return;
+  if (!control) return false;
   if (field.kind === "radio") {
     const index = field.options.findIndex((o) => squash(o) === squash(value));
     const radio = controls[index];
-    if (!radio) return;
+    if (!radio) return false;
     // A custom radio can hide its input behind a label; the label is what a person would click.
     const target = isVisible(radio) ? radio : optionLabel(radio).label || radio;
     /** @type {HTMLElement} */ (target).click();
-  } else if (field.kind === "checkbox") {
-    if (isYes(value) && !(/** @type {HTMLInputElement} */ (control).checked)) /** @type {HTMLElement} */ (control).click();
-  } else if (field.kind === "select") {
+    return isChosen(radio);
+  }
+  if (field.kind === "checkbox") {
+    // Only "yes" ticks the box; any other answer leaves it as it is.
+    if (!isYes(value)) return true;
+    if (!isChosen(control)) /** @type {HTMLElement} */ (control).click();
+    return isChosen(control);
+  }
+  if (field.kind === "select") {
     const select = /** @type {HTMLSelectElement} */ (control);
-    const option = Array.from(select.options).find((o) => squash(o.textContent || "") === squash(value));
-    if (!option) return;
+    // Same list the question was read from: no disabled options, no empty "Select one" prompt.
+    const option = Array.from(select.options).find(
+      (o) => !o.disabled && o.value !== "" && squash(o.textContent || "") === squash(value),
+    );
+    if (!option) return false;
     select.value = option.value;
     const win = /** @type {Window & typeof globalThis} */ (document.defaultView);
     select.dispatchEvent(new win.Event("input", { bubbles: true }));
     select.dispatchEvent(new win.Event("change", { bubbles: true }));
-  } else {
-    enterText(document, control, value);
+    return select.value === option.value && select.selectedOptions[0] === option;
   }
+  enterText(document, control, value);
+  const shown = control.tagName === "INPUT" || control.tagName === "TEXTAREA"
+    ? /** @type {HTMLInputElement} */ (control).value
+    : control.textContent || "";
+  return sameLines(shown) === sameLines(value);
+}
+
+/** The enabled Save button of the open chat drawer, or undefined. @param {Document} document */
+function findSendButton(document) {
+  const drawer = findDrawer(document);
+  return drawer ? visibleAll(drawer, SELECTORS.sendButton).find((el) => !isDisabled(el)) : undefined;
 }
 
 /**
@@ -616,20 +688,24 @@ function fillAnswer(document, question, value) {
  *
  * - `click_apply`: clicks the Naukri apply button, and only when the page is a job page whose
  *   button is the plain "Apply" one (never "Apply on company site", never "Applied", never a login).
- * - `answer`: fills the given answers by field id (all or none: any unknown id or unlisted option
- *   refuses the whole action before anything is touched). It does not click Save.
+ * - `answer`: fills the given answers by field id (all or none up front: any unknown id, unlisted
+ *   option or unusable control refuses the whole action before anything is touched). Every answer
+ *   is read back; the first one that did not stick stops the action with `fill_failed`. It does
+ *   not click Save.
  * - `submit`: clicks the questionnaire's Save button, and only while the questionnaire is open.
  * - `stop` and `done`: nothing to do in the page.
  *
  * A pause of 2-8 s (or whatever `options.delay` does) comes before every click and every answer.
- * Throws `PortalOriginError` on an origin that is not allowlisted.
+ * After each pause the page is read again; if the target is gone, hidden, disabled or replaced, or
+ * the questions or the kind of apply button changed, nothing is done and the reason is `page_changed`.
+ * @param {(document: Document) => void} assertOrigin Throws `PortalOriginError` on a page that is not allowed.
  * @param {Document} document
  * @param {unknown} action
  * @param {AdapterOptions} [options]
  * @returns {Promise<ActResult>}
  */
-export async function act(document, action, options = {}) {
-  assertAllowedOrigin(document, options.allowlist || DEFAULT_ALLOWLIST);
+async function actWith(assertOrigin, document, action, options = {}) {
+  assertOrigin(document);
   const pause = options.delay || sleepRandom;
   const request = /** @type {{ type?: unknown, fields?: unknown } | null} */ (action);
   if (!request || typeof request !== "object" || typeof request.type !== "string") return refused("invalid_action");
@@ -644,8 +720,18 @@ export async function act(document, action, options = {}) {
       if (observation.page === "questionnaire") return refused("questionnaire_open");
       if (observation.page === "confirmation") return refused("already_confirmed");
       if (apply.kind !== "apply" || !apply.element) return refused(`apply_button_${apply.kind}`);
+      const target = apply.element;
       await pause(DELAY_MIN_MS, DELAY_MAX_MS);
-      /** @type {HTMLElement} */ (apply.element).click();
+      const now = inspect(document);
+      if (
+        now.observation.page !== "job" ||
+        now.apply.kind !== "apply" ||
+        now.apply.element !== target ||
+        !isUsable(target, "button")
+      ) {
+        return refused("page_changed");
+      }
+      /** @type {HTMLElement} */ (target).click();
       return { ok: true, performed: "click_apply" };
     }
 
@@ -654,20 +740,47 @@ export async function act(document, action, options = {}) {
       if (questions.length === 0) return refused("no_questions");
       const checked = validateAnswers(questions, request.fields);
       if ("reason" in checked) return refused(checked.reason);
+      const before = signature(questions);
+      let filled = 0;
+      /** @param {string} reason @returns {ActResult} */
+      const stopped = (reason) => ({ ok: false, performed: filled > 0 ? "answer" : "none", reason, filled });
       for (const { question, value } of checked.entries) {
         await pause(DELAY_MIN_MS, DELAY_MAX_MS);
-        fillAnswer(document, question, value);
+        const now = inspect(document);
+        const current = now.questions.find((q) => q.field.id === question.field.id);
+        if (
+          now.observation.page !== "questionnaire" ||
+          signature(now.questions) !== before ||
+          !current ||
+          !sameElements(current.controls, question.controls) ||
+          !targetOf(current, value)
+        ) {
+          return stopped("page_changed");
+        }
+        if (!fillAnswer(document, current, value)) {
+          return { ok: false, performed: "answer", reason: "fill_failed", fieldId: question.field.id, filled };
+        }
+        filled += 1;
       }
-      return { ok: true, performed: "answer", filled: checked.entries.length };
+      return { ok: true, performed: "answer", filled };
     }
 
     case "submit": {
       const { questions } = inspect(document);
       if (questions.length === 0) return refused("no_questions");
-      const drawer = findDrawer(document);
-      const button = drawer ? visibleAll(drawer, SELECTORS.sendButton).find((el) => !isDisabled(el)) : undefined;
+      const button = findSendButton(document);
       if (!button) return refused("no_submit_button");
+      const before = signature(questions);
       await pause(DELAY_MIN_MS, DELAY_MAX_MS);
+      const now = inspect(document);
+      if (
+        now.observation.page !== "questionnaire" ||
+        signature(now.questions) !== before ||
+        findSendButton(document) !== button ||
+        !isUsable(button, "button")
+      ) {
+        return refused("page_changed");
+      }
       /** @type {HTMLElement} */ (button).click();
       return { ok: true, performed: "submit" };
     }
@@ -675,4 +788,42 @@ export async function act(document, action, options = {}) {
     default:
       return refused("unsupported_action");
   }
+}
+
+/**
+ * An adapter whose origin rule is `assertOrigin`. Only the shipping entry points below (fixed to
+ * the built-in allowlist) and the test-only module build one; the extension never builds its own.
+ * @param {(document: Document) => void} assertOrigin
+ * @returns {{ observe(document: Document): Observation, act(document: Document, action: unknown, options?: AdapterOptions): Promise<ActResult> }}
+ */
+export function createNaukriAdapter(assertOrigin) {
+  return {
+    observe: (document) => observeWith(assertOrigin, document),
+    // Only `delay` is passed on: whatever else a caller puts in `options` is dropped here.
+    act: (document, action, options) => actWith(assertOrigin, document, action, { delay: options ? options.delay : undefined }),
+  };
+}
+
+const shipping = createNaukriAdapter((document) => assertAllowedOrigin(document, DEFAULT_ALLOWLIST));
+
+/**
+ * What the page shows now (design decision D5). Reads only: nothing is clicked or typed.
+ * Throws `PortalOriginError` unless the page is on https://www.naukri.com.
+ * @param {Document} document
+ * @returns {Observation}
+ */
+export function observe(document) {
+  return shipping.observe(document);
+}
+
+/**
+ * Performs one action (see `actWith` above for the rules). Throws `PortalOriginError` unless the
+ * page is on https://www.naukri.com. Only `options.delay` is read.
+ * @param {Document} document
+ * @param {unknown} action
+ * @param {AdapterOptions} [options]
+ * @returns {Promise<ActResult>}
+ */
+export function act(document, action, options) {
+  return shipping.act(document, action, options);
 }
