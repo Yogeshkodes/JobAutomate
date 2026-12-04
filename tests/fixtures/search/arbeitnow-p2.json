@@ -1,0 +1,16 @@
+{
+  "data": [
+    {
+      "slug": "platform-engineer-tidewater-cologne-304",
+      "company_name": "Tidewater Apps",
+      "title": "Platform Engineer",
+      "description": "<p>Kubernetes in Cologne.</p>",
+      "remote": false,
+      "url": "https://www.arbeitnow.com/jobs/companies/tidewater-apps/platform-engineer-tidewater-cologne-304",
+      "location": "Cologne",
+      "created_at": 1796025600
+    }
+  ],
+  "links": { "first": "https://www.arbeitnow.com/api/job-board-api?page=1", "next": null },
+  "meta": { "current_page": 2, "per_page": 100 }
+}

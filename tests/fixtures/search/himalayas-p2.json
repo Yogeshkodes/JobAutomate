@@ -1,0 +1,17 @@
+{
+  "updated_at": "2026-12-04T06:00:00.000Z",
+  "offset": 20,
+  "limit": 20,
+  "total_count": 25,
+  "jobs": [
+    {
+      "title": "Backend Engineer (Node)",
+      "companyName": "Tidewater Apps",
+      "locationRestrictions": ["India"],
+      "description": "<p>Node.js services for Tidewater.</p>",
+      "pubDate": 1796025600,
+      "applicationLink": "https://himalayas.app/companies/tidewater-apps/jobs/backend-engineer-node/apply",
+      "guid": "https://himalayas.app/companies/tidewater-apps/jobs/backend-engineer-node"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+import type { HttpOutcome, SearchHttp } from "../http.js";
+import type { SearchTerms } from "../terms.js";
+import type { Listing, SourceId, SourceStatus } from "../types.js";
+
+export type ConnectorResult = {
+  status: SourceStatus;
+  listings: Listing[];
+  /** An error class or code only, never a URL, a response body or listing text. */
+  detail?: string;
+  retryAfterMs?: number;
+};
+
+export type ConnectorContext = {
+  http: SearchHttp;
+  terms: SearchTerms;
+  now: Date;
+  /** Lets a connector skip detail requests for listings the pre-filter would drop. */
+  keep?: (listing: Listing) => boolean;
+};
+
+export type Connector = {
+  id: SourceId;
+  label: string;
+  minIntervalMinutes: number;
+  fetch(ctx: ConnectorContext): Promise<ConnectorResult>;
+};
+
+/** Maps a non-ok HTTP outcome to a connector result; an ok outcome is the caller's to read, so it gives null. */
+export function outcomeToResult(outcome: HttpOutcome): ConnectorResult | null {
+  switch (outcome.kind) {
+    case "ok":
+      return null;
+    case "not_modified":
+      return { status: "not_modified", listings: [] };
+    case "blocked":
+      return {
+        status: outcome.why === "robots" || outcome.why === "content_signal" ? "blocked_robots" : "blocked",
+        listings: [],
+      };
+    case "rate_limited":
+      return { status: "rate_limited", listings: [], retryAfterMs: outcome.retryAfterMs };
+    case "error":
+      return { status: "error", listings: [], detail: outcome.code };
+  }
+}
