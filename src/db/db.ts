@@ -68,6 +68,61 @@ const MIGRATIONS: Migration[] = [
   CREATE INDEX IF NOT EXISTS idx_portal_tasks_job_id ON portal_tasks(job_id);
   CREATE INDEX IF NOT EXISTS idx_portal_tasks_status ON portal_tasks(status);
   `,
+  // Phase 5: auto search. jobs.origin tells found jobs from pasted ones; the tables hold every listing
+  // seen (so it is judged once), per-source schedule/backoff, HTTP validators, and the robots.txt cache.
+  (db) => {
+    addColumnIfMissing(db, "jobs", "origin", "TEXT NOT NULL DEFAULT 'user'");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS search_hits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        apply_url TEXT,
+        company TEXT NOT NULL,
+        title TEXT NOT NULL,
+        location TEXT,
+        remote INTEGER,
+        posted_at TEXT,
+        dedup_key TEXT NOT NULL,
+        apply_policy TEXT NOT NULL,
+        listing_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('admitted', 'filtered', 'duplicate', 'deferred', 'failed')),
+        reason TEXT,
+        job_id INTEGER REFERENCES jobs(id),
+        found_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (source, external_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_search_hits_job_id ON search_hits(job_id);
+      CREATE INDEX IF NOT EXISTS idx_search_hits_status ON search_hits(status);
+      CREATE TABLE IF NOT EXISTS search_sources (
+        source_id TEXT PRIMARY KEY,
+        last_run_at TEXT,
+        next_run_at TEXT,
+        last_status TEXT,
+        last_detail TEXT,
+        found_last_run INTEGER,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS http_validators (
+        url TEXT PRIMARY KEY,
+        etag TEXT,
+        last_modified TEXT,
+        saved_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS robots_cache (
+        origin TEXT PRIMARY KEY,
+        status INTEGER NOT NULL,
+        body TEXT,
+        fetched_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS search_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+  },
 ];
 
 /** Opens (or creates) the database and applies any migrations that have not run yet. */

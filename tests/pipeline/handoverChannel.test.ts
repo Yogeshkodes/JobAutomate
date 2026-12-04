@@ -21,6 +21,7 @@ function job(state: JobRow["state"], channels: { form?: Memo; portal?: PortalMem
     pendingData: JSON.stringify({ kind: "channels", channels }),
     factCheckRounds: 0,
     remindedAt: null,
+    origin: "user",
     stateChangedAt: null,
     createdAt: "2026-12-04T00:00:00.000Z",
     updatedAt: "2026-12-04T00:00:00.000Z",

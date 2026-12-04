@@ -4,7 +4,26 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { generateExtensionToken, loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
-import { loadSettings, saveSettings } from "../../src/config/settings.js";
+import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "../../src/config/settings.js";
+
+const SEARCH_DEFAULTS = {
+  enabled: false,
+  everyHours: 12,
+  roles: [],
+  locations: [],
+  regions: [],
+  excludeKeywords: [],
+  remoteOnly: false,
+  country: "",
+  maxAgeDays: 14,
+  maxNewJobsPerRun: 25,
+  maxNewJobsPerDay: 60,
+  sources: { remotive: true, remoteok: true, himalayas: true, jobicy: true, arbeitnow: true, weworkremotely: true },
+  boards: [],
+  companies: [],
+  webSearch: { enabled: false, maxSearchesPerDay: 10, generalSearchesPerRun: 3 },
+  digest: { enabled: true, hour: 19 },
+};
 
 let tmp: string;
 let p: Paths;
@@ -78,7 +97,138 @@ describe("settings", () => {
       allowAccountCreation: false,
       browserHeadless: false,
       models: { triage: "claude-haiku-5-5", writing: "claude-opus-5-5" },
+      search: SEARCH_DEFAULTS,
     });
+  });
+
+  test("search settings default to off with the D13 values", () => {
+    expect(DEFAULT_SETTINGS.search).toEqual(SEARCH_DEFAULTS);
+  });
+
+  test("old settings files without search still load", () => {
+    fs.writeFileSync(
+      p.settingsFile,
+      JSON.stringify({
+        practiceMode: false,
+        fitThreshold: 70,
+        dailyCaps: { email: 5, form: 7, portal: 9 },
+        portalApplyMode: "auto",
+        portalPacingSeconds: 120,
+        allowAccountCreation: true,
+        browserHeadless: true,
+        models: { triage: "claude-haiku-5-5", writing: "claude-opus-5-5" },
+      }),
+    );
+    const s = loadSettings(p);
+    expect(s.search).toEqual(SEARCH_DEFAULTS);
+    expect(s.practiceMode).toBe(false);
+    expect(s.portalApplyMode).toBe("auto");
+  });
+
+  test("a partial search block gets the remaining defaults and survives a save", () => {
+    fs.writeFileSync(
+      p.settingsFile,
+      JSON.stringify({ search: { enabled: true, roles: ["React Developer"], webSearch: { enabled: true }, sources: { remotive: false } } }),
+    );
+    const s = loadSettings(p);
+    expect(s.search.enabled).toBe(true);
+    expect(s.search.roles).toEqual(["React Developer"]);
+    expect(s.search.everyHours).toBe(12);
+    expect(s.search.webSearch).toEqual({ enabled: true, maxSearchesPerDay: 10, generalSearchesPerRun: 3 });
+    expect(s.search.sources).toEqual({ ...SEARCH_DEFAULTS.sources, remotive: false });
+    saveSettings(p, s);
+    expect(loadSettings(p)).toEqual(s);
+  });
+
+  test("search numbers and lists are range checked", () => {
+    const accepts = (search: unknown): boolean => {
+      fs.writeFileSync(p.settingsFile, JSON.stringify({ search }));
+      try {
+        loadSettings(p);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const many = (n: number) => Array.from({ length: n }, (_, i) => `r${i}`);
+    expect(accepts({ everyHours: 2 })).toBe(false);
+    expect(accepts({ everyHours: 25 })).toBe(false);
+    expect(accepts({ everyHours: 6.5 })).toBe(false);
+    expect(accepts({ everyHours: 3 })).toBe(true);
+    expect(accepts({ everyHours: 24 })).toBe(true);
+    expect(accepts({ maxAgeDays: 0 })).toBe(false);
+    expect(accepts({ maxAgeDays: 61 })).toBe(false);
+    expect(accepts({ maxNewJobsPerRun: 0 })).toBe(false);
+    expect(accepts({ maxNewJobsPerRun: 101 })).toBe(false);
+    expect(accepts({ maxNewJobsPerDay: 301 })).toBe(false);
+    expect(accepts({ maxNewJobsPerDay: 300 })).toBe(true);
+    expect(accepts({ roles: many(31) })).toBe(false);
+    expect(accepts({ roles: many(30) })).toBe(true);
+    expect(accepts({ roles: ["x".repeat(101)] })).toBe(false);
+    expect(accepts({ locations: ["x".repeat(100)] })).toBe(true);
+    expect(accepts({ country: "in" })).toBe(false);
+    expect(accepts({ country: "IND" })).toBe(false);
+    expect(accepts({ country: "IN" })).toBe(true);
+    expect(accepts({ country: "" })).toBe(true);
+    expect(accepts({ webSearch: { maxSearchesPerDay: 0 } })).toBe(false);
+    expect(accepts({ webSearch: { maxSearchesPerDay: 51 } })).toBe(false);
+    expect(accepts({ webSearch: { generalSearchesPerRun: 11 } })).toBe(false);
+    expect(accepts({ webSearch: { generalSearchesPerRun: 0 } })).toBe(true);
+    expect(accepts({ digest: { hour: 24 } })).toBe(false);
+    expect(accepts({ digest: { hour: 0 } })).toBe(true);
+  });
+
+  test("board ids are validated per kind", () => {
+    const accepts = (kind: string, id: string, label = "L"): boolean => {
+      fs.writeFileSync(p.settingsFile, JSON.stringify({ search: { boards: [{ kind, id, label, enabled: true }] } }));
+      try {
+        loadSettings(p);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(accepts("workday", "acme.wd5.myworkdayjobs.com/acme/External")).toBe(true);
+    expect(accepts("workday", "https://acme.wd5.myworkdayjobs.com/acme/External")).toBe(false);
+    expect(accepts("workday", "../x")).toBe(false);
+    expect(accepts("workday", "linkedin.com/x")).toBe(false);
+    expect(accepts("workday", "acme.wd5.myworkdayjobs.com/acme")).toBe(false);
+    expect(accepts("greenhouse", "acme-corp")).toBe(true);
+    expect(accepts("greenhouse", "../x")).toBe(false);
+    expect(accepts("greenhouse", "https://boards.greenhouse.io/acme")).toBe(false);
+    expect(accepts("greenhouse", "-acme")).toBe(false);
+    expect(accepts("greenhouse", "a".repeat(101))).toBe(false);
+    expect(accepts("lever", "acme")).toBe(true);
+    expect(accepts("lever", "eu:acme")).toBe(true);
+    expect(accepts("lever", "us:acme")).toBe(false);
+    expect(accepts("lever", "eu:")).toBe(false);
+    expect(accepts("ashby", "acme.io")).toBe(true);
+    expect(accepts("ashby", "acme/x")).toBe(false);
+    expect(accepts("taleo", "acme")).toBe(false);
+    expect(accepts("ashby", "acme", "")).toBe(false);
+  });
+
+  test("a careersDomain that is LinkedIn is refused", () => {
+    const accepts = (c: Record<string, unknown>): boolean => {
+      fs.writeFileSync(p.settingsFile, JSON.stringify({ search: { companies: [{ enabled: true, ...c }] } }));
+      try {
+        loadSettings(p);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(accepts({ name: "X", careersDomain: "www.linkedin.com" })).toBe(false);
+    expect(accepts({ name: "X", careersDomain: "linkedin.com" })).toBe(false);
+    expect(accepts({ name: "X", careersDomain: "lnkd.in" })).toBe(false);
+    expect(accepts({ name: "X", careersDomain: "LinkedIn.com." })).toBe(false);
+    expect(accepts({ name: "X", careersDomain: "https://careers.deloitte.com" })).toBe(false);
+    expect(accepts({ name: "X", careersDomain: "careers.deloitte.com/jobs" })).toBe(false);
+    expect(accepts({ name: "X", careersDomain: "not a host" })).toBe(false);
+    expect(accepts({ name: "X", careersDomain: "careers.deloitte.com" })).toBe(true);
+    expect(accepts({ name: "X" })).toBe(true);
+    expect(accepts({ name: "" })).toBe(false);
+    expect(accepts({ name: "n".repeat(101) })).toBe(false);
   });
 
   test("an old Phase 1 settings file loads with the form-channel defaults", () => {

@@ -362,7 +362,7 @@ describe("openDb", () => {
       const repo2 = new JobRepo(db2);
       expect(repo2.get(job.id)?.sourceUrl).toBe("https://e.com/j");
       const versions = db2.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
-      expect(versions.n).toBe(5);
+      expect(versions.n).toBe(6);
       db2.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -387,7 +387,7 @@ describe("openDb", () => {
       expect(repo2.get(job.id)).toMatchObject({ state: "practiced", dedupKey: "acme|dev" });
       expect(repo2.applicationsFor(job.id)).toHaveLength(1);
       const versions = db2.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
-      expect(versions.v).toBe(5);
+      expect(versions.v).toBe(6);
       // New state and channel values are accepted after the upgrade.
       repo2.update(job.id, { state: "needs_user" });
       repo2.recordApplication({ jobId: job.id, channel: "form", target: "https://acme.com/j", status: "practiced", payloadJson: "{}", error: null });
@@ -397,8 +397,92 @@ describe("openDb", () => {
       // Opening again does not re-run anything.
       const db3 = openDb(file);
       const n = db3.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
-      expect(n.n).toBe(5);
+      expect(n.n).toBe(6);
       db3.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("search origin", () => {
+  test("insertJob defaults to origin user and stores origin search", () => {
+    const { repo } = newRepo();
+    expect(newJob(repo).origin).toBe("user");
+    const found = repo.insertJob({ sourceKind: "url", sourceText: "x", sourceUrl: "https://e.com/j", origin: "search" });
+    expect(found.origin).toBe("search");
+    expect(repo.get(found.id)?.origin).toBe("search");
+    expect(repo.insertJob({ sourceKind: "text", sourceText: "y", sourceUrl: null, origin: "user" }).origin).toBe("user");
+  });
+
+  test("findBySourceUrl finds the job", () => {
+    const { repo } = newRepo();
+    const a = repo.insertJob({ sourceKind: "url", sourceText: "a", sourceUrl: "https://e.com/a", origin: "search" });
+    repo.insertJob({ sourceKind: "url", sourceText: "b", sourceUrl: "https://e.com/b" });
+    newJob(repo, "no url");
+    expect(repo.findBySourceUrl("https://e.com/a")?.id).toBe(a.id);
+    expect(repo.findBySourceUrl("https://e.com/none")).toBeNull();
+  });
+
+  test("listFoundSince returns only search-origin jobs updated after the time, oldest first", () => {
+    const { repo, db } = newRepo();
+    const a = repo.insertJob({ sourceKind: "url", sourceText: "a", sourceUrl: "https://e.com/a", origin: "search" });
+    const b = repo.insertJob({ sourceKind: "url", sourceText: "b", sourceUrl: "https://e.com/b", origin: "search" });
+    const user = newJob(repo, "mine");
+    const old = repo.insertJob({ sourceKind: "url", sourceText: "old", sourceUrl: "https://e.com/old", origin: "search" });
+    const setUpdated = (id: number, at: string) => db.prepare("UPDATE jobs SET updated_at = ? WHERE id = ?").run(at, id);
+    setUpdated(old.id, "2026-01-01T00:00:00.000Z");
+    setUpdated(b.id, "2026-12-04T10:00:00.000Z");
+    setUpdated(a.id, "2026-12-04T09:00:00.000Z");
+    setUpdated(user.id, "2026-12-04T11:00:00.000Z");
+    // Strictly after: a job updated exactly at the boundary is not included.
+    expect(repo.listFoundSince("2026-12-04T09:00:00.000Z").map((x) => x.id)).toEqual([b.id]);
+    expect(repo.listFoundSince("2026-06-01T00:00:00.000Z").map((x) => x.id)).toEqual([a.id, b.id]);
+    expect(repo.listFoundSince("2027-01-01T00:00:00.000Z")).toEqual([]);
+  });
+
+  test("migration 6 runs on a Phase 4 database and twice is harmless", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-db-"));
+    const file = path.join(dir, "phase4.sqlite");
+    try {
+      const db1 = openDb(file);
+      const job = new JobRepo(db1).insertJob({ sourceKind: "text", sourceText: "old post", sourceUrl: null });
+      // Make it look like a database last opened by Phase 4 code: version 5, no origin column, no search tables.
+      db1.exec("DROP TABLE search_hits; DROP TABLE search_sources; DROP TABLE http_validators; DROP TABLE robots_cache; DROP TABLE search_meta;");
+      db1.exec("ALTER TABLE jobs DROP COLUMN origin");
+      db1.exec("DELETE FROM schema_version WHERE version >= 6");
+      db1.close();
+
+      const db2 = openDb(file);
+      const max = db2.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
+      expect(max.v).toBe(6);
+      expect(new JobRepo(db2).get(job.id)?.origin).toBe("user");
+      const tables = (db2.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
+      for (const t of ["search_hits", "search_sources", "http_validators", "robots_cache", "search_meta"]) expect(tables).toContain(t);
+      db2.close();
+
+      const db3 = openDb(file);
+      const count = db3.prepare("SELECT COUNT(*) AS n FROM schema_version").get() as { n: number };
+      expect(count.n).toBe(6);
+      expect(new JobRepo(db3).get(job.id)?.origin).toBe("user");
+      db3.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("migration 6 is harmless when its changes were applied but the version row is missing", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobautomate-db-"));
+    const file = path.join(dir, "half.sqlite");
+    try {
+      const db1 = openDb(file);
+      const job = new JobRepo(db1).insertJob({ sourceKind: "text", sourceText: "x", sourceUrl: null, origin: "search" });
+      db1.exec("DELETE FROM schema_version WHERE version >= 6");
+      db1.close();
+      const db2 = openDb(file);
+      expect(new JobRepo(db2).get(job.id)?.origin).toBe("search");
+      expect((db2.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v).toBe(6);
+      db2.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -613,7 +697,7 @@ describe("migration 4", () => {
     const db = openDb(file);
     expect(columns(db)).toEqual(expect.arrayContaining(["reminded_at", "state_changed_at"]));
     const version = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
-    expect(version.v).toBe(5);
+    expect(version.v).toBe(6);
     const repo = new JobRepo(db);
     const old = repo.list()[0];
     expect(old?.sourceText).toBe("old post");
@@ -689,7 +773,7 @@ describe("migration 5 (portal_tasks)", () => {
       ["id", "job_id", "url", "mode", "step", "status", "created_at", "deadline_at", "last_action_at"],
     );
     const version = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number };
-    expect(version.v).toBe(5);
+    expect(version.v).toBe(6);
     const repo = new JobRepo(db);
     expect(repo.list()[0]?.sourceText).toBe("old post");
     expect(repo.applicationsFor(1)).toHaveLength(1);

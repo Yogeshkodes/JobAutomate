@@ -39,6 +39,8 @@ export type JobRow = {
    * on rows that predate migration 4: readers use `waitingSince`, which falls back to `updatedAt`.
    */
   stateChangedAt: string | null;
+  /** `search`: found by auto search; `user`: pasted, sent from the extension or from Telegram. */
+  origin: "user" | "search";
   createdAt: string;
   updatedAt: string;
 };
@@ -128,6 +130,7 @@ function toJob(r: Raw): JobRow {
     factCheckRounds: r["fact_check_rounds"] as number,
     remindedAt: (r["reminded_at"] as string | null | undefined) ?? null,
     stateChangedAt: (r["state_changed_at"] as string | null | undefined) ?? null,
+    origin: (r["origin"] as JobRow["origin"] | null | undefined) ?? "user",
     createdAt: r["created_at"] as string,
     updatedAt: r["updated_at"] as string,
   };
@@ -153,14 +156,15 @@ export class JobRepo {
     sourceKind: JobRow["sourceKind"];
     sourceText: string;
     sourceUrl: string | null;
+    origin?: JobRow["origin"];
   }): JobRow {
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
-        `INSERT INTO jobs (source_kind, source_text, source_url, state, state_changed_at, created_at, updated_at)
-         VALUES (?, ?, ?, 'new', ?, ?, ?)`,
+        `INSERT INTO jobs (source_kind, source_text, source_url, origin, state, state_changed_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'new', ?, ?, ?)`,
       )
-      .run(input.sourceKind, input.sourceText, input.sourceUrl, now, now, now);
+      .run(input.sourceKind, input.sourceText, input.sourceUrl, input.origin ?? "user", now, now, now);
     return this.mustGet(Number(res.lastInsertRowid));
   }
 
@@ -219,6 +223,20 @@ export class JobRepo {
     return this.db
       .prepare("SELECT * FROM jobs WHERE state IN ('needs_input', 'needs_user') ORDER BY id ASC")
       .all()
+      .map(toJob);
+  }
+
+  /** The oldest job with exactly this source URL, or null. */
+  findBySourceUrl(url: string): JobRow | null {
+    const row = this.db.prepare("SELECT * FROM jobs WHERE source_url = ? ORDER BY id ASC LIMIT 1").get(url);
+    return row ? toJob(row) : null;
+  }
+
+  /** Jobs found by auto search that changed after `sinceIso` (strictly), oldest first: the daily digest's input. */
+  listFoundSince(sinceIso: string): JobRow[] {
+    return this.db
+      .prepare("SELECT * FROM jobs WHERE origin = 'search' AND updated_at > ? ORDER BY updated_at ASC, id ASC")
+      .all(sinceIso)
       .map(toJob);
   }
 

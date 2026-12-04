@@ -934,6 +934,7 @@ describe("formatSummary", () => {
     }),
     factCheckRounds: 0,
     remindedAt: null,
+    origin: "user",
     stateChangedAt: null,
     createdAt: "2026-12-04T00:00:00.000Z",
     updatedAt: "2026-12-04T00:00:00.000Z",
