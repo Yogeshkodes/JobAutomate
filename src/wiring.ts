@@ -10,12 +10,17 @@ import type { Secrets } from "./config/secrets.js";
 import type { Settings } from "./config/settings.js";
 import type { JobRow } from "./db/jobs.js";
 import type { FetchFn } from "./intake/intake.js";
-import type { PipelineDeps } from "./pipeline/processJob.js";
+import { failPortalTask, onPortalTasksExpired, recoverInterruptedPortalTasks, sweepPortalTasks } from "./pipeline/portal.js";
+import { recoverInterruptedSubmits, type PipelineDeps } from "./pipeline/processJob.js";
+import { decidePortalAction, type PortalDecideDeps } from "./portal/decide.js";
+import type { PortalTaskRepo } from "./portal/tasks.js";
 import type { Profile } from "./profile/schema.js";
 import { createBot, type Bot, type BotDeps } from "./telegram/bot.js";
 import { createTelegramClient, type TelegramClient } from "./telegram/client.js";
 import { createNotifier, type NotifierDeps, type TelegramNotifier } from "./telegram/notifier.js";
 import { botIdOfToken, createTelegramState } from "./telegram/state.js";
+import { runDailySweep } from "./web/app.js";
+import type { PortalApiDeps } from "./web/portalApi.js";
 
 export const DEFAULT_PORT = 4477;
 export const SETUP_REQUIRED_MESSAGE = "Finish setup first";
@@ -358,4 +363,69 @@ export function parsePort(raw: string | undefined): number {
     throw new Error(`JOBAUTOMATE_PORT must be a number from 1 to 65535 (got "${value}").`);
   }
   return port;
+}
+
+/** The pipeline dependencies once the portal task queue exists (it is optional for Phase 1-3 tests). */
+export type PortalPipelineDeps = PipelineDeps & { portalTasks: PortalTaskRepo };
+
+/**
+ * What the portal routes for the browser extension need: the task queue, the decision maker, and
+ * the two hooks that settle a job when its task timed out or was refused. Decisions and settling
+ * all go through the pipeline's own serial queue, so a portal report never races a pipeline run.
+ * `overrides` is for tests (a fresh decision memory, a fake company-site hand-off).
+ */
+export function createPortalApiDeps(
+  pipeline: PortalPipelineDeps,
+  overrides: Pick<PortalDecideDeps, "memory" | "startFormChannel"> = {},
+): PortalApiDeps {
+  const decideDeps: PortalDecideDeps = { ...pipeline, tasks: pipeline.portalTasks, ...overrides };
+  return {
+    tasks: pipeline.portalTasks,
+    decide: (task, observation) => decidePortalAction(task, observation, decideDeps),
+    onExpired: (tasks) => onPortalTasksExpired(tasks, pipeline),
+    onRejected: (task, reason) => failPortalTask(task, reason, pipeline),
+  };
+}
+
+export type StartupRecovery = { interruptedSubmits: number; interruptedPortalTasks: number };
+
+/**
+ * Startup, before the server accepts anything. First, form and portal rows left `submitting` become
+ * unconfirmed (the click may have gone through). Then every portal task that had been handed out
+ * fails as `portal_interrupted` and is never re-run by the tool: its lease lived in memory, so
+ * nobody drives it any more, and the user decides by hand whether to try again.
+ */
+export function recoverAtStartup(pipeline: PipelineDeps): StartupRecovery {
+  const interruptedSubmits = recoverInterruptedSubmits(pipeline.repo);
+  const interruptedPortalTasks = recoverInterruptedPortalTasks(pipeline);
+  return { interruptedSubmits, interruptedPortalTasks };
+}
+
+export type SweepResult = {
+  /** Jobs that waited on the daily cap and were looked at again. */
+  rechecked: number;
+  /** Portal tasks that passed their deadline and were closed. */
+  portalExpired: number;
+  /** Error class names of sweeps that threw. One failing sweep never stops the other. */
+  failures: string[];
+};
+
+/**
+ * One pass of the app's periodic sweep: the daily-cap re-check, then the portal sweep (stale tasks
+ * time out; jobs whose task was closed without a decision are settled). Each runs in the pipeline
+ * queue. Only error classes are reported, because messages can quote page text.
+ */
+export async function runPeriodicSweep(pipeline: PipelineDeps): Promise<SweepResult> {
+  const result: SweepResult = { rechecked: 0, portalExpired: 0, failures: [] };
+  try {
+    result.rechecked = await runDailySweep(pipeline);
+  } catch (err) {
+    result.failures.push(errorClass(err));
+  }
+  try {
+    result.portalExpired = await sweepPortalTasks(pipeline);
+  } catch (err) {
+    result.failures.push(errorClass(err));
+  }
+  return result;
 }

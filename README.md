@@ -23,7 +23,7 @@ Safety rules built in:
 - **No double applications.** The same post pasted twice (even with different spacing or case) is recognised, and no second email goes out.
 - **LinkedIn links are never opened.** Paste the post text or upload a screenshot instead.
 
-Phase 2 adds career-page forms (see [Career page forms](#career-page-forms)). Phase 3 adds [Telegram](#telegram) and a [Chrome extension](#chrome-extension). Not built yet: automatic job search.
+Phase 2 adds career-page forms (see [Career page forms](#career-page-forms)). Phase 3 adds [Telegram](#telegram) and a [Chrome extension](#chrome-extension). Phase 4 adds [Naukri applications](#naukri-applications), with a risk you should read first. Not built yet: automatic job search.
 
 ## Requirements
 
@@ -113,6 +113,47 @@ Things to know:
 - **Your site logins** are stored encrypted in `data/vault.json` (key in `data/vault.key`). Open the **Logins** page to see the sites and usernames, and press **Reveal** to show one password. The page is only reachable from your own computer.
 - **Not tested on real sites yet.** The forms are tested against local imitation pages only. How it behaves on Workday, Greenhouse or any other real site is unknown until you try it, so start in practice mode and check the screenshots.
 
+## Naukri applications
+
+**Read this first.** Applying on a job portal with automation may break that portal’s terms of use. Naukri can limit or close an account that it thinks is automated. The tool cannot prevent that. You carry the risk. If your Naukri account matters to you, use **Assisted** mode or leave this feature **Off**.
+
+Naukri is the only portal, and it is tested against local imitation pages only. It has not been tried on the real site. Start in practice mode and watch what it does.
+
+### How it works
+
+The tool does not log in to Naukri and never sees your Naukri password. Your own Chrome does the work, through the [Chrome extension](#chrome-extension). When a job comes from Naukri (a Naukri link, or a Naukri apply link in the post), the tool queues a task. The extension asks for tasks, opens the job page in a background tab, and reports what it sees. The tool decides every step. The extension only does the one action it is told.
+
+You must already be logged in to Naukri in that Chrome. If Naukri shows a login page, the job stops as `needs_user` and nothing is typed for you.
+
+### Turn it on
+
+1. Install and set up the extension (see [Chrome extension](#chrome-extension)).
+2. In the extension’s options, tick **Let JobAutomate use this browser for portal applications**. It is off by default.
+3. On the setup page, find **Portal applications** and choose a **Portal apply mode**. Save.
+4. Log in to Naukri in the same Chrome.
+5. Keep that Chrome open. The extension asks for a task about once a minute. If the browser is closed, nothing runs. A task that waits more than an hour is timed out and is not run later by itself.
+
+### Modes
+
+- **Off.** Nothing is queued. Naukri links are not touched.
+- **Assisted** (the default). The tool fills in the screening questions it can answer from your profile, then stops before the last click. You check the answers and press the final button yourself in the tab. When the page shows that the application went through, the job is recorded as sent. If you do nothing for 30 minutes, the job becomes `needs_user`.
+- **Auto.** The tool clicks Apply and submits by itself, but only when practice mode is off, the daily cap is not reached, the pacing gap has passed, and every answer passed the fact check. If it meets a question it cannot answer, it asks you (on the web page or in Telegram) and stops without submitting.
+
+**Practice mode wins.** While practice mode is on, the extension only opens the page and reads the questions. It never clicks Apply, never answers and never submits. The job is recorded as practised, with the question list as the evidence.
+
+### Daily cap and pacing
+
+- **Daily portal cap:** 20 by default, separate from the email and form caps. For Auto, set it much lower (for example 5) and raise it only if Naukri leaves your account alone.
+- **Seconds between two portal applications:** 90 by default, at least 45. Between actions on a page the extension also waits a random 2 to 8 seconds. For Auto, a longer gap is safer.
+- One application runs at a time. A job you already applied to on Naukri is never applied to again.
+
+### When something goes wrong
+
+- A task that the browser stops answering for 3 minutes is failed as `portal_timeout`. It is never run again by itself.
+- If the app restarts while the extension was working on a task, that task is failed as `portal_interrupted`. It is not run again by itself. Check the job on Naukri, then press **Retry** or **Mark as done**.
+- If the tool pressed submit but saw no clear sign that it worked, the job is `unconfirmed_submit`. The application may have gone through. Open Naukri, look at your applied jobs, then press **Mark as done**, or **Retry portal once** if you are sure it did not.
+- When Naukri sends you to the company’s own site, the tool hands that link to the [career page forms](#career-page-forms) instead.
+
 ## Telegram
 
 Telegram is optional. With it you can send a job to the tool from your phone, answer its questions there, and get a hand-off message when you must finish an application yourself.
@@ -149,8 +190,8 @@ The extension in [`extension/`](extension/README.md) sends the page you are read
 
 Privacy:
 
-- The extension reads a page **only when you click**. It never clicks, types or reads in the background.
-- It talks only to your own computer (`127.0.0.1` or `localhost`), and the tool rejects any request without your token.
+- By default the extension reads a page **only when you click**. It never clicks, types or reads in the background. The one exception is the opt-in portal runner described in [Naukri applications](#naukri-applications), which acts only on Naukri job pages that your app hands it.
+- It talks only to your own computer (`127.0.0.1` or `localhost`) and, for the portal runner, to `www.naukri.com`. The tool rejects any request without your token.
 - The tool still never opens a LinkedIn link itself: it only works with the text you send.
 
 ## Turn practice mode off
@@ -179,12 +220,13 @@ Everything is stored in the `data/` folder inside the project (or in the folder 
 - Your profile facts (name, contact details, education, experience, skills, saved answers) and the labels and file names of your resumes.
 - The job text, or the screenshot, you pasted.
 - For career forms: the questions and answer options of the form fields the tool could not fill by rule, with the job details.
+- For Naukri applications: the screening questions and answer options the page shows, with the job details.
 
 Your Claude API key, Gmail app password, Telegram bot token, extension token, site passwords and inbox mail are never put in a prompt, a log, or an error message. Resume files are not sent to Claude; they are only attached to the email or uploaded to the form.
 
 ## Disclaimer
 
-You are responsible for how you use this tool. Many job portals forbid automated applications or scraping in their terms of service. The tool only emails addresses printed in the post. The career form channel drives a real browser on real sites, which many terms of service forbid for automated use, and creating accounts is a real action on your behalf. Check the terms of any site you use, and keep the volume low and the emails honest. Review what the tool writes before you turn practice mode off.
+You are responsible for how you use this tool. Many job portals forbid automated applications or scraping in their terms of service. The tool only emails addresses printed in the post. The career form channel drives a real browser on real sites, which many terms of service forbid for automated use, and creating accounts is a real action on your behalf. The Naukri channel can get your Naukri account restricted (see [Naukri applications](#naukri-applications)). Check the terms of any site you use, and keep the volume low and the emails honest. Review what the tool writes before you turn practice mode off.
 
 ## Development
 

@@ -4,12 +4,23 @@ import { loadSecrets, saveSecrets, type Secrets } from "./config/secrets.js";
 import { loadSettings } from "./config/settings.js";
 import { openDb } from "./db/db.js";
 import { JobRepo } from "./db/jobs.js";
-import { drainPipeline, recoverInterruptedSubmits, type PipelineDeps } from "./pipeline/processJob.js";
+import { drainPipeline, type PipelineDeps } from "./pipeline/processJob.js";
+import { PortalTaskRepo } from "./portal/tasks.js";
 import { emptyProfile } from "./profile/schema.js";
 import { loadProfile } from "./profile/store.js";
-import { createApp, runDailySweep } from "./web/app.js";
+import { createApp } from "./web/app.js";
 import { Vault } from "./accounts/vault.js";
-import { createAppBrowser, createFetchFn, createServices, createTelegramRuntime, parsePort } from "./wiring.js";
+import {
+  createAppBrowser,
+  createFetchFn,
+  createPortalApiDeps,
+  createServices,
+  createTelegramRuntime,
+  parsePort,
+  recoverAtStartup,
+  runPeriodicSweep,
+  type PortalPipelineDeps,
+} from "./wiring.js";
 
 const HOST = "127.0.0.1";
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -33,13 +44,9 @@ const services = createServices(loadSecrets(paths), getProfile, getSettings);
 const browser = createAppBrowser(paths, getSettings);
 
 const repo = new JobRepo(db);
-// A form row left "submitting" means the last run stopped mid-submit: it may have gone through.
-const interrupted = recoverInterruptedSubmits(repo);
-if (interrupted > 0) {
-  console.log(`${interrupted} form submit(s) were interrupted when the app last stopped. They are marked unconfirmed; check them on the job page.`);
-}
+const portalTasks = new PortalTaskRepo(db);
 
-const pipelineDeps: PipelineDeps = {
+const pipelineDeps: PortalPipelineDeps = {
   repo,
   ai: services.ai,
   sender: services.sender,
@@ -53,7 +60,18 @@ const pipelineDeps: PipelineDeps = {
   getSecrets: () => loadSecrets(paths),
   // Fire and forget: a click on the web page never waits for Telegram.
   onStateChange: (job) => telegram.onStateChange(job),
+  portalTasks,
 };
+
+// A form or portal row left "submitting" means the last run stopped mid-submit: it may have gone through.
+// A portal task that was already handed to the browser extension is failed too, and never re-run on its own.
+const recovered = recoverAtStartup(pipelineDeps);
+if (recovered.interruptedSubmits > 0) {
+  console.log(`${recovered.interruptedSubmits} application submit(s) were interrupted when the app last stopped. They are marked unconfirmed; check them on the job page.`);
+}
+if (recovered.interruptedPortalTasks > 0) {
+  console.log(`${recovered.interruptedPortalTasks} portal application(s) were running when the app last stopped. They are marked failed (portal_interrupted); nothing is re-run on its own.`);
+}
 
 const fetchFn = createFetchFn();
 
@@ -80,6 +98,7 @@ const app = createApp({
   fetchFn,
   onSecretsChanged,
   allowedHosts: [`${HOST}:${port}`, `localhost:${port}`],
+  portal: createPortalApiDeps(pipelineDeps),
 });
 
 let sweeping = false;
@@ -87,10 +106,12 @@ async function sweep(): Promise<void> {
   if (sweeping) return;
   sweeping = true;
   try {
-    const rechecked = await runDailySweep(pipelineDeps);
+    const { rechecked, portalExpired, failures } = await runPeriodicSweep(pipelineDeps);
     if (rechecked > 0) console.log(`Daily sweep: re-checked ${rechecked} job(s) that were waiting on the daily cap.`);
+    if (portalExpired > 0) console.log(`Portal sweep: ${portalExpired} portal task(s) timed out and were not re-run.`);
+    for (const failure of failures) console.error(`Sweep failed (${failure}).`);
   } catch (err) {
-    console.error(`Daily sweep failed (${err instanceof Error ? err.name : typeof err}).`);
+    console.error(`Sweep failed (${err instanceof Error ? err.name : typeof err}).`);
   } finally {
     sweeping = false;
   }
