@@ -16,7 +16,7 @@ const NAMED_ENTITIES: Record<string, string> = {
   nbsp: " ",
 };
 
-function decodeEntities(text: string): string {
+export function decodeEntities(text: string): string {
   // One pass, so "&amp;lt;" becomes "&lt;" and not "<".
   return text.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (match, dec, hex, name) => {
     if (dec !== undefined || hex !== undefined) {
