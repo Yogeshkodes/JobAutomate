@@ -5,7 +5,8 @@
  * Also reads `Crawl-delay` and `Content-Signal` (https://contentsignals.org) for one agent.
  */
 
-type Rule = { allow: boolean; pattern: string; regex: RegExp };
+/** A rule pattern split at its `*` wildcards; `anchored` is true when the pattern ended in a dollar sign. */
+type Rule = { allow: boolean; pattern: string; segments: string[]; anchored: boolean };
 
 type Group = {
   agents: string[];
@@ -16,14 +17,31 @@ type Group = {
 
 export type RobotsRules = { groups: Group[] };
 
-function compilePattern(pattern: string): RegExp {
+function compilePattern(pattern: string): Pick<Rule, "segments" | "anchored"> {
   const anchored = pattern.endsWith("$");
   const body = anchored ? pattern.slice(0, -1) : pattern;
-  const source = body
-    .split("*")
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(`^${source}${anchored ? "$" : ""}`);
+  return { segments: body.split("*"), anchored };
+}
+
+/**
+ * Wildcard match without a regex, so a hostile robots.txt cannot make it backtrack for minutes.
+ * The first segment must open the path, later segments must follow in order (taking the earliest
+ * hit is always enough), and with `$` the last segment must close the path.
+ */
+function ruleMatches(rule: Rule, path: string): boolean {
+  const { segments, anchored } = rule;
+  const first = segments[0] ?? "";
+  if (segments.length === 1) return anchored ? path === first : path.startsWith(first);
+  if (!path.startsWith(first)) return false;
+  let pos = first.length;
+  for (const segment of segments.slice(1, -1)) {
+    const at = path.indexOf(segment, pos);
+    if (at < 0) return false;
+    pos = at + segment.length;
+  }
+  const last = segments[segments.length - 1] ?? "";
+  if (anchored) return path.length - last.length >= pos && path.endsWith(last);
+  return path.indexOf(last, pos) >= 0;
 }
 
 function parseSignals(value: string): Record<string, string> {
@@ -67,7 +85,7 @@ export function parseRobots(text: string): RobotsRules {
       collectingAgents = false;
       // An empty Disallow means "nothing is disallowed"; an empty Allow changes nothing either.
       if (value === "") continue;
-      current.rules.push({ allow: field === "allow", pattern: value, regex: compilePattern(value) });
+      current.rules.push({ allow: field === "allow", pattern: value, ...compilePattern(value) });
     } else if (field === "crawl-delay") {
       collectingAgents = false;
       const seconds = Number(value);
@@ -99,7 +117,7 @@ export function robotsAllows(rules: RobotsRules, agent: string, pathWithQuery: s
   const target = pathWithQuery.startsWith("/") ? pathWithQuery : `/${pathWithQuery}`;
   let best: Rule | null = null;
   for (const rule of groupFor(rules, agent).rules) {
-    if (!rule.regex.test(target)) continue;
+    if (!ruleMatches(rule, target)) continue;
     if (
       best === null ||
       rule.pattern.length > best.pattern.length ||

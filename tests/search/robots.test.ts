@@ -70,6 +70,44 @@ describe("robots matching", () => {
   });
 });
 
+describe("hostile patterns", () => {
+  test("many * segments against a long non-matching path finish at once", () => {
+    const hostile = `/${"a*".repeat(30)}b`;
+    const rules = parseRobots(`User-agent: *\nDisallow: ${hostile}\nDisallow: ${hostile}$`);
+    const started = performance.now();
+    expect(robotsAllows(rules, AGENT, `/${"a".repeat(60_000)}`)).toBe(true);
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  test("a pattern of only stars matches everything, with or without $", () => {
+    expect(robotsAllows(parseRobots("User-agent: *\nDisallow: ***"), AGENT, "/x/y?z=1")).toBe(false);
+    expect(robotsAllows(parseRobots("User-agent: *\nDisallow: /*$"), AGENT, "/x/y?z=1")).toBe(false);
+  });
+
+  test("wildcard matching keeps its meaning: segments in order, prefix without $, end with $", () => {
+    const rules = parseRobots(
+      ["User-agent: *", "Disallow: /a*b*c", "Disallow: /*x$", "Disallow: /exact$", "Disallow: /lit$eral"].join("\n"),
+    );
+    expect(robotsAllows(rules, AGENT, "/a-b-c")).toBe(false);
+    expect(robotsAllows(rules, AGENT, "/a-b-c-tail")).toBe(false);
+    expect(robotsAllows(rules, AGENT, "/a-c-b")).toBe(true);
+    expect(robotsAllows(rules, AGENT, "/ab")).toBe(true);
+    expect(robotsAllows(rules, AGENT, "/pathx")).toBe(false);
+    expect(robotsAllows(rules, AGENT, "/pathxy")).toBe(true);
+    expect(robotsAllows(rules, AGENT, "/exact")).toBe(false);
+    expect(robotsAllows(rules, AGENT, "/exactly")).toBe(true);
+    expect(robotsAllows(rules, AGENT, "/lit$eral/more")).toBe(false);
+    expect(robotsAllows(rules, AGENT, "/literal")).toBe(true);
+  });
+
+  test("the end anchor needs the last segment to sit at the very end, after earlier segments", () => {
+    const rules = parseRobots("User-agent: *\nDisallow: /a*ab$");
+    expect(robotsAllows(rules, AGENT, "/aab")).toBe(false);
+    expect(robotsAllows(rules, AGENT, "/ab")).toBe(true);
+    expect(robotsAllows(rules, AGENT, "/aabx")).toBe(true);
+  });
+});
+
 describe("robots Crawl-delay and Content-Signal", () => {
   test("Crawl-delay and Content-Signal are read for our group", () => {
     const rules = parseRobots(
@@ -98,6 +136,12 @@ describe("robots Crawl-delay and Content-Signal", () => {
   test("an invalid Crawl-delay is ignored", () => {
     expect(crawlDelaySeconds(parseRobots("User-agent: *\nCrawl-delay: soon"), AGENT)).toBeNull();
     expect(crawlDelaySeconds(parseRobots("User-agent: *\nCrawl-delay: -3"), AGENT)).toBeNull();
+  });
+
+  test("a Crawl-delay that is not a finite number is ignored", () => {
+    for (const value of ["Infinity", "-Infinity", "1e999", "NaN"]) {
+      expect(crawlDelaySeconds(parseRobots(`User-agent: *\nCrawl-delay: ${value}`), AGENT)).toBeNull();
+    }
   });
 });
 

@@ -55,6 +55,55 @@ afterEach(async () => {
 });
 
 const robotsRequests = () => server.requests.filter((r) => r.url === "/robots.txt");
+
+type StubResponse = Awaited<ReturnType<FetchLike>>;
+
+/** A fetch stub: `/robots.txt` answers `robotsTxt` (404 when null), every other URL answers `page`. */
+function stubFetch(robotsTxt: string | null, page: () => StubResponse): FetchLike {
+  return async (url) => {
+    if (url.endsWith("/robots.txt")) {
+      return {
+        status: robotsTxt === null ? 404 : 200,
+        headers: { get: () => null },
+        text: async () => robotsTxt ?? "",
+      };
+    }
+    return page();
+  };
+}
+
+const okPage = (text: string): StubResponse => ({ status: 200, headers: { get: () => null }, text: async () => text });
+
+type StreamProbe = { pulled: number; cancelled: boolean };
+
+/** A body stream of `count` chunks that records how many were pulled and whether it was cancelled. */
+function chunkedBody(chunk: Uint8Array, count: number, probe: StreamProbe): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (probe.pulled >= count) {
+        controller.close();
+        return;
+      }
+      probe.pulled += 1;
+      controller.enqueue(chunk);
+    },
+    cancel() {
+      probe.cancelled = true;
+    },
+  });
+}
+
+/** A streamed 200 whose `text()` must never be called: the cap has to be enforced on the stream. */
+function streamedPage(body: ReadableStream<Uint8Array>, contentLength: string | null): StubResponse {
+  return {
+    status: 200,
+    headers: { get: (name) => (name.toLowerCase() === "content-length" ? contentLength : null) },
+    body,
+    text: async () => {
+      throw new Error("text() must not be used when a body stream is present");
+    },
+  };
+}
 const redirectTo = (to: string) => server.url(`/redirect?to=${encodeURIComponent(to)}`);
 
 describe("USER_AGENT", () => {
@@ -75,12 +124,21 @@ describe("LinkedIn", () => {
       "https://uk.linkedin.com/x",
       "https://lnkd.in/abc",
       "https://www.linkedin.com./jobs",
+      "HTTPS://WWW.LinkedIn.COM/jobs",
+      "https://user@linkedin.com/jobs",
+      "https://www.linkedin%2Ecom/jobs",
     ]) {
       expect(await s.http.get(url)).toEqual({ kind: "blocked", why: "linkedin" });
     }
     expect(await s.http.postJson("https://www.linkedin.com/api", {})).toEqual({ kind: "blocked", why: "linkedin" });
     expect(s.seenUrls).toEqual([]);
     expect(server.requests).toHaveLength(0);
+  });
+
+  test("a protocol-relative redirect to LinkedIn is not followed", async () => {
+    const s = setup();
+    expect(await s.http.get(redirectTo("//www.linkedin.com/x"))).toEqual({ kind: "blocked", why: "linkedin" });
+    expect(s.seenUrls.some((u) => new URL(u).hostname.endsWith("linkedin.com"))).toBe(false);
   });
 
   test("a redirect to LinkedIn is not followed", async () => {
@@ -178,6 +236,25 @@ describe("robots.txt", () => {
     expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots" });
   });
 
+  test("a stored robots.txt answer of 3xx is unreadable on the cached path too (blocks, never fails open)", async () => {
+    const s = setup();
+    const origin = new URL(server.url("/")).origin;
+    s.repo.saveRobots(origin, { status: 302, body: null, fetchedAt: new Date(s.clock()).toISOString() });
+    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots" });
+    expect(server.requests).toHaveLength(0);
+    // Unreadable answers are retried after an hour, like a 5xx.
+    s.advance(61 * 60_000);
+    expect((await s.http.get(server.url("/status/200"))).kind).toBe("ok");
+  });
+
+  test("the query string is part of the robots check through the client", async () => {
+    const s = setup({
+      fetchImpl: stubFetch("User-agent: *\nDisallow: /*?secret=", () => okPage("hi")),
+    });
+    expect(await s.http.get("https://example.test/jobs?secret=1")).toEqual({ kind: "blocked", why: "robots" });
+    expect((await s.http.get("https://example.test/jobs?public=1")).kind).toBe("ok");
+  });
+
   test("robots is fetched once per origin per 24 h", async () => {
     server.robots = "allow-all";
     const s = setup();
@@ -273,6 +350,43 @@ describe("per-host gap", () => {
     expect(calls).toHaveLength(3);
   });
 
+  test("a Crawl-delay of exactly 60 s is waited on", async () => {
+    const s = setup({ fetchImpl: stubFetch("User-agent: *\nCrawl-delay: 60", () => okPage("hi")) });
+    expect((await s.http.get("https://example.test/a")).kind).toBe("ok");
+    expect(s.sleeps).toEqual([60_000]);
+  });
+
+  test("a Crawl-delay above 60 s blocks the host as robots instead of being waited on", async () => {
+    for (const delay of ["61", "86400", "1e308"]) {
+      const calls: string[] = [];
+      const s = setup({
+        fetchImpl: (url, init) => {
+          calls.push(url);
+          return stubFetch(`User-agent: *\nCrawl-delay: ${delay}`, () => okPage("hi"))(url, init);
+        },
+      });
+      expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "robots" });
+      expect(calls).toEqual(["https://example.test/robots.txt"]);
+      expect(s.sleeps.every((ms) => Number.isFinite(ms) && ms <= 60_000)).toBe(true);
+    }
+  });
+
+  test("an old huge Crawl-delay never makes a later gap infinite", async () => {
+    const s = setup({ fetchImpl: stubFetch("User-agent: *\nCrawl-delay: 1e308", () => okPage("hi")) });
+    expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "robots" });
+    s.advance(25 * 3_600_000); // robots.txt expired: fetched again, still behind the remembered delay
+    expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "robots" });
+    expect(s.sleeps.every((ms) => Number.isFinite(ms) && ms <= 60_000)).toBe(true);
+  });
+
+  test("a Crawl-delay that is not finite or is negative is ignored", async () => {
+    for (const delay of ["Infinity", "1e999", "-5", "soon"]) {
+      const s = setup({ fetchImpl: stubFetch(`User-agent: *\nCrawl-delay: ${delay}`, () => okPage("hi")) });
+      expect((await s.http.get("https://example.test/a")).kind).toBe("ok");
+      expect(s.sleeps).toEqual([2000]);
+    }
+  });
+
   test("no sleep when enough time has already passed", async () => {
     const s = setup();
     await s.http.get(server.url("/status/200"));
@@ -299,6 +413,31 @@ describe("status handling", () => {
     // Two sleeps (gap after robots) move the fake clock before the response is read.
     expect(out.kind).toBe("rate_limited");
     if (out.kind === "rate_limited") expect(out.retryAfterMs).toBe(90_000 - 2000);
+  });
+
+  test("an absurd Retry-After is clamped to 7 days", async () => {
+    const s = setup();
+    const week = 7 * 24 * 3_600_000;
+    expect(await s.http.get(server.url(`/status/429?retry-after=${"9".repeat(400)}`))).toEqual({
+      kind: "rate_limited",
+      retryAfterMs: week,
+    });
+    const far = new Date(START + 400 * 24 * 3_600_000).toUTCString();
+    expect(await s.http.get(server.url(`/status/429?retry-after=${encodeURIComponent(far)}`))).toEqual({
+      kind: "rate_limited",
+      retryAfterMs: week,
+    });
+  });
+
+  test("a 304 nobody asked for is an http_status error, not not_modified", async () => {
+    const s = setup();
+    expect(await s.http.get(server.url("/status/304"))).toEqual({ kind: "error", code: "http_status", status: 304 });
+    // conditional: true but nothing stored yet means no validator was sent either.
+    expect(await s.http.get(server.url("/status/304"), { conditional: true })).toEqual({
+      kind: "error",
+      code: "http_status",
+      status: 304,
+    });
   });
 
   test("503 without a header gives rate_limited 3600000", async () => {
@@ -409,6 +548,87 @@ describe("limits", () => {
     });
     // 600 two-byte characters are 1200 bytes.
     expect(await s.http.get("https://example.test/big")).toEqual({ kind: "error", code: "too_large" });
+  });
+
+  test("a streamed body over the cap with no Content-Length is cut off and cancelled early", async () => {
+    const probe: StreamProbe = { pulled: 0, cancelled: false };
+    const s = setup({
+      maxBytes: 1000,
+      fetchImpl: stubFetch(null, () =>
+        streamedPage(chunkedBody(new Uint8Array(400).fill(97), 100_000, probe), null),
+      ),
+    });
+    expect(await s.http.get("https://example.test/big")).toEqual({ kind: "error", code: "too_large" });
+    expect(probe.cancelled).toBe(true);
+    // Reads stop at the third chunk (1200 bytes); the stream is not drained.
+    expect(probe.pulled).toBeLessThan(10);
+  });
+
+  test("a streamed body over the cap behind a small, lying Content-Length is cut off too", async () => {
+    const probe: StreamProbe = { pulled: 0, cancelled: false };
+    const s = setup({
+      maxBytes: 1000,
+      fetchImpl: stubFetch(null, () => streamedPage(chunkedBody(new Uint8Array(400).fill(97), 100_000, probe), "10")),
+    });
+    expect(await s.http.get("https://example.test/big")).toEqual({ kind: "error", code: "too_large" });
+    expect(probe.cancelled).toBe(true);
+    expect(probe.pulled).toBeLessThan(10);
+  });
+
+  test("a streamed body under the cap is decoded, including a character split across chunks", async () => {
+    const bytes = new TextEncoder().encode("héllo wörld");
+    const split = bytes.indexOf(0xc3) + 1; // between the two bytes of "é"
+    const probe: StreamProbe = { pulled: 0, cancelled: false };
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, split));
+        controller.enqueue(bytes.slice(split));
+        controller.close();
+      },
+      cancel() {
+        probe.cancelled = true;
+      },
+    });
+    const s = setup({ maxBytes: 1000, fetchImpl: stubFetch(null, () => streamedPage(body, null)) });
+    const out = await s.http.get("https://example.test/page");
+    expect(out.kind).toBe("ok");
+    if (out.kind === "ok") expect(out.text).toBe("héllo wörld");
+    expect(probe.cancelled).toBe(false);
+  });
+
+  test("a streamed body of exactly the cap is accepted", async () => {
+    const probe: StreamProbe = { pulled: 0, cancelled: false };
+    const s = setup({
+      maxBytes: 1000,
+      fetchImpl: stubFetch(null, () => streamedPage(chunkedBody(new Uint8Array(500).fill(97), 2, probe), null)),
+    });
+    const out = await s.http.get("https://example.test/page");
+    expect(out.kind).toBe("ok");
+    if (out.kind === "ok") expect(out.text).toHaveLength(1000);
+  });
+
+  test("a body stream that errors while being read gives error network", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new TypeError("terminated"));
+      },
+    });
+    const s = setup({ fetchImpl: stubFetch(null, () => streamedPage(body, null)) });
+    expect(await s.http.get("https://example.test/page")).toEqual({ kind: "error", code: "network" });
+  });
+
+  test("the body of a non-2xx answer is cancelled, not left open", async () => {
+    const probe: StreamProbe = { pulled: 0, cancelled: false };
+    const s = setup({
+      fetchImpl: stubFetch(null, () => ({
+        status: 500,
+        headers: { get: () => null },
+        body: chunkedBody(new Uint8Array(10), 100, probe),
+        text: async () => "",
+      })),
+    });
+    expect(await s.http.get("https://example.test/page")).toEqual({ kind: "error", code: "http_status", status: 500 });
+    expect(probe.cancelled).toBe(true);
   });
 
   test("a slow server gives timeout", async () => {

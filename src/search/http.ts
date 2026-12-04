@@ -43,7 +43,14 @@ export type FetchLike = (
     redirect: "manual";
     signal: AbortSignal;
   },
-) => Promise<{ status: number; headers: HttpHeaders; text(): Promise<string> }>;
+) => Promise<{
+  status: number;
+  headers: HttpHeaders;
+  /** The body as a stream, as real `fetch` returns it. When present it is read chunk by chunk under the size cap. */
+  body?: ReadableStream<Uint8Array> | null;
+  /** Fallback for stubs without a stream; reads the whole body. */
+  text(): Promise<string>;
+}>;
 
 export type SearchHttpDeps = {
   fetchImpl: FetchLike;
@@ -64,6 +71,9 @@ const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 const ROBOTS_MAX_BYTES = 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const DEFAULT_RETRY_AFTER_MS = 3_600_000;
+const MAX_RETRY_AFTER_MS = 7 * 24 * 3_600_000;
+/** A Crawl-delay above this is more than we will wait inside one run: the host is treated as closed to us. */
+const MAX_CRAWL_DELAY_SECONDS = 60;
 const ROBOTS_TTL_MS = 24 * 3_600_000;
 /** After a robots.txt that could not be read (5xx, 429, network error) the host stays closed for this long. */
 const ROBOTS_FAILURE_TTL_MS = 3_600_000;
@@ -75,9 +85,44 @@ type Transported = ({ kind: "response" } & Fetched) | Extract<HttpOutcome, { kin
 function parseRetryAfter(raw: string | null, nowMs: number): number {
   const value = raw?.trim();
   if (!value) return DEFAULT_RETRY_AFTER_MS;
-  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  if (/^\d+$/.test(value)) return Math.min(Number(value) * 1000, MAX_RETRY_AFTER_MS);
   const date = Date.parse(value);
-  return Number.isNaN(date) ? DEFAULT_RETRY_AFTER_MS : Math.max(0, date - nowMs);
+  return Number.isNaN(date) ? DEFAULT_RETRY_AFTER_MS : Math.min(Math.max(0, date - nowMs), MAX_RETRY_AFTER_MS);
+}
+
+/** 5xx, 429, a network error (status 0) and a 3xx without a usable target mean robots.txt could not be read. */
+function robotsUnreadable(status: number): boolean {
+  return status === 0 || status >= 500 || status === 429 || (status >= 300 && status < 400);
+}
+
+type FetchResponse = Awaited<ReturnType<FetchLike>>;
+
+/** Starts closing a body we will not read, so the connection is freed. A failure to cancel changes nothing for the caller. */
+function discardBody(res: FetchResponse): void {
+  res.body?.cancel().catch(() => undefined);
+}
+
+/** The body text, or null when it passes `limit` bytes. A stream is cut off and cancelled at the cap. */
+async function readCapped(res: FetchResponse, limit: number): Promise<string | null> {
+  if (!res.body) {
+    const text = await res.text();
+    return Buffer.byteLength(text, "utf8") > limit ? null : text;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      reader.cancel().catch(() => undefined);
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
 }
 
 export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
@@ -93,7 +138,8 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
     const base = hostGaps[url.hostname] ?? DEFAULT_GAP_MS;
     const known = parsedRobots.get(url.origin)?.rules;
     const delay = known ? crawlDelaySeconds(known, ROBOTS_AGENT) : null;
-    return delay === null ? base : Math.max(base, delay * 1000);
+    // Capped here too: robots.txt is refetched through this same gap while an old, larger delay is still remembered.
+    return delay === null ? base : Math.max(base, Math.min(delay, MAX_CRAWL_DELAY_SECONDS) * 1000);
   }
 
   /** Waits until the host's gap since its previous request has passed. Slots are reserved before sleeping, so parallel callers queue up. */
@@ -126,9 +172,16 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
       let text = "";
       if (res.status >= 200 && res.status < 300) {
         const declared = Number(res.headers.get("content-length"));
-        if (Number.isFinite(declared) && declared > limit) return { kind: "error", code: "too_large" };
-        text = await res.text();
-        if (Buffer.byteLength(text, "utf8") > limit) return { kind: "error", code: "too_large" };
+        if (Number.isFinite(declared) && declared > limit) {
+          discardBody(res);
+          return { kind: "error", code: "too_large" };
+        }
+        // Content-Length can be missing, or small for a compressed body that inflates, so the real bytes are counted.
+        const capped = await readCapped(res, limit);
+        if (capped === null) return { kind: "error", code: "too_large" };
+        text = capped;
+      } else {
+        discardBody(res);
       }
       return { status: res.status, headers: res.headers, text, url: url.toString() };
     } catch {
@@ -186,7 +239,7 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
     const nowMs = deps.now().getTime();
     const stored = deps.repo.robots(key);
     if (stored) {
-      const unreadable = stored.status === 0 || stored.status >= 500 || stored.status === 429;
+      const unreadable = robotsUnreadable(stored.status);
       const age = nowMs - Date.parse(stored.fetchedAt);
       if (age >= 0 && age < (unreadable ? ROBOTS_FAILURE_TTL_MS : ROBOTS_TTL_MS)) {
         const memo = parsedRobots.get(key);
@@ -214,7 +267,7 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
     }
     const fetchedAt = deps.now().toISOString();
     deps.repo.saveRobots(key, { status, body, fetchedAt });
-    const unreadable = status === 0 || status >= 500 || status === 429 || (status >= 300 && status < 400);
+    const unreadable = robotsUnreadable(status);
     const rules = unreadable ? null : status >= 400 ? parseRobots("") : parseRobots(body ?? "");
     parsedRobots.set(key, { fetchedAt, rules });
     return rules;
@@ -226,6 +279,9 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
     // ai-input=no: a host that refuses use as AI input is not read, because its text would go to Claude.
     if (contentSignals(rules, ROBOTS_AGENT)["ai-input"] === "no") return { kind: "blocked", why: "content_signal" };
     if (!robotsAllows(rules, ROBOTS_AGENT, `${url.pathname}${url.search}`)) return { kind: "blocked", why: "robots" };
+    // The host asks for more patience than we will give, so we stay out instead of waiting (or waiting forever).
+    const delay = crawlDelaySeconds(rules, ROBOTS_AGENT);
+    if (delay !== null && delay > MAX_CRAWL_DELAY_SECONDS) return { kind: "blocked", why: "robots" };
     return null;
   }
 
@@ -246,17 +302,25 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
     const headers: Record<string, string> = { "User-Agent": USER_AGENT, Accept: opts.accept ?? "*/*" };
     if (method === "POST") headers["Content-Type"] = "application/json";
     const conditional = method === "GET" && opts.conditional === true;
+    let sentValidator = false;
     if (conditional) {
       const known = deps.repo.validators(rawUrl);
-      if (known?.etag) headers["If-None-Match"] = known.etag;
-      if (known?.lastModified) headers["If-Modified-Since"] = known.lastModified;
+      if (known?.etag) {
+        headers["If-None-Match"] = known.etag;
+        sentValidator = true;
+      }
+      if (known?.lastModified) {
+        headers["If-Modified-Since"] = known.lastModified;
+        sentValidator = true;
+      }
     }
 
     const res = await transport(method, url, headers, body, maxBytes, checkRobots);
     if (res.kind !== "response") return res;
 
     const { status } = res;
-    if (status === 304) return { kind: "not_modified" };
+    // "Not modified" only means something when we asked with a validator; a bare 304 gives us nothing to reuse.
+    if (status === 304 && sentValidator) return { kind: "not_modified" };
     if (status === 429 || status === 503) {
       return { kind: "rate_limited", retryAfterMs: parseRetryAfter(res.headers.get("retry-after"), deps.now().getTime()) };
     }
