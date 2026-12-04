@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Senior Engineer - Questions (fixture)</title></head>
+<body>
+  <main>
+    <h1>Senior Engineer</h1>
+    <div class="styles_jhc__apply-button-container__5Bqnb">
+      <button id="apply-button" disabled>Apply</button>
+    </div>
+  </main>
+
+  <div id="_gvd5n7ChatbotContainer" class="chatbot_Drawer chatbot_right">
+    <div class="chatbot_MessageContainer">
+      <ul class="chatbot_List">
+        <li class="chatbot_ListItem botItem">
+          <div class="botMsg"><div class="msg"><span>Hi! Please answer a few questions from the recruiter to complete your application.</span></div></div>
+        </li>
+        <li class="chatbot_ListItem botItem" id="q-notice">
+          <div class="botMsg"><div class="msg"><span>What is your notice period? *</span></div></div>
+          <div class="singleselect-radiobutton-container">
+            <div class="ssrc__radio-btn-container">
+              <input class="ssrc__radio" type="radio" name="noticePeriod" id="np-immediate" value="immediate">
+              <label class="ssrc__label" for="np-immediate">Immediate</label>
+            </div>
+            <div class="ssrc__radio-btn-container">
+              <input class="ssrc__radio" type="radio" name="noticePeriod" id="np-30" value="30">
+              <label class="ssrc__label" for="np-30">1 Month / 30 days</label>
+            </div>
+            <div class="ssrc__radio-btn-container">
+              <input class="ssrc__radio" type="radio" name="noticePeriod" id="np-90" value="90">
+              <label class="ssrc__label" for="np-90">3 Months</label>
+            </div>
+          </div>
+        </li>
+        <li class="chatbot_ListItem botItem" id="q-tools">
+          <div class="botMsg"><div class="msg"><span>Which of these tools have you used?</span></div></div>
+          <div class="multiselect-checkbox-container">
+            <label><input type="checkbox" name="tools" value="jira"> Jira</label>
+            <label><input type="checkbox" name="tools" value="git"> Git</label>
+          </div>
+        </li>
+        <li class="chatbot_ListItem botItem" id="q-city">
+          <div class="botMsg"><div class="msg"><span>Preferred work location (required)</span></div></div>
+          <select name="city">
+            <option value="">Select one</option>
+            <option value="pune">Pune</option>
+            <option value="mumbai">Mumbai</option>
+          </select>
+        </li>
+        <li class="chatbot_ListItem botItem" id="q-ctc">
+          <div class="botMsg"><div class="msg"><span>What is your expected CTC (in LPA)?:</span></div></div>
+        </li>
+      </ul>
+    </div>
+    <div class="chatbot_SendMessageContainer">
+      <div class="textArea" contenteditable="true" data-placeholder="Type message here..."></div>
+      <div class="sendMsgbtn_container"><div class="sendMsg">Save</div></div>
+    </div>
+  </div>
+</body>
+</html>
