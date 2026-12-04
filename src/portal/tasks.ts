@@ -1,4 +1,6 @@
+import { randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isLinkedIn } from "../intake/intake.js";
 import { PORTAL_STEPS, PORTAL_TASK_MODES, type PortalAction, type PortalStep, type PortalTaskMode } from "./protocol.js";
 
 /** Time the extension has to report after each step (D4). */
@@ -12,7 +14,43 @@ export const ASSISTED_WAIT_MS = 30 * 60_000;
  */
 export const QUEUE_TTL_MS = 60 * 60_000;
 
+/** The one portal the extension may act on (D1). Matched as an exact host, never as a suffix. */
+const ALLOWED_PORTAL_HOST = "www.naukri.com";
+
+/**
+ * Server-side allowlist for the URL of a portal task: https, host exactly `www.naukri.com`, default
+ * port, no credentials, and never LinkedIn. The extension checks the same thing again, but the app
+ * must not depend on that: this is what keeps a wrong URL from ever reaching the browser.
+ */
+export function isAllowedPortalUrl(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (isLinkedIn(url)) return false;
+  return (
+    url.protocol === "https:" &&
+    url.hostname === ALLOWED_PORTAL_HOST &&
+    url.port === "" &&
+    url.username === "" &&
+    url.password === ""
+  );
+}
+
+/** Thrown by `PortalTaskRepo.create` for a URL that is not on the allowlist. The message never echoes the URL. */
+export class PortalUrlRejectedError extends Error {
+  constructor() {
+    super("portal_url_rejected: the URL is not on the portal allowlist.");
+    this.name = "PortalUrlRejectedError";
+  }
+}
+
 export type PortalTaskStatus = "open" | "done" | "failed" | "timeout";
+
+/** A task handed out to the extension, with the lease id the extension must send with every report. */
+export type LeasedPortalTask = PortalTaskRow & { leaseId: string };
 
 export type PortalTaskRow = {
   id: number;
@@ -70,9 +108,17 @@ export function stepAfter(action: PortalAction): PortalStep | null {
  * and stored as ISO strings, which sort the same way as the instants they stand for.
  */
 export class PortalTaskRepo {
+  /**
+   * Who may report on which task. In memory on purpose: a lease only matters while the extension is
+   * working, and after a restart nobody holds one, so the task in progress may be handed out once more.
+   */
+  private readonly leases = new Map<number, string>();
+
   constructor(private readonly db: DatabaseSync) {}
 
+  /** Throws `PortalUrlRejectedError` (and stores nothing) when `input.url` is not on the allowlist. */
   create(input: { jobId: number; url: string; mode: PortalTaskMode }, now: Date): PortalTaskRow {
+    if (!isAllowedPortalUrl(input.url)) throw new PortalUrlRejectedError();
     const res = this.db
       .prepare(
         `INSERT INTO portal_tasks (job_id, url, mode, step, status, created_at, deadline_at)
@@ -94,17 +140,18 @@ export class PortalTaskRepo {
   }
 
   /**
-   * The task the extension should work on now, or null.
+   * The task the extension should work on now, with a fresh lease id, or null.
    *
-   * - A task already in progress (handed out, not stale, still open) is returned again, so a
-   *   reloaded extension carries on with it. Only one task runs at a time.
+   * - A task that is in progress (started, still open, not stale) and leased is NEVER handed out
+   *   again: a second caller gets null, and only one task runs at a time. The lease ends when the
+   *   task is closed or expires. (After a restart no lease is held, so such a task is leased anew.)
    * - Otherwise the oldest queued task is started, but only when at least `pacingSeconds` have
-   *   passed since the last action on any other task (D2). Starting means: stamp `lastActionAt` and
-   *   give it the 3-minute step deadline.
+   *   passed since the last action on any other task (D2). Starting means: stamp `lastActionAt`, give
+   *   it the 3-minute step deadline and lease it.
    *
    * Stale tasks are never returned; call `expireStale` first to close them.
    */
-  nextOpen(now: Date, pacingSeconds: number): PortalTaskRow | null {
+  nextOpen(now: Date, pacingSeconds: number): LeasedPortalTask | null {
     const nowIso = iso(now);
     const live = this.db
       .prepare(
@@ -115,7 +162,7 @@ export class PortalTaskRepo {
       .all(nowIso)
       .map(toTask);
     const inProgress = live.find((t) => t.lastActionAt !== null);
-    if (inProgress) return inProgress;
+    if (inProgress) return this.leases.has(inProgress.id) ? null : this.lease(inProgress);
 
     const queued = live[0];
     if (queued === undefined) return null;
@@ -128,12 +175,25 @@ export class PortalTaskRepo {
     this.db
       .prepare("UPDATE portal_tasks SET last_action_at = ?, deadline_at = ? WHERE id = ? AND status = 'open'")
       .run(nowIso, plus(now, STEP_DEADLINE_MS), queued.id);
-    return this.get(queued.id);
+    const started = this.get(queued.id);
+    return started === null ? null : this.lease(started);
+  }
+
+  /** True only while `leaseId` is the lease that `nextOpen` issued for this open task. */
+  isLeaseHolder(id: number, leaseId: string): boolean {
+    const held = this.leases.get(id);
+    return held !== undefined && held === leaseId;
+  }
+
+  private lease(task: PortalTaskRow): LeasedPortalTask {
+    const leaseId = randomBytes(16).toString("hex");
+    this.leases.set(task.id, leaseId);
+    return { ...task, leaseId };
   }
 
   /**
    * The extension reported on an open task and the app chose its next step. Gives the task a fresh
-   * deadline for that step, except that more reports during `waiting_for_user` do not push the
+   * deadline for that step (so every successful report extends it), except that more reports during `waiting_for_user` do not push the
    * 30-minute limit back. Returns null (and changes nothing) for a task that is not open.
    */
   record(id: number, step: PortalStep, now: Date): PortalTaskRow | null {
@@ -151,6 +211,7 @@ export class PortalTaskRepo {
     const res = this.db
       .prepare("UPDATE portal_tasks SET status = ?, last_action_at = ? WHERE id = ? AND status = 'open'")
       .run(status, iso(now), id);
+    this.leases.delete(id);
     return Number(res.changes) > 0;
   }
 
@@ -165,6 +226,7 @@ export class PortalTaskRepo {
     const timeOut = this.db.prepare("UPDATE portal_tasks SET status = 'timeout' WHERE id = ? AND status = 'open'");
     for (const task of stale) {
       if (Number(timeOut.run(task.id).changes) === 0) continue;
+      this.leases.delete(task.id);
       const closed = this.get(task.id);
       if (closed) expired.push(closed);
     }

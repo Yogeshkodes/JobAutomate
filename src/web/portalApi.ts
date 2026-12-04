@@ -9,11 +9,14 @@ import {
   type PortalAction,
   type PortalObservation,
 } from "../portal/protocol.js";
-import { stepAfter, type PortalTaskRepo, type PortalTaskRow } from "../portal/tasks.js";
+import { isAllowedPortalUrl, stepAfter, type PortalTaskRepo, type PortalTaskRow } from "../portal/tasks.js";
 import { createExtensionGuards, type ExtensionGuards } from "./extensionGuards.js";
 
 export const PORTAL_NEXT_PATH = "/api/portal/next";
 export const PORTAL_REPORT_PATH = "/api/portal/report";
+
+/** Why a task was failed by this module itself (as opposed to by `decide`). */
+export type PortalRejectReason = "portal_url_rejected";
 
 /** A report is one page's observation: a few dozen questions at most. */
 export const MAX_REPORT_BODY_BYTES = 256 * 1024;
@@ -31,6 +34,11 @@ export type PortalApiDeps = {
    * fail their jobs with `portal_timeout`. Errors are logged by class and otherwise ignored.
    */
   onExpired?(tasks: PortalTaskRow[]): void | Promise<void>;
+  /**
+   * Told when a task was failed because it must not be handed to the extension (its URL is not on
+   * the allowlist), so the caller can fail its job. Errors are logged by class and otherwise ignored.
+   */
+  onRejected?(task: PortalTaskRow, reason: PortalRejectReason): void | Promise<void>;
 };
 
 const errorName = (err: unknown): string => (err instanceof Error ? err.name : typeof err);
@@ -38,9 +46,11 @@ const errorName = (err: unknown): string => (err instanceof Error ? err.name : t
 /**
  * Mounts the task protocol for the browser extension (D4):
  *
- * - `GET /api/portal/next` → `{ taskId, url, mode, step }`, or 204 when there is no task, pacing
- *   holds the next one back, or `portalApplyMode` is `off`.
- * - `POST /api/portal/report` `{ taskId, observation }` → `{ action }`.
+ * - `GET /api/portal/next` → `{ taskId, url, mode, step, leaseId }`, or 204 when there is no task,
+ *   pacing holds the next one back, another caller holds the lease on the running task, or
+ *   `portalApplyMode` is `off`. The URL is checked against the allowlist again before it is handed out.
+ * - `POST /api/portal/report` `{ taskId, leaseId, observation }` → `{ action }`. Refused with
+ *   `stop task_not_leased` unless the task is leased with that lease id.
  *
  * Same guards as `/api/intake` (extension Origin, bearer token, one shared rate limit), through the
  * `guards` object. The caller's CSRF guard must skip `PORTAL_REPORT_PATH`.
@@ -68,6 +78,20 @@ export function mountPortalApi(
     }
   }
 
+  /** Fails a task that must not reach the extension and tells the caller. Only the id and the reason are logged. */
+  function reject(task: PortalTaskRow, reason: PortalRejectReason, now: Date): void {
+    portal.tasks.close(task.id, "failed", now);
+    console.error(`Portal task ${task.id} refused: ${reason}.`);
+    try {
+      const pending = portal.onRejected?.(task, reason);
+      if (pending instanceof Promise) {
+        pending.catch((err: unknown) => console.error(`Portal rejection handler failed (${errorName(err)}).`));
+      }
+    } catch (err) {
+      console.error(`Portal rejection handler failed (${errorName(err)}).`);
+    }
+  }
+
   function reply(c: Context, action: PortalAction) {
     return c.json({ action });
   }
@@ -82,9 +106,15 @@ export function mountPortalApi(
     expireStale(now);
     const settings = deps.getSettings();
     if (settings.portalApplyMode === "off") return c.body(null, 204);
-    const task = portal.tasks.nextOpen(now, settings.portalPacingSeconds);
-    if (task === null) return c.body(null, 204);
-    const body: NextTask = { taskId: task.id, url: task.url, mode: task.mode, step: task.step };
+    const leased = portal.tasks.nextOpen(now, settings.portalPacingSeconds);
+    if (leased === null) return c.body(null, 204);
+    const { leaseId, ...task } = leased;
+    // Defence in depth: create() already refuses other URLs, but a row can come from older data.
+    if (!isAllowedPortalUrl(task.url)) {
+      reject(task, "portal_url_rejected", now);
+      return c.body(null, 204);
+    }
+    const body: NextTask = { taskId: task.id, url: task.url, mode: task.mode, step: task.step, leaseId };
     return c.json(body);
   });
 
@@ -103,12 +133,18 @@ export function mountPortalApi(
     }
     const parsed = ReportBodySchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "The request does not match the expected shape." }, 400);
-    const { taskId, observation } = parsed.data;
+    const { taskId, leaseId, observation } = parsed.data;
 
     const now = deps.now();
     expireStale(now);
     const task = portal.tasks.get(taskId);
     if (task === null || task.status !== "open") return reply(c, TASK_CLOSED_ACTION);
+
+    // Only the caller that was handed this task may drive it. A refusal changes nothing, so a stale
+    // or second caller cannot close the real holder's task or start one that was never handed out.
+    if (!portal.tasks.isLeaseHolder(task.id, leaseId)) {
+      return reply(c, { type: "stop", reason: "task_not_leased" });
+    }
 
     if (deps.getSettings().portalApplyMode === "off") {
       portal.tasks.close(task.id, "failed", now);

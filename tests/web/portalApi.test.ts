@@ -26,6 +26,8 @@ const URL2 = "https://www.naukri.com/job-listings-node-developer-acme-2";
 const NEXT = `http://${HOST}/api/portal/next`;
 const REPORT = `http://${HOST}/api/portal/report`;
 const LOGIN: PortalObservation = { kind: "login" };
+const FAKE_LEASE = "f".repeat(32);
+const OTHER_EXT_ORIGIN = `chrome-extension://${"b".repeat(32)}`;
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -72,6 +74,7 @@ function setup(opts: { now?: () => Date; settings?: Partial<Settings>; decide?: 
   const tasks = new PortalTaskRepo(db);
   const decided: { task: PortalTaskRow; observation: PortalObservation }[] = [];
   const expired: PortalTaskRow[][] = [];
+  const rejected: { task: PortalTaskRow; reason: string }[] = [];
   const decide: Decide =
     opts.decide ??
     (async (task, observation) => {
@@ -101,13 +104,18 @@ function setup(opts: { now?: () => Date; settings?: Partial<Settings>; decide?: 
   };
   const app = createApp({
     ...deps,
-    portal: { tasks, decide, onExpired: (rows) => void expired.push(rows) },
+    portal: {
+      tasks,
+      decide,
+      onExpired: (rows) => void expired.push(rows),
+      onRejected: (task, reason) => void rejected.push({ task, reason }),
+    },
   });
   const addTask = (url = URL1, mode: "assisted" | "auto" | "practice" = "assisted", at?: Date) => {
     const jobId = repo.insertJob({ sourceKind: "text", sourceText: "post", sourceUrl: null }).id;
     return tasks.create({ jobId, url, mode }, at ?? (opts.now ? opts.now() : new Date()));
   };
-  return { app, tasks, repo, paths, decided, expired, addTask };
+  return { app, tasks, repo, paths, db, decided, expired, rejected, addTask };
 }
 
 type App = ReturnType<typeof setup>["app"];
@@ -131,6 +139,14 @@ function report(app: App, body: unknown, headers: Record<string, string> = {}) {
   });
 }
 
+/** The extension asks for work and gets the task with its lease id: what every later report must carry. */
+async function lease(app: App, headers: Record<string, string> = {}): Promise<{ taskId: number; leaseId: string }> {
+  const res = await getNext(app, headers);
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { taskId: number; leaseId: string };
+  return { taskId: body.taskId, leaseId: body.leaseId };
+}
+
 const CLOSED = { action: { type: "stop", reason: "task_closed" } };
 
 describe("GET /api/portal/next", () => {
@@ -147,7 +163,53 @@ describe("GET /api/portal/next", () => {
     addTask(URL2, "auto");
     const res = await getNext(app);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ taskId: first.id, url: URL1, mode: "assisted", step: "start" });
+    expect(await res.json()).toEqual({
+      taskId: first.id,
+      url: URL1,
+      mode: "assisted",
+      step: "start",
+      leaseId: expect.stringMatching(/^[0-9a-f]{32}$/),
+    });
+  });
+
+  test("a leased task is never handed out again, not even to another extension with the same token", async () => {
+    const { app, addTask, tasks } = setup();
+    const first = addTask(URL1, "auto");
+    addTask(URL2, "auto");
+    const mine = await lease(app);
+    expect(mine.taskId).toBe(first.id);
+    expect((await getNext(app)).status).toBe(204);
+    expect((await getNext(app, { origin: OTHER_EXT_ORIGIN })).status).toBe(204);
+    expect(tasks.get(first.id)).toMatchObject({ status: "open", step: "start" });
+    expect(tasks.isLeaseHolder(first.id, mine.leaseId)).toBe(true);
+  });
+
+  test("the task stays leased after reports, until its deadline passes", async () => {
+    let now = new Date("2026-12-04T10:00:00Z").getTime();
+    const { app, addTask, tasks } = setup({ now: () => new Date(now) });
+    const task = addTask();
+    const mine = await lease(app);
+    now += 60_000;
+    await report(app, { ...mine, observation: LOGIN });
+    now += STEP_DEADLINE_MS - 1;
+    expect((await getNext(app)).status).toBe(204);
+    expect(tasks.get(task.id)?.status).toBe("open");
+    now += 2;
+    expect((await getNext(app)).status).toBe(204);
+    expect(tasks.get(task.id)?.status).toBe("timeout");
+  });
+
+  test("an expired task frees the slot: the next queued task is handed out with its own lease", async () => {
+    let now = new Date("2026-12-04T10:00:00Z").getTime();
+    const { app, addTask } = setup({ now: () => new Date(now), settings: { portalPacingSeconds: 45 } });
+    const first = addTask(URL1, "auto");
+    const second = addTask(URL2, "auto");
+    const a = await lease(app);
+    expect(a.taskId).toBe(first.id);
+    now += STEP_DEADLINE_MS + 1;
+    const b = await lease(app);
+    expect(b.taskId).toBe(second.id);
+    expect(b.leaseId).not.toBe(a.leaseId);
   });
 
   test("the response carries CORS for that extension only, no credentials header and no caching", async () => {
@@ -192,6 +254,28 @@ describe("GET /api/portal/next", () => {
     expect(((await res.json()) as { taskId: number }).taskId).toBe(second.id);
   });
 
+  test.each([
+    ["a LinkedIn URL", "https://www.linkedin.com/jobs/view/123"],
+    ["a plain http URL", "http://www.naukri.com/job-listings-1"],
+    ["naukri.com.evil.io", "https://naukri.com.evil.io/job-listings-1"],
+    ["the apex naukri.com", "https://naukri.com/job-listings-1"],
+  ])("a stored task with %s is never handed out: it is failed portal_url_rejected and next answers 204", async (_name, url) => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { app, addTask, tasks, db, rejected } = setup();
+    const task = addTask();
+    // A row that did not come through PortalTaskRepo.create (older data, a direct write).
+    db.prepare("UPDATE portal_tasks SET url = ? WHERE id = ?").run(url, task.id);
+    const res = await getNext(app);
+    expect(res.status).toBe(204);
+    expect(await res.text()).toBe("");
+    expect(tasks.get(task.id)?.status).toBe("failed");
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]?.reason).toBe("portal_url_rejected");
+    expect(rejected[0]?.task.id).toBe(task.id);
+    expect(JSON.stringify(errors.mock.calls)).not.toContain(url);
+    expect(tasks.isLeaseHolder(task.id, "")).toBe(false);
+  });
+
   test("a task past its deadline is timed out, reported to onExpired and never handed out", async () => {
     let now = new Date("2026-12-04T10:00:00Z").getTime();
     const { app, addTask, tasks, expired } = setup({ now: () => new Date(now) });
@@ -218,7 +302,7 @@ describe("portal endpoints: authentication and origin", () => {
     const next = await getNext(app, headers);
     expect(next.status).toBe(401);
     expect(await next.text()).not.toMatch(/token/i);
-    const rep = await report(app, { taskId: task.id, observation: LOGIN }, headers);
+    const rep = await report(app, { taskId: task.id, leaseId: FAKE_LEASE, observation: LOGIN }, headers);
     expect(rep.status).toBe(401);
     expect(tasks.get(task.id)?.lastActionAt).toBeNull();
   });
@@ -236,7 +320,11 @@ describe("portal endpoints: authentication and origin", () => {
     const next = await getNext(app, { origin: "https://evil.example" });
     expect(next.status).toBe(403);
     expect(next.headers.get("access-control-allow-origin")).toBeNull();
-    const rep = await report(app, { taskId: task.id, observation: LOGIN }, { origin: "https://evil.example" });
+    const rep = await report(
+      app,
+      { taskId: task.id, leaseId: FAKE_LEASE, observation: LOGIN },
+      { origin: "https://evil.example" },
+    );
     expect(rep.status).toBe(403);
     expect(tasks.get(task.id)?.lastActionAt).toBeNull();
   });
@@ -244,7 +332,7 @@ describe("portal endpoints: authentication and origin", () => {
   test("the app's own web origin is refused too", async () => {
     const { app } = setup();
     expect((await getNext(app, { origin: `http://${HOST}` })).status).toBe(403);
-    expect((await report(app, { taskId: 1, observation: LOGIN }, { origin: `http://${HOST}` })).status).toBe(403);
+    expect((await report(app, { taskId: 1, leaseId: FAKE_LEASE, observation: LOGIN }, { origin: `http://${HOST}` })).status).toBe(403);
   });
 
   test.each([
@@ -272,7 +360,7 @@ describe("portal endpoints: authentication and origin", () => {
     const { app } = setup();
     const res = await app.request(REPORT, {
       method: "POST",
-      body: JSON.stringify({ taskId: 1, observation: LOGIN }),
+      body: JSON.stringify({ taskId: 1, leaseId: FAKE_LEASE, observation: LOGIN }),
       headers: { host: HOST, origin: "https://evil.example", "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
     });
     expect(res.status).toBe(403);
@@ -333,8 +421,8 @@ describe("POST /api/portal/report", () => {
   test("passes the stored task and the observation to decide and returns its action", async () => {
     const { app, addTask, decided } = setup();
     const task = addTask(URL1, "auto");
-    await getNext(app);
-    const res = await report(app, { taskId: task.id, observation: OBSERVATION });
+    const mine = await lease(app);
+    const res = await report(app, { ...mine, observation: OBSERVATION });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ action: { type: "click_apply" } });
     expect(decided).toHaveLength(1);
@@ -347,8 +435,8 @@ describe("POST /api/portal/report", () => {
   test("an answer with fields is returned as given", async () => {
     const action: PortalAction = { type: "answer", fields: [{ id: "years", value: "6" }] };
     const { app, addTask } = setup({ decide: async () => action });
-    const task = addTask();
-    const res = await report(app, { taskId: task.id, observation: { kind: "questions", questions: [] } });
+    addTask();
+    const res = await report(app, { ...(await lease(app)), observation: { kind: "questions", questions: [] } });
     expect(await res.json()).toEqual({ action });
   });
 
@@ -356,9 +444,9 @@ describe("POST /api/portal/report", () => {
     let now = new Date("2026-12-04T10:00:00Z").getTime();
     const { app, addTask, tasks } = setup({ now: () => new Date(now) });
     const task = addTask();
-    await getNext(app);
+    const mine = await lease(app);
     now += 30_000;
-    await report(app, { taskId: task.id, observation: OBSERVATION });
+    await report(app, { ...mine, observation: OBSERVATION });
     expect(tasks.get(task.id)).toMatchObject({
       step: "apply",
       status: "open",
@@ -373,7 +461,7 @@ describe("POST /api/portal/report", () => {
   test.each(stepCases)("%j moves the task to step %s", async (action, step) => {
     const { app, addTask, tasks } = setup({ decide: async () => action });
     const task = addTask();
-    await report(app, { taskId: task.id, observation: LOGIN });
+    await report(app, { ...(await lease(app)), observation: LOGIN });
     expect(tasks.get(task.id)).toMatchObject({ step, status: "open" });
   });
 
@@ -384,7 +472,7 @@ describe("POST /api/portal/report", () => {
       decide: async () => ({ type: "answer", fields: [], awaitUser: true }),
     });
     const task = addTask();
-    await report(app, { taskId: task.id, observation: LOGIN });
+    await report(app, { ...(await lease(app)), observation: LOGIN });
     expect(tasks.get(task.id)).toMatchObject({
       step: "waiting_for_user",
       deadlineAt: new Date(now.getTime() + ASSISTED_WAIT_MS).toISOString(),
@@ -394,7 +482,7 @@ describe("POST /api/portal/report", () => {
   test("done closes the task as done", async () => {
     const { app, addTask, tasks } = setup({ decide: async () => ({ type: "done" }) });
     const task = addTask();
-    const res = await report(app, { taskId: task.id, observation: { kind: "confirmation" } });
+    const res = await report(app, { ...(await lease(app)), observation: { kind: "confirmation" } });
     expect(await res.json()).toEqual({ action: { type: "done" } });
     expect(tasks.get(task.id)?.status).toBe("done");
   });
@@ -402,14 +490,14 @@ describe("POST /api/portal/report", () => {
   test("stop closes the task as failed", async () => {
     const { app, addTask, tasks } = setup({ decide: async () => ({ type: "stop", reason: "needs_input" }) });
     const task = addTask();
-    const res = await report(app, { taskId: task.id, observation: LOGIN });
+    const res = await report(app, { ...(await lease(app)), observation: LOGIN });
     expect(await res.json()).toEqual({ action: { type: "stop", reason: "needs_input" } });
     expect(tasks.get(task.id)?.status).toBe("failed");
   });
 
   test("an unknown task answers stop task_closed and does not call decide", async () => {
     const { app, decided } = setup();
-    const res = await report(app, { taskId: 999, observation: LOGIN });
+    const res = await report(app, { taskId: 999, leaseId: FAKE_LEASE, observation: LOGIN });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(CLOSED);
     expect(decided).toEqual([]);
@@ -419,7 +507,7 @@ describe("POST /api/portal/report", () => {
     const { app, addTask, tasks, decided } = setup();
     const task = addTask();
     tasks.close(task.id, status, new Date());
-    const res = await report(app, { taskId: task.id, observation: LOGIN });
+    const res = await report(app, { taskId: task.id, leaseId: FAKE_LEASE, observation: LOGIN });
     expect(await res.json()).toEqual(CLOSED);
     expect(decided).toEqual([]);
     expect(tasks.get(task.id)?.status).toBe(status);
@@ -429,9 +517,9 @@ describe("POST /api/portal/report", () => {
     let now = new Date("2026-12-04T10:00:00Z").getTime();
     const { app, addTask, tasks, decided, expired } = setup({ now: () => new Date(now) });
     const task = addTask();
-    await getNext(app);
+    const mine = await lease(app);
     now += STEP_DEADLINE_MS + 1;
-    const res = await report(app, { taskId: task.id, observation: LOGIN });
+    const res = await report(app, { ...mine, observation: LOGIN });
     expect(await res.json()).toEqual(CLOSED);
     expect(tasks.get(task.id)?.status).toBe("timeout");
     expect(decided).toEqual([]);
@@ -445,20 +533,23 @@ describe("POST /api/portal/report", () => {
       decide: async () => ({ type: "answer", fields: [], awaitUser: true }),
     });
     const task = addTask();
-    await report(app, { taskId: task.id, observation: LOGIN });
+    const mine = await lease(app);
+    await report(app, { ...mine, observation: LOGIN });
     now += 10 * 60_000;
-    expect(await (await report(app, { taskId: task.id, observation: LOGIN })).json()).toEqual({
+    expect(await (await report(app, { ...mine, observation: LOGIN })).json()).toEqual({
       action: { type: "answer", fields: [], awaitUser: true },
     });
     now += 21 * 60_000;
-    expect(await (await report(app, { taskId: task.id, observation: LOGIN })).json()).toEqual(CLOSED);
+    expect(await (await report(app, { ...mine, observation: LOGIN })).json()).toEqual(CLOSED);
     expect(tasks.get(task.id)?.status).toBe("timeout");
   });
 
   test("when portalApplyMode is off the answer is stop portal_off, decide is not called and the task is closed", async () => {
-    const { app, addTask, tasks, decided } = setup({ settings: { portalApplyMode: "off" } });
+    const { app, addTask, tasks, decided, paths } = setup();
     const task = addTask();
-    const res = await report(app, { taskId: task.id, observation: LOGIN });
+    const mine = await lease(app);
+    saveSettings(paths, { ...DEFAULT_SETTINGS, portalApplyMode: "off" });
+    const res = await report(app, { ...mine, observation: LOGIN });
     expect(await res.json()).toEqual({ action: { type: "stop", reason: "portal_off" } });
     expect(decided).toEqual([]);
     expect(tasks.get(task.id)?.status).toBe("failed");
@@ -468,7 +559,7 @@ describe("POST /api/portal/report", () => {
     const bad = { type: "navigate", url: "https://evil.example" } as unknown as PortalAction;
     const { app, addTask, tasks } = setup({ decide: async () => bad });
     const task = addTask();
-    const res = await report(app, { taskId: task.id, observation: LOGIN });
+    const res = await report(app, { ...(await lease(app)), observation: LOGIN });
     expect(await res.json()).toEqual({ action: { type: "stop", reason: "invalid_action" } });
     expect(tasks.get(task.id)?.status).toBe("failed");
   });
@@ -481,7 +572,7 @@ describe("POST /api/portal/report", () => {
       },
     });
     const task = addTask();
-    const res = await report(app, { taskId: task.id, observation: LOGIN });
+    const res = await report(app, { ...(await lease(app)), observation: LOGIN });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ action: { type: "stop", reason: "decision_error" } });
     expect(tasks.get(task.id)?.status).toBe("failed");
@@ -494,13 +585,16 @@ describe("POST /api/portal/report", () => {
   test.each([
     ["not JSON", "{nope"],
     ["not an object", "[]"],
-    ["no task id", JSON.stringify({ observation: LOGIN })],
-    ["a string task id", JSON.stringify({ taskId: "1", observation: LOGIN })],
-    ["no observation", JSON.stringify({ taskId: 1 })],
-    ["an unknown observation kind", JSON.stringify({ taskId: 1, observation: { kind: "click_everything" } })],
-    ["an observation with an extra key", JSON.stringify({ taskId: 1, observation: { kind: "login", password: "x" } })],
+    ["no task id", JSON.stringify({ leaseId: FAKE_LEASE, observation: LOGIN })],
+    ["no lease id", JSON.stringify({ taskId: 1, observation: LOGIN })],
+    ["an empty lease id", JSON.stringify({ taskId: 1, leaseId: "", observation: LOGIN })],
+    ["a string task id", JSON.stringify({ taskId: "1", leaseId: FAKE_LEASE, observation: LOGIN })],
+    ["no observation", JSON.stringify({ taskId: 1, leaseId: FAKE_LEASE })],
+    ["an unknown observation kind", JSON.stringify({ taskId: 1, leaseId: FAKE_LEASE, observation: { kind: "click_everything" } })],
+    ["an observation with an extra key", JSON.stringify({ taskId: 1, leaseId: FAKE_LEASE, observation: { kind: "login", password: "x" } })],
     ["a question with an unsafe id", JSON.stringify({
       taskId: 1,
+      leaseId: FAKE_LEASE,
       observation: {
         kind: "questions",
         questions: [{ id: 'a"]', label: "x", kind: "text", required: false, options: [], optionTokens: [], name: null }],
@@ -515,15 +609,95 @@ describe("POST /api/portal/report", () => {
     expect(tasks.get(task.id)?.lastActionAt).toBeNull();
   });
 
+  describe("lease check", () => {
+    const NOT_LEASED = { action: { type: "stop", reason: "task_not_leased" } };
+
+    test("a task that was never handed out cannot be reported on: task_not_leased, decide not called, task untouched", async () => {
+      const { app, addTask, tasks, decided } = setup();
+      const task = addTask();
+      const res = await report(app, { taskId: task.id, leaseId: FAKE_LEASE, observation: LOGIN });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(NOT_LEASED);
+      expect(decided).toEqual([]);
+      expect(tasks.get(task.id)).toMatchObject({ status: "open", step: "start", lastActionAt: null });
+    });
+
+    test("a wrong lease id is refused and does not close or change the holder's task", async () => {
+      const { app, addTask, tasks, decided } = setup();
+      const task = addTask();
+      const mine = await lease(app);
+      const before = tasks.get(task.id);
+      const res = await report(app, { taskId: task.id, leaseId: "0".repeat(32), observation: LOGIN });
+      expect(await res.json()).toEqual(NOT_LEASED);
+      expect(decided).toEqual([]);
+      expect(tasks.get(task.id)).toEqual(before);
+      // The real holder carries on as if nothing happened.
+      const ok = await report(app, { ...mine, observation: LOGIN });
+      expect(await ok.json()).toEqual({ action: { type: "click_apply" } });
+    });
+
+    test("the lease of one task does not work for another: a queued task cannot start while another runs", async () => {
+      const { app, addTask, tasks, decided } = setup();
+      const running = addTask(URL1, "auto");
+      const queued = addTask(URL2, "auto");
+      const mine = await lease(app);
+      expect(mine.taskId).toBe(running.id);
+      const res = await report(app, { taskId: queued.id, leaseId: mine.leaseId, observation: LOGIN });
+      expect(await res.json()).toEqual(NOT_LEASED);
+      expect(decided).toEqual([]);
+      expect(tasks.get(queued.id)).toMatchObject({ status: "open", step: "start", lastActionAt: null });
+      expect(tasks.get(running.id)?.status).toBe("open");
+    });
+
+    test("a report on a closed task is task_closed, even with a wrong lease", async () => {
+      const { app, addTask, tasks } = setup();
+      const task = addTask();
+      const mine = await lease(app);
+      tasks.close(task.id, "done", new Date());
+      const res = await report(app, { ...mine, leaseId: FAKE_LEASE, observation: LOGIN });
+      expect(await res.json()).toEqual(CLOSED);
+    });
+
+    test("every successful report extends the step deadline", async () => {
+      let now = new Date("2026-12-04T10:00:00Z").getTime();
+      const { app, addTask, tasks } = setup({
+        now: () => new Date(now),
+        decide: async () => ({ type: "answer", fields: [{ id: "a", value: "b" }] }),
+      });
+      const task = addTask();
+      const mine = await lease(app);
+      now += 100_000;
+      await report(app, { ...mine, observation: LOGIN });
+      expect(tasks.get(task.id)?.deadlineAt).toBe(new Date(now + STEP_DEADLINE_MS).toISOString());
+      now += 150_000;
+      await report(app, { ...mine, observation: LOGIN });
+      expect(tasks.get(task.id)?.deadlineAt).toBe(new Date(now + STEP_DEADLINE_MS).toISOString());
+      // 250 s after the lease started, more than 3 minutes: still open because each report renewed it.
+      expect((await getNext(app)).status).toBe(204);
+      expect(tasks.get(task.id)?.status).toBe("open");
+    });
+
+    test("a refused report does not extend the deadline", async () => {
+      let now = new Date("2026-12-04T10:00:00Z").getTime();
+      const { app, addTask, tasks } = setup({ now: () => new Date(now) });
+      const task = addTask();
+      await lease(app);
+      const deadline = tasks.get(task.id)?.deadlineAt;
+      now += 60_000;
+      await report(app, { taskId: task.id, leaseId: FAKE_LEASE, observation: LOGIN });
+      expect(tasks.get(task.id)?.deadlineAt).toBe(deadline);
+    });
+  });
+
   test("a wrong content type answers 415", async () => {
     const { app } = setup();
-    const res = await report(app, JSON.stringify({ taskId: 1, observation: LOGIN }), { "content-type": "text/plain" });
+    const res = await report(app, JSON.stringify({ taskId: 1, leaseId: FAKE_LEASE, observation: LOGIN }), { "content-type": "text/plain" });
     expect(res.status).toBe(415);
   });
 
   test("a body over the cap answers 413", async () => {
     const { app } = setup();
-    const res = await report(app, { taskId: 1, observation: { kind: "unknown", note: "x" }, extra: "c".repeat(300_000) });
+    const res = await report(app, { taskId: 1, leaseId: FAKE_LEASE, observation: { kind: "unknown", note: "x" }, extra: "c".repeat(300_000) });
     expect(res.status).toBe(413);
   });
 });
@@ -545,7 +719,7 @@ describe("portal endpoints: rate limit shared with /api/intake", () => {
     expect(limitedNext.status).toBe(429);
     expect(limitedNext.headers.get("retry-after")).not.toBeNull();
     expect((await intakeJunk(app)).status).toBe(429);
-    expect((await report(app, { taskId: 1, observation: LOGIN })).status).toBe(429);
+    expect((await report(app, { taskId: 1, leaseId: FAKE_LEASE, observation: LOGIN })).status).toBe(429);
     now += 61_000;
     expect((await getNext(app)).status).toBe(204);
   });

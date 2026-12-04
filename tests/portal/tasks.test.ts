@@ -4,8 +4,10 @@ import { JobRepo } from "../../src/db/jobs.js";
 import {
   ASSISTED_WAIT_MS,
   PortalTaskRepo,
+  PortalUrlRejectedError,
   QUEUE_TTL_MS,
   STEP_DEADLINE_MS,
+  isAllowedPortalUrl,
 } from "../../src/portal/tasks.js";
 
 const T0 = new Date("2026-12-04T10:00:00.000Z");
@@ -18,7 +20,7 @@ function setup() {
   const jobs = new JobRepo(db);
   const tasks = new PortalTaskRepo(db);
   const job = () => jobs.insertJob({ sourceKind: "text", sourceText: "post", sourceUrl: null }).id;
-  return { tasks, job };
+  return { tasks, job, db };
 }
 
 describe("PortalTaskRepo.create and get", () => {
@@ -59,6 +61,62 @@ describe("PortalTaskRepo.create and get", () => {
   });
 });
 
+const REJECTED_URLS: [string, string][] = [
+  ["a LinkedIn job", "https://www.linkedin.com/jobs/view/123"],
+  ["a LinkedIn host with a trailing dot", "https://www.linkedin.com./jobs/view/123"],
+  ["the lnkd.in shortener", "https://lnkd.in/abc"],
+  ["plain http", "http://www.naukri.com/job-listings-react-developer-acme-1"],
+  ["naukri.com.evil.io", "https://naukri.com.evil.io/job-listings-1"],
+  ["www.naukri.com.evil.io", "https://www.naukri.com.evil.io/job-listings-1"],
+  ["the apex naukri.com", "https://naukri.com/job-listings-1"],
+  ["another naukri subdomain", "https://m.naukri.com/job-listings-1"],
+  ["a subdomain of www.naukri.com", "https://evil.www.naukri.com/job-listings-1"],
+  ["userinfo that spoofs the host", "https://www.naukri.com@evil.example/job-listings-1"],
+  ["credentials on the real host", "https://user:pw@www.naukri.com/job-listings-1"],
+  ["a non-default port", "https://www.naukri.com:8443/job-listings-1"],
+  ["a javascript: URL", "javascript:alert(1)"],
+  ["a file: URL", "file:///C:/secret.txt"],
+  ["text that is not a URL", "not a url"],
+  ["an empty string", ""],
+];
+
+describe("isAllowedPortalUrl", () => {
+  test.each([
+    URL1,
+    "https://www.naukri.com/job-listings-x?src=jobsearchDesk&sid=1#top",
+    "HTTPS://WWW.NAUKRI.COM/job-listings-1",
+  ])("allows %s", (url) => {
+    expect(isAllowedPortalUrl(url)).toBe(true);
+  });
+
+  test.each(REJECTED_URLS)("refuses %s", (_name, url) => {
+    expect(isAllowedPortalUrl(url)).toBe(false);
+  });
+});
+
+describe("PortalTaskRepo.create refuses URLs outside the allowlist (server-side)", () => {
+  test.each(REJECTED_URLS)("%s throws PortalUrlRejectedError and stores nothing", (_name, url) => {
+    const { tasks, job } = setup();
+    const jobId = job();
+    expect(() => tasks.create({ jobId, url, mode: "auto" }, T0)).toThrow(PortalUrlRejectedError);
+    expect(tasks.forJob(jobId)).toEqual([]);
+  });
+
+  test("the error is typed and does not echo the URL", () => {
+    const { tasks, job } = setup();
+    const url = "https://www.linkedin.com/jobs/view/987654";
+    let caught: unknown;
+    try {
+      tasks.create({ jobId: job(), url, mode: "auto" }, T0);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PortalUrlRejectedError);
+    expect((caught as Error).name).toBe("PortalUrlRejectedError");
+    expect((caught as Error).message).not.toContain("987654");
+  });
+});
+
 describe("PortalTaskRepo.nextOpen", () => {
   test("returns null when there is no task", () => {
     expect(setup().tasks.nextOpen(T0, 90)).toBeNull();
@@ -74,12 +132,51 @@ describe("PortalTaskRepo.nextOpen", () => {
     expect(next?.deadlineAt).toBe(at(5000 + STEP_DEADLINE_MS).toISOString());
   });
 
-  test("asking again returns the task that is in progress, not the next one", () => {
+  test("hands the task out with a random lease id, and the same task is never handed out twice", () => {
     const { tasks, job } = setup();
     const first = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
     tasks.create({ jobId: job(), url: URL2, mode: "auto" }, T0);
-    tasks.nextOpen(at(1000), 90);
-    expect(tasks.nextOpen(at(2000), 90)?.id).toBe(first.id);
+    const lease = tasks.nextOpen(at(1000), 90);
+    expect(lease?.id).toBe(first.id);
+    expect(lease?.leaseId).toMatch(/^[0-9a-f]{32}$/);
+    // Two "different" extensions asking back to back: only the first gets anything. The second task
+    // waits too, because only one task runs at a time.
+    expect(tasks.nextOpen(at(1001), 90)).toBeNull();
+    expect(tasks.nextOpen(at(2000), 90)).toBeNull();
+    expect(tasks.nextOpen(at(2000 + STEP_DEADLINE_MS - 2000 - 1), 90)).toBeNull();
+  });
+
+  test("each hand-out gets its own lease id", () => {
+    const { tasks, job } = setup();
+    tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    tasks.create({ jobId: job(), url: URL2, mode: "auto" }, T0);
+    const a = tasks.nextOpen(at(0), 45);
+    tasks.close(a?.id ?? 0, "done", at(1000));
+    const b = tasks.nextOpen(at(1000 + 45_000), 45);
+    expect(b?.id).not.toBe(a?.id);
+    expect(b?.leaseId).not.toBe(a?.leaseId);
+  });
+
+  test("once the leased task passes its step deadline it is expired and the next task can start", () => {
+    const { tasks, job } = setup();
+    const first = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    const second = tasks.create({ jobId: job(), url: URL2, mode: "auto" }, T0);
+    tasks.nextOpen(at(0), 90);
+    tasks.expireStale(at(STEP_DEADLINE_MS));
+    expect(tasks.get(first.id)?.status).toBe("timeout");
+    expect(tasks.nextOpen(at(STEP_DEADLINE_MS), 90)?.id).toBe(second.id);
+  });
+
+  test("after a restart (leases are in memory) a task in progress is handed out once more, with a new lease", () => {
+    const { tasks, job, db } = setup();
+    const task = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    const oldLease = tasks.nextOpen(at(1000), 90);
+    const restarted = new PortalTaskRepo(db);
+    expect(restarted.isLeaseHolder(task.id, oldLease?.leaseId ?? "")).toBe(false);
+    const again = restarted.nextOpen(at(2000), 90);
+    expect(again?.id).toBe(task.id);
+    expect(again?.leaseId).not.toBe(oldLease?.leaseId);
+    expect(restarted.nextOpen(at(2001), 90)).toBeNull();
   });
 
   test("keeps the minimum gap after the previous task, measured from its last action", () => {
@@ -121,6 +218,40 @@ describe("PortalTaskRepo.nextOpen", () => {
   });
 });
 
+describe("PortalTaskRepo.isLeaseHolder", () => {
+  test("true only for the lease id that nextOpen returned", () => {
+    const { tasks, job } = setup();
+    const task = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    expect(tasks.isLeaseHolder(task.id, "anything")).toBe(false);
+    const lease = tasks.nextOpen(at(1000), 90);
+    expect(tasks.isLeaseHolder(task.id, lease?.leaseId ?? "")).toBe(true);
+    expect(tasks.isLeaseHolder(task.id, "0".repeat(32))).toBe(false);
+    expect(tasks.isLeaseHolder(task.id, "")).toBe(false);
+    expect(tasks.isLeaseHolder(task.id + 1, lease?.leaseId ?? "")).toBe(false);
+  });
+
+  test("a lease does not survive the task closing or expiring", () => {
+    const { tasks, job } = setup();
+    const a = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    const leaseA = tasks.nextOpen(at(0), 45);
+    tasks.close(a.id, "done", at(1000));
+    expect(tasks.isLeaseHolder(a.id, leaseA?.leaseId ?? "")).toBe(false);
+
+    const b = tasks.create({ jobId: job(), url: URL2, mode: "auto" }, at(2000));
+    const leaseB = tasks.nextOpen(at(100_000), 45);
+    tasks.expireStale(at(100_000 + STEP_DEADLINE_MS));
+    expect(tasks.isLeaseHolder(b.id, leaseB?.leaseId ?? "")).toBe(false);
+  });
+
+  test("recording a step keeps the lease", () => {
+    const { tasks, job } = setup();
+    const task = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    const lease = tasks.nextOpen(at(0), 45);
+    tasks.record(task.id, "apply", at(5000));
+    expect(tasks.isLeaseHolder(task.id, lease?.leaseId ?? "")).toBe(true);
+  });
+});
+
 describe("PortalTaskRepo.record", () => {
   test("sets the step and gives a fresh 3-minute deadline", () => {
     const { tasks, job } = setup();
@@ -152,12 +283,27 @@ describe("PortalTaskRepo.record", () => {
     expect(again?.lastActionAt).toBe(at(600_000).toISOString());
   });
 
+  test("every record moves the 3-minute deadline forward again", () => {
+    const { tasks, job } = setup();
+    const task = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
+    tasks.nextOpen(at(0), 90);
+    tasks.record(task.id, "apply", at(100_000));
+    expect(tasks.get(task.id)?.deadlineAt).toBe(at(100_000 + STEP_DEADLINE_MS).toISOString());
+    tasks.record(task.id, "questions", at(250_000));
+    expect(tasks.get(task.id)?.deadlineAt).toBe(at(250_000 + STEP_DEADLINE_MS).toISOString());
+    expect(tasks.expireStale(at(100_000 + STEP_DEADLINE_MS + 1))).toEqual([]);
+  });
+
   test("does not change a closed task", () => {
     const { tasks, job } = setup();
     const task = tasks.create({ jobId: job(), url: URL1, mode: "auto" }, T0);
     tasks.close(task.id, "done", at(1000));
     expect(tasks.record(task.id, "submit", at(2000))).toBeNull();
     expect(tasks.get(task.id)?.step).toBe("start");
+  });
+
+  test("an unknown id changes nothing", () => {
+    expect(setup().tasks.record(404, "submit", T0)).toBeNull();
   });
 });
 

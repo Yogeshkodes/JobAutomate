@@ -1,8 +1,9 @@
 /**
  * The wire format between the browser extension's portal adapter and the app.
  *
- * Flow (D4): the extension asks `GET /api/portal/next` for a task, opens the URL, and reports what
- * it sees as an OBSERVATION with `POST /api/portal/report`. The app (the only decision maker)
+ * Flow (D4): the extension asks `GET /api/portal/next` for a task (and gets a lease id with it),
+ * opens the URL, and reports what it sees as an OBSERVATION with `POST /api/portal/report`, sending
+ * the lease id each time. The app (the only decision maker)
  * answers with one ACTION. The extension executes that single action, then reports again.
  *
  * Both sides are validated with these schemas. They are strict: an unknown key is an error, so a
@@ -122,9 +123,16 @@ export const PortalObservationSchema = z.discriminatedUnion("kind", [
 ]);
 export type PortalObservation = z.infer<typeof PortalObservationSchema>;
 
+/**
+ * Proof that this extension was handed the task: `GET /api/portal/next` returns it, every report
+ * must send it back. The app compares it exactly, so the format here is only a sanity bound.
+ */
+const LeaseId = z.string().min(1).max(100);
+
 /** The body of `POST /api/portal/report`. */
 export const ReportBodySchema = z.strictObject({
   taskId: z.number().int().positive(),
+  leaseId: LeaseId,
   observation: PortalObservationSchema,
 });
 
@@ -171,6 +179,8 @@ export const NextTaskSchema = z.strictObject({
   url: HttpUrl,
   mode: z.enum(PORTAL_TASK_MODES),
   step: z.enum(PORTAL_STEPS),
+  /** Send this back with every report on the task; reports without the matching lease are refused. */
+  leaseId: LeaseId,
 });
 export type NextTask = z.infer<typeof NextTaskSchema>;
 

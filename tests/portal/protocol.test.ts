@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest";
-import { PortalActionSchema, PortalObservationSchema, ReportBodySchema } from "../../src/portal/protocol.js";
+import {
+  NextTaskSchema,
+  PortalActionSchema,
+  PortalObservationSchema,
+  ReportBodySchema,
+} from "../../src/portal/protocol.js";
 
 const FIELD = {
   id: "years_of_experience",
@@ -93,18 +98,40 @@ describe("PortalActionSchema", () => {
   });
 });
 
+const LEASE = "0123456789abcdef0123456789abcdef";
+
 describe("ReportBodySchema", () => {
-  test("accepts a task id with an observation", () => {
-    expect(ReportBodySchema.safeParse({ taskId: 4, observation: { kind: "login" } }).success).toBe(true);
+  test("accepts a task id, a lease id and an observation", () => {
+    expect(
+      ReportBodySchema.safeParse({ taskId: 4, leaseId: LEASE, observation: { kind: "login" } }).success,
+    ).toBe(true);
   });
 
   test.each([
-    ["a string task id", { taskId: "4", observation: { kind: "login" } }],
-    ["a negative task id", { taskId: -1, observation: { kind: "login" } }],
-    ["a fractional task id", { taskId: 1.5, observation: { kind: "login" } }],
-    ["no observation", { taskId: 4 }],
-    ["a bad observation", { taskId: 4, observation: { kind: "x" } }],
+    ["no lease id", { taskId: 4, observation: { kind: "login" } }],
+    ["an empty lease id", { taskId: 4, leaseId: "", observation: { kind: "login" } }],
+    ["a lease id that is not a string", { taskId: 4, leaseId: 7, observation: { kind: "login" } }],
+    ["a lease id over 100 characters", { taskId: 4, leaseId: "a".repeat(101), observation: { kind: "login" } }],
+    ["a string task id", { taskId: "4", leaseId: LEASE, observation: { kind: "login" } }],
+    ["a negative task id", { taskId: -1, leaseId: LEASE, observation: { kind: "login" } }],
+    ["a fractional task id", { taskId: 1.5, leaseId: LEASE, observation: { kind: "login" } }],
+    ["no observation", { taskId: 4, leaseId: LEASE }],
+    ["a bad observation", { taskId: 4, leaseId: LEASE, observation: { kind: "x" } }],
+    ["an extra key", { taskId: 4, leaseId: LEASE, observation: { kind: "login" }, force: true }],
   ])("rejects %s", (_name, value) => {
     expect(ReportBodySchema.safeParse(value).success).toBe(false);
+  });
+});
+
+describe("NextTaskSchema", () => {
+  const next = { taskId: 4, url: "https://www.naukri.com/job-listings-1", mode: "auto", step: "start", leaseId: LEASE };
+
+  test("carries the lease id", () => {
+    expect(NextTaskSchema.safeParse(next).success).toBe(true);
+  });
+
+  test("rejects a response without a lease id", () => {
+    const { leaseId: _leaseId, ...without } = next;
+    expect(NextTaskSchema.safeParse(without).success).toBe(false);
   });
 });
