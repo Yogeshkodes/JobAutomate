@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { BrowserContext } from "playwright";
+import type { DatabaseSync } from "node:sqlite";
 import { MailReadError, createImapMailSource, type MailSource } from "./accounts/verification.js";
 import { createClaudeAi } from "./ai/claude.js";
 import { SetupRequiredError, type Ai } from "./ai/types.js";
@@ -15,6 +16,13 @@ import { recoverInterruptedSubmits, type PipelineDeps } from "./pipeline/process
 import { decidePortalAction, type PortalDecideDeps } from "./portal/decide.js";
 import type { PortalTaskRepo } from "./portal/tasks.js";
 import type { Profile } from "./profile/schema.js";
+import { buildConnectors } from "./search/connectors/index.js";
+import { createSearchHttp, type FetchLike } from "./search/http.js";
+import { readJobPage } from "./search/readPage.js";
+import { SearchRepo } from "./search/repo.js";
+import { runSearch, type SearchDeps } from "./search/runner.js";
+import { createSearchScheduler, type SearchScheduler } from "./search/scheduler.js";
+import { createClaudeJobSearch, type JobSearchAi } from "./search/webSearch.js";
 import { createBot, type Bot, type BotDeps } from "./telegram/bot.js";
 import { createTelegramClient, type TelegramClient } from "./telegram/client.js";
 import { createNotifier, type NotifierDeps, type TelegramNotifier } from "./telegram/notifier.js";
@@ -29,7 +37,13 @@ export type ServiceFactories = {
   makeAi(secrets: Secrets, getSettings: () => Settings): Ai;
   makeSender(secrets: Secrets, fromName: string): EmailSender;
   makeMail(secrets: Secrets): MailSource;
+  /** Optional: the default is the live Claude web search. Tests pass a fake. */
+  makeSearchAi?(secrets: Secrets, getSettings: () => Settings): JobSearchAi;
 };
+
+function makeLiveSearchAi(secrets: Secrets, getSettings: () => Settings): JobSearchAi {
+  return createClaudeJobSearch(new Anthropic({ apiKey: secrets.anthropicApiKey }), getSettings);
+}
 
 export const liveFactories: ServiceFactories = {
   makeAi(secrets, getSettings) {
@@ -45,6 +59,7 @@ export const liveFactories: ServiceFactories = {
   },
   makeSender: (secrets, fromName) => createGmailSender(secrets, fromName),
   makeMail: (secrets) => createImapMailSource(secrets),
+  makeSearchAi: makeLiveSearchAi,
 };
 
 export type Services = {
@@ -53,6 +68,8 @@ export type Services = {
   sender: EmailSender;
   /** The inbox reader for verification mails; refuses until secrets exist. */
   mail: MailSource;
+  /** The Claude web search for auto search; refuses (SetupRequiredError) until secrets exist. */
+  searchAi: JobSearchAi;
   onSecretsChanged(secrets: Secrets): void;
 };
 
@@ -77,10 +94,13 @@ export function createServices(
     },
   };
 
+  let searchAi: JobSearchAi = { findJobs: stub };
+
   const rebuild = (secrets: Secrets): void => {
     ai = factories.makeAi(secrets, getSettings);
     sender = factories.makeSender(secrets, getProfile().fullName);
     mail = factories.makeMail(secrets);
+    searchAi = (factories.makeSearchAi ?? makeLiveSearchAi)(secrets, getSettings);
   };
   if (initial) rebuild(initial);
 
@@ -92,6 +112,7 @@ export function createServices(
     },
     sender: { send: (outgoing) => sender.send(outgoing) },
     mail: { fetchSince: (since, query) => mail.fetchSince(since, query) },
+    searchAi: { findJobs: (plan, terms) => searchAi.findJobs(plan, terms) },
     onSecretsChanged: rebuild,
   };
 }
@@ -174,6 +195,59 @@ type FetchImpl = (
 export function createFetchFn(fetchImpl: FetchImpl = fetch): FetchFn {
   return (url, init) =>
     fetchImpl(url, { redirect: "manual", ...(init?.signal ? { signal: init.signal } : {}) });
+}
+
+export type SearchRuntimeDeps = {
+  /** The pipeline the found jobs go through. `searchHits` is set here, so the caller need not. */
+  pipeline: PipelineDeps;
+  db: DatabaseSync;
+  searchAi: JobSearchAi;
+  /** The network. Defaults to the global `fetch`; tests pass a fake. */
+  fetchImpl?: FetchLike;
+  now?: () => Date;
+  /** The wait between two requests to one site. Defaults to a real timer; tests make it instant. */
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+};
+
+export type SearchRuntime = {
+  scheduler: SearchScheduler;
+  /** Pass this as `PipelineDeps.searchHits` everywhere else the pipeline runs. */
+  repo: SearchRepo;
+};
+
+/**
+ * Everything auto search needs in the running app: its tables, the polite HTTP client, the sources
+ * (rebuilt from the live settings on every run, so the setup page applies without a restart), the
+ * page reader and the timer. Nothing starts until `scheduler.start()`, and with search off in the
+ * settings a run returns before any request.
+ *
+ * The HTTP client always refuses private and loopback addresses; the test-only switches that lift
+ * that are never set here.
+ */
+export function createSearchRuntime(deps: SearchRuntimeDeps): SearchRuntime {
+  const repo = new SearchRepo(deps.db);
+  const now = deps.now ?? (() => new Date());
+  // The pipeline step that reads `hitForJob` (the listing_only rule) fails open without this.
+  const pipeline: PipelineDeps = { ...deps.pipeline, searchHits: repo };
+  const http = createSearchHttp({
+    fetchImpl: deps.fetchImpl ?? ((url, init) => fetch(url, init)),
+    repo,
+    now,
+    sleep: deps.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
+  });
+  const searchDeps: SearchDeps = {
+    pipeline,
+    search: repo,
+    http,
+    webSearch: deps.searchAi,
+    connectors: (search) => buildConnectors(search),
+    readPage: (url) => readJobPage(url, { http, openPage: pipeline.openPage }),
+    now,
+    random: deps.random ?? Math.random,
+  };
+  const scheduler = createSearchScheduler({ run: (opts) => runSearch(searchDeps, opts), now });
+  return { scheduler, repo };
 }
 
 export const TELEGRAM_SWEEP_INTERVAL_MS = 15 * 60 * 1000;

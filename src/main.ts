@@ -14,6 +14,7 @@ import {
   createAppBrowser,
   createFetchFn,
   createPortalApiDeps,
+  createSearchRuntime,
   createServices,
   createTelegramRuntime,
   parsePort,
@@ -26,6 +27,8 @@ const HOST = "127.0.0.1";
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 // How long shutdown waits for a running job (a form mid-submit) before it stops anyway.
 const DRAIN_TIMEOUT_MS = 30_000;
+// How long shutdown waits for a search run in flight before it moves on to draining the pipeline.
+const SEARCH_STOP_GRACE_MS = 10_000;
 // How long shutdown waits for the Telegram loop and a message in flight to end after the pipeline drained.
 const TELEGRAM_STOP_GRACE_MS = 5_000;
 const EXIT_DEADLINE_MS = DRAIN_TIMEOUT_MS + 10_000;
@@ -46,7 +49,7 @@ const browser = createAppBrowser(paths, getSettings);
 const repo = new JobRepo(db);
 const portalTasks = new PortalTaskRepo(db);
 
-const pipelineDeps: PortalPipelineDeps = {
+const basePipelineDeps: PortalPipelineDeps = {
   repo,
   ai: services.ai,
   sender: services.sender,
@@ -62,6 +65,14 @@ const pipelineDeps: PortalPipelineDeps = {
   onStateChange: (job) => telegram.onStateChange(job),
   portalTasks,
 };
+
+// Auto search: its tables, polite HTTP client, sources and timer. Nothing runs until the scheduler is
+// started below, and with search off in the settings a run makes no request at all.
+const searchRuntime = createSearchRuntime({ pipeline: basePipelineDeps, db, searchAi: services.searchAi });
+
+// Every other place the pipeline runs (web page, Telegram, portal) shares one repo for found jobs, so
+// the "listing only" apply rule of Himalayas and Jobicy jobs holds there too.
+const pipelineDeps: PortalPipelineDeps = { ...basePipelineDeps, searchHits: searchRuntime.repo };
 
 // A form or portal row left "submitting" means the last run stopped mid-submit: it may have gone through.
 // A portal task that was already handed to the browser extension is failed too, and never re-run on its own.
@@ -124,6 +135,8 @@ const server = serve({ fetch: app.fetch, hostname: HOST, port }, () => {
   // Started only once the port is ours: two copies polling one bot token would fight over its updates.
   telegram.start();
   void telegram.sweepNow();
+  // Last: the pipeline and the bot are ready, so a found job can be admitted and reported at once.
+  searchRuntime.scheduler.start();
 });
 
 server.on("error", (err: NodeJS.ErrnoException) => {
@@ -153,9 +166,16 @@ async function shutdown(): Promise<void> {
   setTimeout(() => process.exit(1), EXIT_DEADLINE_MS).unref();
   // No new connections; open keep-alive ones may still post, and the pipeline refuses that work.
   server.close();
+  // Search stops first: its timer is cancelled at once, so no new run (and no new job) can start.
+  const searchStopped = searchRuntime.scheduler.stop();
   // The bot stops taking messages first, so no new job starts while the running one finishes.
   const telegramStopped = telegram.stop();
   console.log("Shutting down: waiting for the running job to finish...");
+  // A search run in flight ends before the pipeline drains; if it is slow, the pipeline refuses its next admission.
+  const searchGrace = new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), SEARCH_STOP_GRACE_MS).unref());
+  if ((await Promise.race([searchStopped.then(() => "done" as const), searchGrace])) === "slow") {
+    console.error("A search run was still going after 10 seconds. Moving on; the pipeline will refuse any job it still finds.");
+  }
   if (!(await drainPipeline(DRAIN_TIMEOUT_MS))) {
     console.error("A job was still running after 30 seconds. Stopping anyway; the next start checks it.");
   }
