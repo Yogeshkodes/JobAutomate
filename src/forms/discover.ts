@@ -110,12 +110,11 @@ type LinkedInGuard = {
  * Stops every request to a LinkedIn address until `remove()` is called, so the persistent browser
  * profile is never used there. That covers each redirect hop, not only the first request: the
  * page's own navigations, iframes and subresources are checked hop by hop through the browser's
- * request interception, and its popups are fetched by the guard one hop at a time (see
+ * request interception, and its popups never reach the network and are closed (see
  * `installHopGuard`). The guard's routes run ahead of any route added before it.
  */
 async function installLinkedInGuard(page: Page): Promise<LinkedInGuard> {
   const guard = await installHopGuard<"linkedin">(page, {
-    timeoutMs: NAVIGATION_TIMEOUT_MS,
     decide: (url) => (isLinkedIn(url) ? "linkedin" : null),
   });
   return {

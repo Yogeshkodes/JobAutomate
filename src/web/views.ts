@@ -293,7 +293,7 @@ export type FoundVia = { label: string; url: string | null };
 
 /** "Found by search · via <board>", the board name linking to its listing page in a new tab. */
 export function foundViaLine(via: FoundVia): string {
-  const name = via.url !== null && /^https?:///i.test(via.url)
+  const name = via.url !== null && /^https?:\/\//i.test(via.url)
     ? `<a href="${e(via.url)}" rel="noopener noreferrer" target="_blank">${e(via.label)}</a>`
     : e(via.label);
   return `Found by search · via ${name}`;

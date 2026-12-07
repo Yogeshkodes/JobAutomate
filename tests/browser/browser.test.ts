@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { chromium } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { launchTestBrowser } from "../../src/browser/browser.js";
+import { appBrowserOptions, launchTestBrowser } from "../../src/browser/browser.js";
+import { DEFAULT_SETTINGS } from "../../src/config/settings.js";
 import { startFixtureServer } from "../helpers/fixtureServer.js";
 
 describe("browser launcher and fixture server", () => {
@@ -91,5 +93,43 @@ describe("app browser options", () => {
       handleSIGTERM: false,
       handleSIGHUP: false,
     });
+  });
+});
+
+describe("app browser: LinkedIn names never resolve", () => {
+  const LINKEDIN_NAMES = ["linkedin.com", "*.linkedin.com", "lnkd.in", "*.lnkd.in"];
+
+  it("blocks LinkedIn's names in Chromium's own resolver", () => {
+    const rules = appBrowserOptions(DEFAULT_SETTINGS).args.find((arg) => arg.startsWith("--host-resolver-rules="));
+    expect(rules).toBeDefined();
+    for (const name of LINKEDIN_NAMES) {
+      expect(rules).toContain(`MAP ${name} ~NOTFOUND`);
+      expect(rules).toContain(`MAP ${name}. ~NOTFOUND`);
+    }
+  });
+
+  it("fails every LinkedIn address in the browser, and the fixture server still loads", { timeout: 30_000 }, async () => {
+    const server = await startFixtureServer();
+    const rules = appBrowserOptions(DEFAULT_SETTINGS).args.find((arg) => arg.startsWith("--host-resolver-rules="));
+    // Rules after the app's own are a local stand-in: were the app's rules missing or not matching,
+    // these names would land on the fixture server instead of the internet, and show up there.
+    const fallback = LINKEDIN_NAMES.flatMap((name) => [`MAP ${name} 127.0.0.1`, `MAP ${name}. 127.0.0.1`]).join(", ");
+    const browser = await chromium.launch({ headless: true, args: [`${rules}, ${fallback}`] });
+    try {
+      const page = await browser.newPage();
+      const port = new URL(server.url("/")).port;
+      for (const host of ["www.linkedin.com", "linkedin.com", "www.linkedin.com.", "linkedin.com.", "in.linkedin.com", "lnkd.in", "lnkd.in.", "x.lnkd.in"]) {
+        const error = await page.goto(`http://${host}:${port}/simple-form.html`).then(() => null, (err: unknown) => err);
+        expect(String(error), host).toContain("ERR_NAME_NOT_RESOLVED");
+      }
+      expect(server.requests).toEqual([]);
+      // A fresh page: the last one may still be settling on its error page.
+      const fixture = await browser.newPage();
+      await fixture.goto(server.url("/simple-form.html"));
+      expect(await fixture.title()).toBe("Simple application form");
+    } finally {
+      await browser.close();
+      await server.close();
+    }
   });
 });

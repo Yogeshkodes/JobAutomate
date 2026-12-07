@@ -2,9 +2,9 @@ import type { Page } from "playwright";
 import { installHopGuard } from "../browser/hopGuard.js";
 import { MAX_TEXT_CHARS, htmlToText } from "../intake/fetchPage.js";
 import { isLinkedIn } from "../intake/intake.js";
-import { exclusive, type PipelineDeps } from "../pipeline/processJob.js";
+import { PipelineClosedError, exclusive, type PipelineDeps } from "../pipeline/processJob.js";
 import { isPrivateHost } from "./hostGuard.js";
-import type { SearchHttp } from "./http.js";
+import type { HttpOutcome, SearchHttp } from "./http.js";
 
 /** D10: a description under this many characters is "thin" and the page behind it is read. */
 export const MIN_DESCRIPTION_CHARS = 400;
@@ -27,9 +27,14 @@ export type ReadPageDeps = {
   testOnlyAllowedPrivateHosts?: readonly string[];
 };
 
+/**
+ * `transient`: the page could not be read this time (a timeout, a network error, a 5xx or a rate
+ * limit, an unreadable robots.txt, a browser that would not start or a page that did not load), so
+ * a later try may work. `error`: it will not work later either (a bad URL, a 4xx, a page too big).
+ */
 export type ReadPageResult =
   | { ok: true; text: string }
-  | { ok: false; reason: "linkedin" | "blocked" | "unreadable" | "error" };
+  | { ok: false; reason: "linkedin" | "blocked" | "unreadable" | "transient" | "error" };
 
 function parseHttpUrl(raw: string): URL | null {
   try {
@@ -66,10 +71,8 @@ async function render(
   timeoutMs: number,
 ): Promise<ReadPageResult> {
   page.setDefaultTimeout(timeoutMs);
-  const closePopup = (popup: Page): void => void popup.close().catch(() => undefined);
-  page.on("popup", closePopup);
+  // The guard also keeps every popup off the network and closes it.
   const guard = await installHopGuard<Refusal>(page, {
-    timeoutMs,
     decide: (target, kind) =>
       refusalFor(target, allowedPrivate) ?? (kind === "main" && !allowedSites.has(siteOf(target)) ? "blocked" : null),
   });
@@ -78,7 +81,7 @@ async function render(
       await page.goto(url.toString(), { timeout: timeoutMs, waitUntil: "load" });
     } catch {
       const stopped = guard.refused();
-      return { ok: false, reason: stopped ? stopped.reason : "error" };
+      return { ok: false, reason: stopped ? stopped.reason : "transient" };
     }
     // Pages that draw the posting with scripts may still be fetching it; a page that never goes quiet is read as it is.
     await page.waitForLoadState("networkidle", { timeout: Math.min(SETTLE_MS, timeoutMs) }).catch(() => undefined);
@@ -92,7 +95,6 @@ async function render(
     const text = rendered.replace(/\s+/g, " ").trim().slice(0, MAX_TEXT_CHARS);
     return text.length >= MIN_DESCRIPTION_CHARS ? { ok: true, text } : { ok: false, reason: "unreadable" };
   } finally {
-    page.off("popup", closePopup);
     await guard.remove();
   }
 }
@@ -129,14 +131,14 @@ async function renderWithDeadline(url: URL, allowedSites: Set<string>, deps: Rea
     if (first === "expired") {
       // Whatever the browser opens after the deadline is closed at once.
       opening.then((late) => late.close()).catch(() => undefined);
-      return { ok: false, reason: "error" };
+      return { ok: false, reason: "transient" };
     }
     opened = first;
     const reading = render(opened.page, url, allowedSites, allowedPrivate, timeoutMs);
     // After the deadline the read is abandoned; closing the page makes it fail, and that failure is not news.
     reading.catch(() => undefined);
     const outcome = await Promise.race([reading, expired]);
-    return outcome === "expired" ? { ok: false, reason: "error" } : outcome;
+    return outcome === "expired" ? { ok: false, reason: "transient" } : outcome;
   } finally {
     clearTimeout(timer);
     if (opened) await settleWithin(opened.close(), CLOSE_LIMIT_MS);
@@ -158,8 +160,7 @@ export async function readJobPage(url: string, deps: ReadPageDeps): Promise<Read
   if (refused) return { ok: false, reason: refused };
 
   const outcome = await deps.http.get(start.toString(), { accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" });
-  if (outcome.kind === "blocked") return { ok: false, reason: outcome.why === "linkedin" ? "linkedin" : "blocked" };
-  if (outcome.kind !== "ok") return { ok: false, reason: "error" };
+  if (outcome.kind !== "ok") return { ok: false, reason: failureOf(outcome) };
 
   // The client followed redirects itself (each hop checked); where it ended is what counts.
   const landed = parseHttpUrl(outcome.url) ?? start;
@@ -171,8 +172,28 @@ export async function readJobPage(url: string, deps: ReadPageDeps): Promise<Read
 
   try {
     return await exclusive(() => renderWithDeadline(landed, new Set([siteOf(start), siteOf(landed)]), deps));
-  } catch {
-    // The browser could not be opened, the page failed, or the app is shutting down.
-    return { ok: false, reason: "error" };
+  } catch (err) {
+    // The app is shutting down: the caller stops quietly and the listing is read on a later run.
+    if (err instanceof PipelineClosedError) throw err;
+    // The browser could not be opened or the page failed.
+    return { ok: false, reason: "transient" };
+  }
+}
+
+/** Why a fetch that gave no page failed, sorted by whether trying again later may help. */
+function failureOf(outcome: Exclude<HttpOutcome, { kind: "ok" }>): Exclude<ReadPageResult, { ok: true }>["reason"] {
+  switch (outcome.kind) {
+    case "blocked":
+      if (outcome.why === "linkedin") return "linkedin";
+      // An unreadable robots.txt (5xx, network) keeps us out only until it can be read again.
+      return outcome.why === "robots_unreadable" ? "transient" : "blocked";
+    case "rate_limited":
+      return "transient";
+    case "error":
+      if (outcome.code === "timeout" || outcome.code === "network") return "transient";
+      return outcome.code === "http_status" && (outcome.status ?? 0) >= 500 ? "transient" : "error";
+    case "not_modified":
+      // Page reads never send validators; a 304 here is a server that does not make sense.
+      return "error";
   }
 }

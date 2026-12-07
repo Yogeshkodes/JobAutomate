@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Popup hops</title></head>
+<body>
+  <h1>Popup hops</h1>
+  <p>Opens a popup in the way named by <code>?mode=</code>. Every request the popup could make goes
+  to this same server, so a request the browser guard failed to stop shows up as a local request.</p>
+  <script>
+    var mode = new URLSearchParams(location.search).get("mode") || "open";
+    if (mode === "open") {
+      // The popup's own first request.
+      window.open("/forbidden/popup");
+    } else if (mode === "allowed") {
+      // A popup to an address the guard would allow on the page itself.
+      window.open("/neutral.html?from=popup");
+    } else if (mode === "write") {
+      // A popup with no request of its own whose content then loads images.
+      var popup = window.open("");
+      if (popup) popup.document.write('<img src="/forbidden/img.png"><img src="/neutral.html?from=popup-img">');
+    } else if (mode === "redirect") {
+      // A popup whose first request redirects to a refused address.
+      window.open("/redirect?to=" + encodeURIComponent("/forbidden/hop"));
+    } else if (mode === "linkedin") {
+      // Tests map LinkedIn's names to 127.0.0.1, so this would land on this server too.
+      window.open("http://www.linkedin.com:" + location.port + "/jobs/apply/1");
+    }
+  </script>
+</body>
+</html>

@@ -2,15 +2,14 @@ import type { CDPSession, Page, Request, Route } from "playwright";
 
 /**
  * `main` is a request for the guarded page's own top-level document (a navigation, or a redirect
- * hop of one); `other` is everything else: iframes, subresources, popups and other tabs.
+ * hop of one); `other` is everything else: iframes, subresources and other tabs. Popups are never
+ * decided: they are refused outright.
  */
 export type HopKind = "main" | "other";
 
 export type HopGuardOptions<R extends string> = {
-  /** The reason to refuse a request to `url`, or null to let it through. Called for every hop. */
+  /** The reason to refuse a request to `url`, or null to let it through. Called for every hop that is not a popup's. */
   decide(url: URL, kind: HopKind): R | null;
-  /** Time limit for one hop the guard fetches itself (popups). */
-  timeoutMs: number;
 };
 
 export type HopGuard<R extends string> = {
@@ -18,10 +17,6 @@ export type HopGuard<R extends string> = {
   refused(): { reason: R; url: string } | null;
   remove(): Promise<void>;
 };
-
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const MAX_POPUP_REDIRECTS = 5;
-const MAX_POPUP_DOCUMENT_BYTES = 5 * 1024 * 1024;
 
 /**
  * Checks every request a page makes, and every redirect hop of it, before it is sent.
@@ -31,9 +26,10 @@ const MAX_POPUP_DOCUMENT_BYTES = 5 * 1024 * 1024;
  * - The page's own requests (top-level, iframes, subresources) are paused through a CDP `Fetch`
  *   session on the page, which stops on each redirect hop as its own request, and refused hops fail
  *   with `BlockedByClient` before they leave the browser.
- * - Its popups get no CDP session (it could only be attached after their first requests had
- *   started), so the browser never follows a redirect there: each of their requests is fetched here
- *   hop by hop, every hop checked, and the final answer handed to the popup.
+ * - Its popups are never let onto the network, and are closed. A popup gets no CDP session (it
+ *   could only be attached after its first requests had started), so nothing could check its
+ *   redirect hops; and fetching them from Node instead would send them outside the browser, with
+ *   the context's cookies. Neither caller reads popups.
  * - A page route and a context route check each first request too. They run ahead of any route the
  *   caller adds later, and they cover other tabs, whose first request is the only one checked.
  */
@@ -67,18 +63,22 @@ export async function installHopGuard<R extends string>(page: Page, opts: HopGua
       if (kind === "main") noteMain(verdict, target.href);
       return route.abort("blockedbyclient").catch(ignoreClosed);
     }
-    // A navigation with no frame yet is a new window's first request: it may be a popup of this page.
+    // A navigation with no frame yet is a new window's first request. It may be a popup of this page,
+    // and nothing can tell yet, so it is refused like one.
     const popup = owner === null ? request.isNavigationRequest() : await isOwnPopup(owner);
-    if (popup) return fetchHopByHop(route, target, (url) => opts.decide(url, "other"), opts.timeoutMs);
+    if (popup) return route.abort("blockedbyclient").catch(ignoreClosed);
     if (opts.decide(target, "other") !== null) return route.abort("blockedbyclient").catch(ignoreClosed);
     return route.fallback().catch(ignoreClosed);
   };
 
+  const closePopup = (popup: Page): void => void popup.close().catch(ignoreClosed);
+  page.on("popup", closePopup);
   const context = page.context();
   try {
     await page.route("**/*", handler);
     await context.route("**/*", handler);
   } catch (err) {
+    page.off("popup", closePopup);
     await page.unroute("**/*", handler).catch(ignoreClosed);
     await stopCdp();
     throw err;
@@ -86,6 +86,7 @@ export async function installHopGuard<R extends string>(page: Page, opts: HopGua
   return {
     refused: () => refused,
     remove: async () => {
+      page.off("popup", closePopup);
       // Routing calls fail once the page or context is gone; there is nothing left to guard then.
       await page.unroute("**/*", handler).catch(ignoreClosed);
       await context.unroute("**/*", handler).catch(ignoreClosed);
@@ -133,34 +134,6 @@ async function pauseEveryHop<R extends string>(
   };
 }
 
-/** Fetches a request without letting anything follow its redirects: each hop is checked, then requested here. */
-async function fetchHopByHop(route: Route, first: URL, refuse: (url: URL) => string | null, timeoutMs: number): Promise<void> {
-  const request = route.request();
-  let url = first;
-  let method = request.method();
-  let postData = request.postDataBuffer();
-  for (let hops = 0; ; hops += 1) {
-    const response = await route
-      .fetch({ url: url.href, method, ...(postData ? { postData } : {}), maxRedirects: 0, timeout: timeoutMs })
-      .catch(() => null);
-    if (!response) return route.abort("failed").catch(ignoreClosed);
-    const location = REDIRECT_STATUSES.has(response.status()) ? response.headers()["location"] : undefined;
-    if (location === undefined) {
-      const declared = Number(response.headers()["content-length"]);
-      if (Number.isFinite(declared) && declared > MAX_POPUP_DOCUMENT_BYTES) return route.abort("failed").catch(ignoreClosed);
-      return route.fulfill({ response }).catch(ignoreClosed);
-    }
-    const next = hops < MAX_POPUP_REDIRECTS ? resolveHttpUrl(location, url) : null;
-    if (next === null || refuse(next) !== null) return route.abort("blockedbyclient").catch(ignoreClosed);
-    // As a browser does: 307 and 308 repeat the request, the other redirects turn it into a GET.
-    if (response.status() !== 307 && response.status() !== 308) {
-      method = "GET";
-      postData = null;
-    }
-    url = next;
-  }
-}
-
 /** The page a request belongs to; null for a new window's first navigation, which has no frame yet. */
 function ownerOf(request: Request): Page | null {
   try {
@@ -184,15 +157,6 @@ function parseHttpUrl(raw: string): URL | null {
   try {
     const url = new URL(raw);
     return url.protocol === "http:" || url.protocol === "https:" ? url : null;
-  } catch {
-    return null;
-  }
-}
-
-/** A redirect target, resolved against the URL it came from; null when it is not http(s). */
-function resolveHttpUrl(target: string, base: URL): URL | null {
-  try {
-    return parseHttpUrl(new URL(target, base).href);
   } catch {
     return null;
   }

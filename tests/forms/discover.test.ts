@@ -358,19 +358,6 @@ describe("findApplicationForm", () => {
       expect(reached).toEqual([]);
     });
 
-    it("sends no request to LinkedIn from a popup", { timeout: 20_000 }, async () => {
-      await mockSite(page, {
-        "/job": `<title>Job</title><button onclick="window.open('https://www.linkedin.com/jobs/apply/1')">Apply now</button>`,
-      });
-      const reached: string[] = [];
-      await page.context().route(isLinkedInHost, (route) => {
-        reached.push(route.request().url());
-        return route.fulfill({ status: 200, contentType: "text/html", body: FORM_FOR_SINK });
-      });
-      await findApplicationForm(page, `${MOCK_ORIGIN}/job`);
-      expect(reached).toEqual([]);
-    });
-
     describe("every redirect hop", () => {
       // LinkedIn's names resolve to the local fixture server in this browser, so a hop the guard
       // failed to stop shows up in `server.requests` instead of leaving the machine.
@@ -427,10 +414,29 @@ describe("findApplicationForm", () => {
         expect(linkedinRequests()).toEqual([]);
       });
 
-      it("never sends the LinkedIn hop of a popup's redirect", { timeout: 20_000 }, async () => {
+      /** Gives a popup the page opened time to make whatever requests it can. */
+      const popupTime = () => new Promise((resolve) => setTimeout(resolve, 500));
+
+      it("sends no request to LinkedIn from a popup", { timeout: 20_000 }, async () => {
+        await findApplicationForm(sinkPage, server.url("/popup-hops.html?mode=linkedin"));
+        await popupTime();
+        expect(server.requests.some((r) => r.url.startsWith("/popup-hops.html"))).toBe(true);
+        expect(server.requests.filter((r) => r.url.startsWith("/jobs/"))).toEqual([]);
+        expect(linkedinRequests()).toEqual([]);
+        expect(sinkPage.context().pages()).toEqual([sinkPage]);
+      });
+
+      it("lets no popup onto the network, whatever its address", { timeout: 20_000 }, async () => {
+        await findApplicationForm(sinkPage, server.url("/popup-hops.html?mode=allowed"));
+        await popupTime();
+        expect(server.requests.filter((r) => r.url.includes("from=popup"))).toEqual([]);
+        expect(sinkPage.context().pages()).toEqual([sinkPage]);
+      });
+
+      it("never sends a popup's redirect, nor the LinkedIn hop behind it", { timeout: 20_000 }, async () => {
         await findApplicationForm(sinkPage, server.url("/redirect-hops.html?mode=popup"));
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        expect(server.requests.some((r) => r.url.startsWith("/redirect?"))).toBe(true);
+        await popupTime();
+        expect(server.requests.filter((r) => r.url.startsWith("/redirect?"))).toEqual([]);
         expect(linkedinRequests()).toEqual([]);
       });
     });

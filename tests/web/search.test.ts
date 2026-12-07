@@ -309,6 +309,29 @@ describe("search page", () => {
     await scheduler.stop();
   });
 
+  test("POST /search/run while auto search is off starts nothing and says so", async () => {
+    const { app, runs } = setup();
+    const res = await post(app, "/search/run");
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/search?off=1");
+    expect(runs).toHaveLength(0);
+    const page = await (await req(app, "/search?off=1")).text();
+    expect(page).toContain("Auto search is off. Turn it on and save first.");
+    expect(page).not.toContain("Search started");
+  });
+
+  test("POST /search/run after the scheduler stopped does not say it started", async () => {
+    const { app, runs, scheduler } = setup({ settings: { search: { ...DEFAULT_SETTINGS.search, enabled: true } } });
+    await scheduler.stop();
+    const res = await post(app, "/search/run");
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/search?stopped=1");
+    expect(runs).toHaveLength(0);
+    const page = await (await req(app, "/search?stopped=1")).text();
+    expect(page).toContain("The app is shutting down, so the search did not start.");
+    expect(page).not.toContain("Search started");
+  });
+
   test("POST /search from another origin is refused", async () => {
     const { app, paths } = setup();
     const res = await post(app, "/search", { ...BASE_FORM, roles: "Hacker" }, { origin: "https://evil.example" });
@@ -329,6 +352,45 @@ describe("search page", () => {
 });
 
 describe("parseSearchForm", () => {
+  test("saving keeps each stored board's and company's enabled value; new lines are on", () => {
+    const existing: Settings = {
+      ...DEFAULT_SETTINGS,
+      search: {
+        ...DEFAULT_SETTINGS.search,
+        boards: [
+          { kind: "greenhouse", id: "acme", label: "Acme", enabled: false },
+          { kind: "lever", id: "globex", label: "Globex", enabled: true },
+        ],
+        companies: [
+          { name: "Deloitte", enabled: false },
+          { name: "Globex", enabled: false, careersDomain: "careers.globex.com" },
+          { name: "Tata  Consultancy Services", enabled: false },
+        ],
+      },
+    };
+    const parsed = parseSearchForm(
+      {
+        ...BASE_FORM,
+        boards: "greenhouse acme Acme Renamed\nlever globex Globex\nashby initech Initech",
+        companies: "deloitte\nGlobex | careers.globex.com\nInfosys\nTata Consultancy Services",
+      },
+      existing,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.settings.search.boards).toEqual([
+      { kind: "greenhouse", id: "acme", label: "Acme Renamed", enabled: false },
+      { kind: "lever", id: "globex", label: "Globex", enabled: true },
+      { kind: "ashby", id: "initech", label: "Initech", enabled: true },
+    ]);
+    expect(parsed.settings.search.companies).toEqual([
+      { name: "deloitte", enabled: false },
+      { name: "Globex", enabled: false, careersDomain: "careers.globex.com" },
+      { name: "Infosys", enabled: true },
+      { name: "Tata Consultancy Services", enabled: false },
+    ]);
+  });
+
   test("blank numbers keep the stored values and bad ones name the field", () => {
     const parsed = parseSearchForm({ ...BASE_FORM, everyHours: "", digestHour: "" }, DEFAULT_SETTINGS);
     expect(parsed.ok).toBe(true);

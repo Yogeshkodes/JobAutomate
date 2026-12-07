@@ -1,12 +1,18 @@
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { openDb } from "../../src/db/db.js";
-import { exclusive, type PipelineDeps } from "../../src/pipeline/processJob.js";
+import { PipelineClosedError, exclusive, type PipelineDeps } from "../../src/pipeline/processJob.js";
 import { isPrivateHost } from "../../src/search/hostGuard.js";
 import { createSearchHttp, type FetchLike, type HttpOutcome, type SearchHttp } from "../../src/search/http.js";
 import { MIN_DESCRIPTION_CHARS, readJobPage } from "../../src/search/readPage.js";
 import { SearchRepo } from "../../src/search/repo.js";
 import { startFixtureServer, type FixtureServer } from "../helpers/fixtureServer.js";
+
+// `exclusive` passes through to the real queue; one test makes it refuse as a shut-down app does.
+vi.mock("../../src/pipeline/processJob.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/pipeline/processJob.js")>();
+  return { ...actual, exclusive: vi.fn(actual.exclusive) };
+});
 
 /** The fixture server's host: the only private address these tests let through. */
 const FIXTURE_HOSTS = ["127.0.0.1"];
@@ -124,11 +130,19 @@ describe("readJobPage: fetch first", () => {
     expect(result.ok && result.text.length).toBeLessThanOrEqual(50_000);
   });
 
-  test("rate limits and errors are reported as error, a 403 as blocked, and the browser stays closed", async () => {
+  test("passing trouble is transient, lasting errors are error, a 403 is blocked, and the browser stays closed", async () => {
     const cases: [HttpOutcome, string][] = [
-      [{ kind: "rate_limited", retryAfterMs: 1000 }, "error"],
-      [{ kind: "error", code: "timeout" }, "error"],
+      [{ kind: "rate_limited", retryAfterMs: 1000 }, "transient"],
+      [{ kind: "error", code: "timeout" }, "transient"],
+      [{ kind: "error", code: "network" }, "transient"],
+      [{ kind: "error", code: "http_status", status: 503 }, "transient"],
+      [{ kind: "error", code: "http_status", status: 500 }, "transient"],
+      [{ kind: "blocked", why: "robots_unreadable" }, "transient"],
       [{ kind: "error", code: "http_status", status: 404 }, "error"],
+      [{ kind: "error", code: "http_status", status: 410 }, "error"],
+      [{ kind: "error", code: "too_large" }, "error"],
+      [{ kind: "error", code: "too_many_redirects" }, "error"],
+      [{ kind: "blocked", why: "robots" }, "blocked"],
       [{ kind: "blocked", why: "forbidden" }, "blocked"],
       [{ kind: "blocked", why: "content_signal" }, "blocked"],
       [{ kind: "not_modified" }, "error"],
@@ -137,7 +151,7 @@ describe("readJobPage: fetch first", () => {
       const counts = { opened: 0, closed: 0 };
       const openPage = makeOpenPage(counts);
       const stub = stubHttp(outcome);
-      expect(await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage })).toEqual({ ok: false, reason });
+      expect(await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage }), JSON.stringify(outcome)).toEqual({ ok: false, reason });
       expect(openPage).not.toHaveBeenCalled();
     }
   });
@@ -197,21 +211,40 @@ describe("readJobPage: render when the text is thin", () => {
     expect(openPage).toHaveBeenCalledTimes(1);
   });
 
-  test("a render that cannot open the browser is an error", async () => {
+  test("a render that cannot open the browser is transient", async () => {
     const openPage = vi.fn<PipelineDeps["openPage"]>(async () => {
       throw new Error("browser crashed with secret detail");
     });
     const stub = stubHttp(okText("thin"));
-    expect(await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage })).toEqual({ ok: false, reason: "error" });
+    expect(await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage })).toEqual({ ok: false, reason: "transient" });
   });
 
-  test("a page that is too slow is an error and is still closed", async () => {
+  test("a shut-down pipeline is passed on to the caller, not turned into a page error", async () => {
+    vi.mocked(exclusive).mockImplementationOnce(() => Promise.reject(new PipelineClosedError()));
+    const openPage = makeOpenPage({ opened: 0, closed: 0 });
+    const stub = stubHttp(okText("thin"));
+    await expect(readJobPage("https://jobs.example.com/a", { http: stub.http, openPage })).rejects.toBeInstanceOf(PipelineClosedError);
+    expect(openPage).not.toHaveBeenCalled();
+  });
+
+  test("a page that fails to load is transient and is still closed", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const openPage = makeOpenPage(counts);
+    // Nothing listens on port 9 of this machine: the browser's request fails with a network error.
+    const url = "http://127.0.0.1:9/job";
+    const stub = stubHttp(okText("thin", url));
+    const result = await readJobPage(url, { http: stub.http, openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS, renderTimeoutMs: 2_000 });
+    expect(result).toEqual({ ok: false, reason: "transient" });
+    expect(counts).toEqual({ opened: 1, closed: 1 });
+  });
+
+  test("a page that is too slow is transient and is still closed", async () => {
     const counts = { opened: 0, closed: 0 };
     const openPage = makeOpenPage(counts);
     const url = server.url("/slow?ms=4000");
     const stub = stubHttp(okText("thin", url));
     const result = await readJobPage(url, { http: stub.http, openPage, testOnlyAllowedPrivateHosts: FIXTURE_HOSTS, renderTimeoutMs: 400 });
-    expect(result).toEqual({ ok: false, reason: "error" });
+    expect(result).toEqual({ ok: false, reason: "transient" });
     expect(counts).toEqual({ opened: 1, closed: 1 });
   });
 });
@@ -346,7 +379,7 @@ describe("readJobPage: the browser guard holds for every redirect hop", () => {
     expect(counts).toEqual({ opened: 1, closed: 1 });
   });
 
-  test("a popup that redirects to LinkedIn is stopped, closed, and does not spoil the read", async () => {
+  test("a popup is kept off the network, closed, and does not spoil the read", async () => {
     const counts = { opened: 0, closed: 0 };
     const popups: Page[] = [];
     const onPage = (page: Page) => popups.push(page);
@@ -358,11 +391,28 @@ describe("readJobPage: the browser guard holds for every redirect hop", () => {
       browser.context.off("page", onPage);
     }
     await new Promise((resolve) => setTimeout(resolve, 300));
-    // The popup asked for the redirect; the hop behind it was never sent.
-    expect(server.requests.filter((r) => r.url.startsWith("/redirect?")).length).toBe(1);
+    // Neither the popup's own request (a redirect on the fixture server) nor the hop behind it was sent.
+    expect(server.requests.filter((r) => r.url.startsWith("/redirect?"))).toEqual([]);
     expect(sinkRequests()).toEqual([]);
     expect(popups.length).toBeGreaterThanOrEqual(2);
     expect(popups.every((page) => page.isClosed())).toBe(true);
+  });
+});
+
+describe("readJobPage: popups", () => {
+  test("a popup to an address the page itself could use is still never sent", async () => {
+    const counts = { opened: 0, closed: 0 };
+    const start = server.url("/popup-hops.html?mode=allowed");
+    await readJobPage(start, {
+      http: stubHttp(okText("thin", start)).http,
+      openPage: makeOpenPage(counts),
+      testOnlyAllowedPrivateHosts: FIXTURE_HOSTS,
+      renderTimeoutMs: 5_000,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(server.requests.some((r) => r.url.startsWith("/popup-hops.html"))).toBe(true);
+    expect(server.requests.filter((r) => r.url.includes("from=popup"))).toEqual([]);
+    expect(counts).toEqual({ opened: 1, closed: 1 });
   });
 });
 
@@ -377,7 +427,7 @@ describe("readJobPage: a page that never finishes", () => {
       testOnlyAllowedPrivateHosts: FIXTURE_HOSTS,
       renderTimeoutMs: 1_000,
     });
-    expect(result).toEqual({ ok: false, reason: "error" });
+    expect(result).toEqual({ ok: false, reason: "transient" });
     expect(Date.now() - started).toBeLessThan(15_000);
     expect(counts).toEqual({ opened: 1, closed: 1 });
     const queued = await Promise.race([
@@ -391,7 +441,7 @@ describe("readJobPage: a page that never finishes", () => {
     const openPage = vi.fn<PipelineDeps["openPage"]>(() => new Promise(() => undefined));
     const stub = stubHttp(okText("thin"));
     const result = await readJobPage("https://jobs.example.com/a", { http: stub.http, openPage, renderTimeoutMs: 500 });
-    expect(result).toEqual({ ok: false, reason: "error" });
+    expect(result).toEqual({ ok: false, reason: "transient" });
     const queued = await Promise.race([
       exclusive(async () => "ran"),
       new Promise((resolve) => setTimeout(() => resolve("still blocked"), 2_000)),

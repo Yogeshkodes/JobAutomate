@@ -374,7 +374,11 @@ export function createApp(deps: AppDeps): Hono {
           ? "Search started. Refresh this page in a minute to see what it found."
           : c.req.query("busy") === "1"
             ? "A search is already running. Wait for it to finish, then try again."
-            : undefined;
+            : c.req.query("off") === "1"
+              ? "Auto search is off. Turn it on and save first."
+              : c.req.query("stopped") === "1"
+                ? "The app is shutting down, so the search did not start."
+                : undefined;
     return searchPage(c, notice !== undefined ? { notice } : {});
   });
 
@@ -390,10 +394,13 @@ export function createApp(deps: AppDeps): Hono {
     if (runtime === undefined) {
       return searchPage(c, { error: "Auto search is not running in this app, so it cannot search now.", status: 503 });
     }
+    // The runner would return at once without a run; say why instead of "started".
+    if (!deps.getSettings().search.enabled) return c.redirect("/search?off=1");
     if (runtime.scheduler.isRunning()) return c.redirect("/search?busy=1");
     // The scheduler logs a failed run by error class and rejects; nothing waits on it here.
     void runtime.scheduler.runNow().catch(() => undefined);
-    return c.redirect("/search?started=1");
+    // `runNow` marks its run as running before it returns; a scheduler that has stopped starts nothing.
+    return c.redirect(runtime.scheduler.isRunning() ? "/search?started=1" : "/search?stopped=1");
   });
 
   app.get("/", (c) => {

@@ -159,7 +159,17 @@ function parseTerms(form: SearchFormValues, field: TermField, errors: FieldError
   return out;
 }
 
-function parseBoards(text: string, errors: FieldErrors): Board[] {
+/** The stored board a line names (same kind and id), so its `enabled` value survives a save. */
+const boardKey = (kind: string, id: string): string => `${kind}:${id.toLowerCase()}`;
+/** Company names match whatever their case or spacing. */
+const companyKey = (name: string): string => name.toLowerCase().replace(/\s+/g, " ").trim();
+
+/**
+ * The page has no switch per line: a line that names a stored board keeps that board's `enabled`
+ * value (one switched off in settings.json stays off), and a new line is on.
+ */
+function parseBoards(text: string, stored: readonly Board[], errors: FieldErrors): Board[] {
+  const wasEnabled = new Map(stored.map((board) => [boardKey(board.kind, board.id), board.enabled]));
   const boards: Board[] = [];
   lines(text).forEach((raw, i) => {
     const line = raw.trim();
@@ -177,7 +187,7 @@ function parseBoards(text: string, errors: FieldErrors): Board[] {
     if (LINKEDIN_WORD.test(id)) return fail("LinkedIn is not allowed");
     if (!BOARD_ID_PATTERNS[boardKind].test(id)) return fail(BOARD_ID_HINTS[boardKind]);
     if (label.length > MAX_LABEL_CHARS) return fail(`the label can be at most ${MAX_LABEL_CHARS} characters`);
-    boards.push({ kind: boardKind, id, label, enabled: true });
+    boards.push({ kind: boardKind, id, label, enabled: wasEnabled.get(boardKey(boardKind, id)) ?? true });
   });
   return boards;
 }
@@ -195,7 +205,9 @@ function careersHost(raw: string): string | null {
   return text;
 }
 
-function parseCompanies(text: string, errors: FieldErrors): CompanyPref[] {
+/** Like boards: a line that names a stored company keeps its `enabled` value; a new one is on. */
+function parseCompanies(text: string, stored: readonly CompanyPref[], errors: FieldErrors): CompanyPref[] {
+  const wasEnabled = new Map(stored.map((company) => [companyKey(company.name), company.enabled]));
   const companies: CompanyPref[] = [];
   lines(text).forEach((raw, i) => {
     const line = raw.trim();
@@ -209,8 +221,9 @@ function parseCompanies(text: string, errors: FieldErrors): CompanyPref[] {
     const domainPart = bar === -1 ? "" : line.slice(bar + 1).trim();
     if (name === "") return fail("write a company name first, for example Acme or Acme | careers.acme.com");
     if (name.length > MAX_LABEL_CHARS) return fail(`the name can be at most ${MAX_LABEL_CHARS} characters`);
+    const enabled = wasEnabled.get(companyKey(name)) ?? true;
     if (bar === -1 || domainPart === "") {
-      companies.push({ name, enabled: true });
+      companies.push({ name, enabled });
       return;
     }
     const host = careersHost(domainPart);
@@ -220,7 +233,7 @@ function parseCompanies(text: string, errors: FieldErrors): CompanyPref[] {
     if (host === null || !BARE_HOSTNAME.test(host)) {
       return fail("the careers site must be a bare domain such as careers.example.com");
     }
-    companies.push({ name, enabled: true, careersDomain: host });
+    companies.push({ name, enabled, careersDomain: host });
   });
   return companies;
 }
@@ -254,8 +267,8 @@ export function parseSearchForm(body: RawBody, existing: Settings): ParsedSearch
     regions: parseTerms(form, "regions", errors),
     excludeKeywords: parseTerms(form, "excludeKeywords", errors),
     sources: { ...form.sources },
-    boards: parseBoards(form.boards, errors),
-    companies: parseCompanies(form.companies, errors),
+    boards: parseBoards(form.boards, stored.boards, errors),
+    companies: parseCompanies(form.companies, stored.companies, errors),
     webSearch: {
       enabled: form.webEnabled,
       maxSearchesPerDay: intField(form, "webMaxSearchesPerDay", stored, errors),

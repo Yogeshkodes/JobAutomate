@@ -20,6 +20,7 @@ import { SearchRepo } from "../../src/search/repo.js";
 import type { SearchScheduler } from "../../src/search/scheduler.js";
 import type { Listing } from "../../src/search/types.js";
 import { createApp, runDailySweep } from "../../src/web/app.js";
+import { foundViaLine } from "../../src/web/views.js";
 
 const API_KEY = "sk-ant-test-1234567890";
 const APP_PASSWORD = "abcd efgh ijkl mnop";
@@ -2070,6 +2071,23 @@ describe("found jobs", () => {
     expect(list).toContain(`Found by search · via ${link}`);
     const page = await (await req(app, `/jobs/${job.id}`)).text();
     expect(page).toContain(`Found by search · via ${link}`);
+  });
+
+  test("a listing link that is not http(s) is shown as plain text, never as a link", async () => {
+    const { app, repo, searchRepo } = setup({ search: true });
+    const hostile = { ...found, externalId: "hm-43", url: "javascript:alert(1)" };
+    const job = repo.insertJob({ sourceKind: "text", sourceText: "Build React apps.", sourceUrl: null, origin: "search" });
+    const hit = searchRepo.recordHit(hostile, "admitted", null, makeDedupKey("Acme", "React Developer"));
+    searchRepo.updateHit(hit.id, { jobId: job.id });
+
+    for (const html of [await (await req(app, "/jobs")).text(), await (await req(app, `/jobs/${job.id}`)).text()]) {
+      expect(html).toContain("Found by search · via Himalayas");
+      expect(html).not.toMatch(/href="javascript:/i);
+    }
+    for (const url of ["javascript:alert(1)", "JAVASCRIPT:alert(1)", "data:text/html,x", "https:example.com", "http:/x"]) {
+      expect(foundViaLine({ label: "Board", url }), url).toBe("Found by search · via Board");
+    }
+    expect(foundViaLine({ label: "Board", url: "HTTPS://board.example/j/1" })).toContain('href="HTTPS://board.example/j/1"');
   });
 
   test("a shared job shows no search attribution", async () => {
