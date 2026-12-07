@@ -116,6 +116,7 @@ const app = createApp({
   onSecretsChanged,
   allowedHosts: [`${HOST}:${port}`, `localhost:${port}`],
   portal: createPortalApiDeps(pipelineDeps),
+  search: { repo: searchRuntime.repo, scheduler: searchRuntime.scheduler },
 });
 
 let sweeping = false;
