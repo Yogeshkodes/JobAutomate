@@ -39,16 +39,14 @@ export async function installHopGuard<R extends string>(page: Page, opts: HopGua
     refused ??= { reason, url };
   };
 
+  const context = page.context();
+  // Any page that appears while the guard is on is treated as a popup of the guarded page. Following
+  // `opener()` is not enough: a popup that opens another popup and closes itself leaves no opener to
+  // follow. Browser jobs run one at a time, so no unrelated tab opens during the guard.
+  const existing = new Set(context.pages());
+  const isNewPage = (candidate: Page): boolean => candidate !== page && !existing.has(candidate);
+
   const stopCdp = await pauseEveryHop(page, opts.decide, noteMain);
-  const popupOf = new WeakMap<Page, Promise<boolean>>();
-  const isOwnPopup = (candidate: Page): Promise<boolean> => {
-    let known = popupOf.get(candidate);
-    if (!known) {
-      known = openedBy(candidate, page);
-      popupOf.set(candidate, known);
-    }
-    return known;
-  };
 
   const handler = async (route: Route): Promise<void> => {
     const request = route.request();
@@ -65,20 +63,21 @@ export async function installHopGuard<R extends string>(page: Page, opts: HopGua
     }
     // A navigation with no frame yet is a new window's first request. It may be a popup of this page,
     // and nothing can tell yet, so it is refused like one.
-    const popup = owner === null ? request.isNavigationRequest() : await isOwnPopup(owner);
+    const popup = owner === null ? request.isNavigationRequest() : isNewPage(owner);
     if (popup) return route.abort("blockedbyclient").catch(ignoreClosed);
     if (opts.decide(target, "other") !== null) return route.abort("blockedbyclient").catch(ignoreClosed);
     return route.fallback().catch(ignoreClosed);
   };
 
-  const closePopup = (popup: Page): void => void popup.close().catch(ignoreClosed);
-  page.on("popup", closePopup);
-  const context = page.context();
+  const closePopup = (popup: Page): void => {
+    if (isNewPage(popup)) void popup.close().catch(ignoreClosed);
+  };
+  context.on("page", closePopup);
   try {
     await page.route("**/*", handler);
     await context.route("**/*", handler);
   } catch (err) {
-    page.off("popup", closePopup);
+    context.off("page", closePopup);
     await page.unroute("**/*", handler).catch(ignoreClosed);
     await stopCdp();
     throw err;
@@ -86,7 +85,7 @@ export async function installHopGuard<R extends string>(page: Page, opts: HopGua
   return {
     refused: () => refused,
     remove: async () => {
-      page.off("popup", closePopup);
+      context.off("page", closePopup);
       // Routing calls fail once the page or context is gone; there is nothing left to guard then.
       await page.unroute("**/*", handler).catch(ignoreClosed);
       await context.unroute("**/*", handler).catch(ignoreClosed);
@@ -141,16 +140,6 @@ function ownerOf(request: Request): Page | null {
   } catch {
     return null;
   }
-}
-
-/** True when `candidate` was opened by `page`, directly or through other popups. */
-async function openedBy(candidate: Page, page: Page): Promise<boolean> {
-  let current: Page | null = candidate;
-  for (let depth = 0; current !== null && depth < 10; depth += 1) {
-    current = await current.opener().catch(() => null);
-    if (current === page) return true;
-  }
-  return false;
 }
 
 function parseHttpUrl(raw: string): URL | null {

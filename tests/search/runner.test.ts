@@ -541,6 +541,25 @@ describe("listings that are not admitted", () => {
     expect(t.searchRepo.deferredHits(10).map((h) => [h.externalId, h.reason])).toEqual([["a", "page_transient"]]);
   });
 
+  test("a page that keeps failing for a passing reason is given up three days after it was found, even with no date", async () => {
+    const c = connector("remoteok", (_ctx, call) =>
+      ok(call === 1 ? [listing({ externalId: "a", url: "https://remoteok.com/a", text: "short", postedAt: null })] : []),
+    );
+    const t = setup({ connectors: [c] });
+    t.readPage.mockResolvedValue({ ok: false, reason: "transient" });
+
+    await run(t);
+    expect(t.searchRepo.deferredHits(10).map((h) => h.externalId)).toEqual(["a"]);
+    advance(t, 2 * DAY);
+    await run(t);
+    expect(t.searchRepo.deferredHits(10).map((h) => h.externalId)).toEqual(["a"]);
+    advance(t, 2 * DAY);
+    await run(t);
+    expect(t.searchRepo.deferredHits(10)).toEqual([]);
+    expect(t.searchRepo.recentHits(5).find((h) => h.externalId === "a")).toMatchObject({ status: "failed", reason: "page_transient" });
+    expect(t.readPage).toHaveBeenCalledTimes(3);
+  });
+
   test("keep() passes only listings that pass the pre-filter and were not stored before", async () => {
     const seen = listing({ externalId: "seen", url: "https://remoteok.com/seen" });
     let keepResults: boolean[] = [];

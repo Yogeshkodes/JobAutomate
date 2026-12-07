@@ -47,6 +47,8 @@ const BACKOFF_CEILING_MS = 24 * HOUR_MS;
 const FIRST_BACKOFF_MS = 30 * MINUTE_MS;
 /** D3: a 403 is not retried for a day. */
 const BLOCKED_WAIT_MS = 24 * HOUR_MS;
+/** A listing whose page keeps failing for a passing reason is given up this long after it was first found. */
+const PAGE_RETRY_WINDOW_MS = 3 * 24 * HOUR_MS;
 const MAX_JITTER_MS = 10 * MINUTE_MS;
 /** D5: web search runs at most once a day. */
 const WEB_SEARCH_MIN_MINUTES = 1440;
@@ -213,8 +215,11 @@ async function handleListing(raw: Listing, ctx: RunContext, existing: HitRow | n
     // Outside the queue on purpose (D10): the browser fallback enters it by itself.
     const page = await deps.readPage(listing.url);
     if (!page.ok) {
-      // A timeout or network blip is tried again on a later run; anything else will not change by waiting.
-      return page.reason === "transient" ? settle("deferred", "page_transient") : settle("failed", `page_${page.reason}`);
+      if (page.reason !== "transient") return settle("failed", `page_${page.reason}`);
+      // A timeout or network blip is tried again on later runs, but not for ever: many listings have no
+      // posting date for the age filter to retire them, and each failed render holds the browser queue.
+      const givenUp = existing !== null && ctx.now.getTime() - Date.parse(existing.foundAt) >= PAGE_RETRY_WINDOW_MS;
+      return settle(givenUp ? "failed" : "deferred", "page_transient");
     }
     listing = { ...listing, text: page.text };
   }

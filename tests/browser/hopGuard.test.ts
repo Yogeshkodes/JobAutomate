@@ -71,6 +71,13 @@ describe("installHopGuard: popups", () => {
     expect(popupRequests()).toEqual([]);
   });
 
+  it("never sends anything from a popup's own popup, even after the first popup closed", async () => {
+    await openWithPopup("nested");
+    expect(server.requests.filter((r) => r.url.startsWith("/redirect?"))).toEqual([]);
+    expect(popupRequests()).toEqual([]);
+    expect(browser.context.pages()).toEqual([page]);
+  });
+
   it("still checks and sends the guarded page's own requests", async () => {
     await openWithPopup("allowed");
     expect(decided).toContain("/popup-hops.html");

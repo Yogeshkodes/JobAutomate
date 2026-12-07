@@ -20,6 +20,16 @@
     } else if (mode === "redirect") {
       // A popup whose first request redirects to a refused address.
       window.open("/redirect?to=" + encodeURIComponent("/forbidden/hop"));
+    } else if (mode === "nested") {
+      // A popup that opens its own popup (which redirects to a refused address) and then closes itself,
+      // so the second popup has no opener left by the time anything looks.
+      var first = window.open("");
+      if (first) {
+        first.document.write(
+          '<script>var q = window.open(""); q.location = "/redirect?to=' + encodeURIComponent("/forbidden/nested") + '"; window.close();<\/script>'
+        );
+        first.document.close();
+      }
     } else if (mode === "linkedin") {
       // Tests map LinkedIn's names to 127.0.0.1, so this would land on this server too.
       window.open("http://www.linkedin.com:" + location.port + "/jobs/apply/1");
