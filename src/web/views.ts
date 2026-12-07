@@ -42,7 +42,7 @@ export function layout(title: string, body: string): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${e(title)} - JobAutomate</title><style>${CSS}</style></head>
-<body><nav><a href="/jobs">Jobs</a><a href="/logins">Logins</a><a href="/setup">Setup</a></nav>
+<body><nav><a href="/jobs">Jobs</a><a href="/search">Search</a><a href="/logins">Logins</a><a href="/setup">Setup</a></nav>
 ${body}
 </body></html>`;
 }
@@ -284,7 +284,20 @@ export type JobSummary = {
   fit: string;
   state: string;
   reason: string;
+  /** Set for a job auto search found: the board's name and its listing page. */
+  foundVia?: FoundVia | null;
 };
+
+/** Where auto search found a job (D2 attribution): the board's name and the listing URL. */
+export type FoundVia = { label: string; url: string | null };
+
+/** "Found by search · via <board>", the board name linking to its listing page in a new tab. */
+export function foundViaLine(via: FoundVia): string {
+  const name = via.url !== null && /^https?:///i.test(via.url)
+    ? `<a href="${e(via.url)}" rel="noopener noreferrer" target="_blank">${e(via.label)}</a>`
+    : e(via.label);
+  return `Found by search · via ${name}`;
+}
 
 export function renderJobs(view: {
   jobs: JobSummary[];
@@ -298,7 +311,7 @@ export function renderJobs(view: {
   const error = view.error ? `<div class="errbox">${e(view.error)}</div>` : "";
   const rows = view.jobs
     .map(
-      (j) => `<tr><td>${e(j.createdAt)}</td><td>${e(j.company)}</td><td>${e(j.role)}</td><td>${e(j.fit)}</td>
+      (j) => `<tr><td>${e(j.createdAt)}</td><td>${e(j.company)}</td><td>${e(j.role)}${j.foundVia ? `<div class="hint">${foundViaLine(j.foundVia)}</div>` : ""}</td><td>${e(j.fit)}</td>
 <td class="state">${e(j.state)}</td><td>${e(j.reason)}</td><td><a href="/jobs/${j.id}">Open</a></td></tr>`,
     )
     .join("");
@@ -664,6 +677,8 @@ export function renderJob(view: {
   canRetryPortal?: boolean;
   /** Why an otherwise available "Retry portal once" is held back: practice mode, or portal apply switched off. */
   retryPortalHeldBack?: "practice" | "off" | null;
+  /** Set when auto search found this job. */
+  foundVia?: FoundVia | null;
   error?: string;
 }): string {
   const { job, triage } = view;
@@ -740,7 +755,7 @@ export function renderJob(view: {
     `Job ${id}`,
     `<h1>Job ${id}</h1>${error}
 <p>State: <span class="state">${e(job.state)}</span>${job.reason ? ` - ${e(job.reason)}` : ""}<br>
-Created: ${e(job.createdAt)}${job.sourceUrl ? `<br>Source: ${safeLink(job.sourceUrl)}` : ""}</p>
+Created: ${e(job.createdAt)}${job.sourceUrl ? `<br>Source: ${safeLink(job.sourceUrl)}` : ""}${view.foundVia ? `<br>${foundViaLine(view.foundVia)}` : ""}</p>
 ${portalNote}${unconfirmedNote}${action}${t}
 <h2>Applications</h2>${apps}
 <h2>Source text</h2><pre>${e(job.sourceText)}</pre>`,

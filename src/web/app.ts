@@ -30,11 +30,17 @@ import {
 } from "../pipeline/processJob.js";
 import { portalActive } from "../pipeline/portal.js";
 import { addResume, loadProfile, resumePath, saveProfile } from "../profile/store.js";
+import { resolveCompanies } from "../search/companies.js";
+import type { SearchRepo } from "../search/repo.js";
+import type { SearchScheduler } from "../search/scheduler.js";
+import { deriveSearchTerms } from "../search/terms.js";
 import { getPairingCode, rotatePairingCode } from "../telegram/pairing.js";
 import { createTelegramState } from "../telegram/state.js";
 import { INTAKE_PATH, mountIntakeApi } from "./api.js";
 import { createExtensionGuards } from "./extensionGuards.js";
 import { PORTAL_REPORT_PATH, mountPortalApi, type PortalApiDeps } from "./portalApi.js";
+import { parseSearchForm, searchFormFromSettings, type SearchFormValues } from "./searchForm.js";
+import { renderSearch, sourceLabel } from "./searchViews.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
 import {
   renderJob,
@@ -42,6 +48,7 @@ import {
   renderLogins,
   renderReveal,
   renderSetup,
+  type FoundVia,
   type JobSummary,
   type PortalHandoff,
   type PortalWait,
@@ -54,6 +61,8 @@ export type AppDeps = PipelineDeps & {
   allowedHosts: string[];
   /** The portal task queue and its decision function. Without it the /api/portal routes are not mounted. */
   portal?: PortalApiDeps;
+  /** Auto search storage and timer. Without it the Search page still saves settings, but "Search now" is refused. */
+  search?: { repo: SearchRepo; scheduler: SearchScheduler };
 };
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -92,7 +101,7 @@ function readTriage(job: JobRow): Triage | null {
   }
 }
 
-function summarise(job: JobRow): JobSummary {
+function summarise(job: JobRow, foundVia: FoundVia | null): JobSummary {
   const triage = readTriage(job);
   return {
     id: job.id,
@@ -102,7 +111,18 @@ function summarise(job: JobRow): JobSummary {
     fit: triage ? String(Math.round(triage.fitScore)) : "",
     state: job.state,
     reason: job.reason ?? "",
+    foundVia,
   };
+}
+
+/** The listing's host, for a found job whose search record is missing. */
+function hostOf(url: string | null): string | null {
+  if (url === null) return null;
+  try {
+    return new URL(url).hostname || null;
+  } catch {
+    return null;
+  }
 }
 
 function parseId(raw: string): number | null {
@@ -249,10 +269,18 @@ export function createApp(deps: AppDeps): Hono {
     );
   }
 
+  /** D2 attribution for a job auto search found: the board's name and its listing page. Null for any other job. */
+  function foundViaOf(job: JobRow): FoundVia | null {
+    if (job.origin !== "search") return null;
+    const hit = (deps.search?.repo ?? deps.searchHits)?.hitForJob(job.id) ?? null;
+    if (hit !== null) return { label: hit.listing.sourceLabel, url: hit.listing.url };
+    return { label: hostOf(job.sourceUrl) ?? "a job board", url: job.sourceUrl };
+  }
+
   function jobsPage(c: Context, opts: { error?: string; text?: string; status?: 200 | 400 } = {}) {
     return c.html(
       renderJobs({
-        jobs: deps.repo.list().map(summarise),
+        jobs: deps.repo.list().map((job) => summarise(job, foundViaOf(job))),
         practiceMode: deps.getSettings().practiceMode,
         ...(opts.error !== undefined ? { error: opts.error } : {}),
         ...(opts.text !== undefined ? { text: opts.text } : {}),
@@ -297,11 +325,76 @@ export function createApp(deps: AppDeps): Hono {
         portalWait: portalWaitOf(job),
         canRetryPortal: retryPortalAllowed && retryPortalHeldBack === null,
         retryPortalHeldBack,
+        foundVia: foundViaOf(job),
         ...(opts.error !== undefined ? { error: opts.error } : {}),
       }),
       opts.status ?? 200,
     );
   }
+
+  const RECENT_FINDS = 50;
+
+  function searchPage(
+    c: Context,
+    opts: { form?: SearchFormValues; errors?: FieldErrors; notice?: string; error?: string; status?: 200 | 400 | 503 } = {},
+  ) {
+    const settings = deps.getSettings();
+    const search = settings.search;
+    // Placeholders show what an empty list falls back to; regions follow the locations that apply.
+    const fromProfile = deriveSearchTerms(deps.getProfile(), { ...search, roles: [], locations: [], regions: [] });
+    const regions = deriveSearchTerms(deps.getProfile(), { ...search, regions: [] }).regions;
+    const runtime = deps.search;
+    return c.html(
+      renderSearch({
+        form: opts.form ?? searchFormFromSettings(settings),
+        errors: opts.errors ?? {},
+        ...(opts.notice !== undefined ? { notice: opts.notice } : {}),
+        ...(opts.error !== undefined ? { error: opts.error } : {}),
+        placeholders: {
+          roles: fromProfile.roles,
+          locations: fromProfile.locations,
+          regions,
+          excludeKeywords: [],
+        },
+        needsWebSearch: search.webSearch.enabled ? [] : resolveCompanies(search.companies).needsWebSearch,
+        sources: (runtime?.repo.listSourceStates() ?? []).map((s) => ({ ...s, label: sourceLabel(s.sourceId, search.boards) })),
+        finds: runtime?.repo.recentHits(RECENT_FINDS) ?? [],
+        available: runtime !== undefined,
+        running: runtime?.scheduler.isRunning() ?? false,
+      }),
+      opts.status ?? 200,
+    );
+  }
+
+  app.get("/search", (c) => {
+    const notice =
+      c.req.query("saved") === "1"
+        ? "Saved."
+        : c.req.query("started") === "1"
+          ? "Search started. Refresh this page in a minute to see what it found."
+          : c.req.query("busy") === "1"
+            ? "A search is already running. Wait for it to finish, then try again."
+            : undefined;
+    return searchPage(c, notice !== undefined ? { notice } : {});
+  });
+
+  app.post("/search", async (c) => {
+    const parsed = parseSearchForm(await c.req.parseBody(), deps.getSettings());
+    if (!parsed.ok) return searchPage(c, { form: parsed.form, errors: parsed.errors, status: 400 });
+    saveSettings(deps.paths, parsed.settings);
+    return c.redirect("/search?saved=1");
+  });
+
+  app.post("/search/run", (c) => {
+    const runtime = deps.search;
+    if (runtime === undefined) {
+      return searchPage(c, { error: "Auto search is not running in this app, so it cannot search now.", status: 503 });
+    }
+    if (runtime.scheduler.isRunning()) return c.redirect("/search?busy=1");
+    // The scheduler logs a failed run by error class and rejects; nothing waits on it here.
+    void runtime.scheduler.runNow().catch(() => undefined);
+    return c.redirect("/search?started=1");
+  });
 
   app.get("/", (c) => {
     const ready = loadSecrets(deps.paths) !== null && loadProfile(deps.paths) !== null;

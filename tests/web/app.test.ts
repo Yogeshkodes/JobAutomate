@@ -16,6 +16,9 @@ import type { FetchFn } from "../../src/intake/intake.js";
 import { NO_RESUME_QUESTION, processJob, type PipelineDeps } from "../../src/pipeline/processJob.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 import { addResume, loadProfile, saveProfile } from "../../src/profile/store.js";
+import { SearchRepo } from "../../src/search/repo.js";
+import type { SearchScheduler } from "../../src/search/scheduler.js";
+import type { Listing } from "../../src/search/types.js";
 import { createApp, runDailySweep } from "../../src/web/app.js";
 
 const API_KEY = "sk-ant-test-1234567890";
@@ -91,6 +94,8 @@ type Opts = {
   profile?: boolean;
   resume?: boolean;
   settings?: Partial<Settings>;
+  /** Passes the auto search repo and an idle scheduler to the app. */
+  search?: boolean;
 };
 
 function setup(opts: Opts = {}) {
@@ -102,7 +107,9 @@ function setup(opts: Opts = {}) {
   if (opts.resume !== false && opts.profile !== false) addResume(paths, "General", "cv.pdf", new Uint8Array([1, 2, 3]));
   saveSettings(paths, { ...DEFAULT_SETTINGS, practiceMode: true, ...opts.settings });
 
-  const repo = new JobRepo(openDb(":memory:"));
+  const db = openDb(":memory:");
+  const repo = new JobRepo(db);
+  const searchRepo = new SearchRepo(db);
   const ai = new FakeAi(baseTriage());
   const sender = new FakeSender();
   const fetched: string[] = [];
@@ -129,9 +136,16 @@ function setup(opts: Opts = {}) {
     onSecretsChanged: (s) => changed.push(s),
     allowedHosts: [HOST, "localhost:4477"],
   };
-  const app = createApp(deps);
-  return { app, deps, paths, repo, ai, sender, fetched, changed };
+  const app = createApp(opts.search ? { ...deps, searchHits: searchRepo, search: { repo: searchRepo, scheduler: idleScheduler } } : deps);
+  return { app, deps, paths, repo, searchRepo, ai, sender, fetched, changed };
 }
+
+const idleScheduler: SearchScheduler = {
+  start: () => {},
+  runNow: async () => null,
+  stop: async () => {},
+  isRunning: () => false,
+};
 
 function req(app: ReturnType<typeof createApp>, url: string, init: RequestInit = {}, host: string = HOST) {
   const headers = new Headers(init.headers);
@@ -2026,5 +2040,47 @@ describe("browser help on the job page", () => {
 
     expect(html).toContain("npx playwright install chromium");
     expect(html).toContain("Retry");
+  });
+});
+
+describe("found jobs", () => {
+  const found: Listing = {
+    source: "himalayas",
+    sourceLabel: "Himalayas",
+    externalId: "hm-42",
+    url: "https://himalayas.app/companies/acme/jobs/react-developer",
+    applyUrl: "https://acme.example/apply",
+    company: "Acme",
+    title: "React Developer",
+    location: "Worldwide",
+    remote: true,
+    postedAt: "2026-12-01T00:00:00.000Z",
+    text: "Build React apps.",
+    applyPolicy: "listing_only",
+  };
+
+  test('the jobs list and job page show "via Himalayas" with the listing link for a found job', async () => {
+    const { app, repo, searchRepo } = setup({ search: true });
+    const job = repo.insertJob({ sourceKind: "url", sourceText: "Build React apps.", sourceUrl: found.url, origin: "search" });
+    const hit = searchRepo.recordHit(found, "admitted", null, makeDedupKey("Acme", "React Developer"));
+    searchRepo.updateHit(hit.id, { jobId: job.id });
+
+    const link = `<a href="${found.url}" rel="noopener noreferrer" target="_blank">Himalayas</a>`;
+    const list = await (await req(app, "/jobs")).text();
+    expect(list).toContain(`Found by search · via ${link}`);
+    const page = await (await req(app, `/jobs/${job.id}`)).text();
+    expect(page).toContain(`Found by search · via ${link}`);
+  });
+
+  test("a shared job shows no search attribution", async () => {
+    const { app, repo } = setup({ search: true });
+    const job = repo.insertJob({ sourceKind: "url", sourceText: POST, sourceUrl: "https://acme.example/jobs/1" });
+    expect(await (await req(app, "/jobs")).text()).not.toContain("Found by search");
+    expect(await (await req(app, `/jobs/${job.id}`)).text()).not.toContain("Found by search");
+  });
+
+  test("every page links to Search", async () => {
+    const { app } = setup();
+    expect(await (await req(app, "/jobs")).text()).toContain('<a href="/search">Search</a>');
   });
 });
