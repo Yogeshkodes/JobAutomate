@@ -85,9 +85,18 @@ export class Gatherer {
   private unchanged = 0;
   private failure: ConnectorResult | null = null;
 
-  /** Fetches a URL. `unchanged`: 304, skip this request only; `stop`: the whole run ends here. */
-  async get(http: SearchHttp, url: string, accept: string): Promise<{ text: string } | "unchanged" | "stop"> {
-    return this.take(await http.get(url, { accept, conditional: true }));
+  /**
+   * Fetches a URL. `unchanged`: 304, skip this request only; `stop`: the whole run ends here. A conditional GET
+   * (the default) sends the stored ETag / Last-Modified back; pass `conditional: false` for a request whose
+   * answer must always be read.
+   */
+  async get(
+    http: SearchHttp,
+    url: string,
+    accept: string,
+    opts: { conditional?: boolean } = {},
+  ): Promise<{ text: string } | "unchanged" | "stop"> {
+    return this.take(await http.get(url, { accept, conditional: opts.conditional ?? true }));
   }
 
   /** POSTs a JSON body; the results mean the same as for `get`. */

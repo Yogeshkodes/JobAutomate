@@ -569,3 +569,15 @@ describe("webFindToListing", () => {
     expect(webFindToListing({ url: "https://x.example/a", title: "T", company: null }, "t").company).toBe("");
   });
 });
+
+describe("SDK retries and the daily budget", () => {
+  test("every search request turns SDK retries off, so a retried attempt can never spend searches we do not count", async () => {
+    const s = setup();
+    s.create.mockResolvedValueOnce(
+      reply({ content: [resultBlock(["https://jobs.example.com/1"]), textBlock("JOB https://jobs.example.com/1 | Acme | Dev")] }),
+    );
+    await s.ai.findJobs(GENERAL, s.terms);
+    expect(s.create).toHaveBeenCalledTimes(1);
+    expect(s.create.mock.calls[0]?.[1]).toMatchObject({ maxRetries: 0 });
+  });
+});

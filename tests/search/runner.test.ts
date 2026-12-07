@@ -10,7 +10,7 @@ import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
 import { openDb } from "../../src/db/db.js";
 import { JobRepo } from "../../src/db/jobs.js";
 import type { JobInput } from "../../src/intake/intake.js";
-import { exclusive, processJob, type PipelineDeps } from "../../src/pipeline/processJob.js";
+import { PipelineClosedError, exclusive, processJob, type PipelineDeps } from "../../src/pipeline/processJob.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 import { addResume, loadProfile } from "../../src/profile/store.js";
 import type { Connector, ConnectorContext, ConnectorResult } from "../../src/search/connectors/types.js";
@@ -854,5 +854,150 @@ describe("web search", () => {
     const c = t.state.clock;
     const day = `${c.getFullYear()}-${String(c.getMonth() + 1).padStart(2, "0")}-${String(c.getDate()).padStart(2, "0")}`;
     expect(t.searchRepo.meta(`websearch_used:${day}`)).toBe("2");
+  });
+});
+
+describe("a run whose listing loop did not finish", () => {
+  const FEED = "https://remoteok.com/api";
+
+  function threeListings(): Listing[] {
+    return [1, 2, 3].map((n) =>
+      listing({ externalId: `ro-${n}`, url: `https://remoteok.com/remote-jobs/ro-${n}`, company: `Acme ${n}` }),
+    );
+  }
+
+  /** A feed with an ETag: once validators are stored, the next conditional GET answers 304. */
+  function etagFeed(t: ReturnType<typeof setup>): void {
+    t.deps.http = {
+      get: async (url, opts) => {
+        if (opts?.conditional === true && t.searchRepo.validators(url)?.etag) return { kind: "not_modified" };
+        if (opts?.conditional === true) t.searchRepo.saveValidators(url, { etag: '"v1"', lastModified: null });
+        return { kind: "ok", status: 200, url, text: "[]", headers: { get: () => null } };
+      },
+      postJson: async () => {
+        throw new Error("not used");
+      },
+    };
+  }
+
+  function feedConnector(): FakeConnector {
+    return connector("remoteok", async (ctx) => {
+      const got = await ctx.http.get(FEED, { conditional: true });
+      if (got.kind === "not_modified") return { status: "not_modified", listings: [] };
+      return ok(threeListings());
+    });
+  }
+
+  function failSecondInsert(t: ReturnType<typeof setup>, error: () => Error) {
+    const real = t.repo.insertJob.bind(t.repo);
+    let calls = 0;
+    return vi.spyOn(t.repo, "insertJob").mockImplementation((input) => {
+      calls += 1;
+      if (calls === 2) throw error();
+      return real(input);
+    });
+  }
+
+  test("shutdown during admission forgets the source's validators, so the rest is admitted on the next run", async () => {
+    const t = setup({ connectors: [feedConnector()] });
+    etagFeed(t);
+    t.ai.triageResult = triage({ company: "Acme 1" });
+    const spy = failSecondInsert(t, () => new PipelineClosedError());
+
+    const first = await run(t);
+    expect(first.admittedJobIds).toHaveLength(1);
+    expect(t.searchRepo.validators(FEED)).toEqual({ etag: null, lastModified: null });
+
+    spy.mockRestore();
+    advance(t, 2 * DAY);
+    const second = await run(t);
+    expect(second.admittedJobIds).toHaveLength(2);
+    const admitted = t.searchRepo
+      .recentHits(10)
+      .filter((h) => h.status === "admitted")
+      .map((h) => h.externalId)
+      .sort();
+    expect(admitted).toEqual(["ro-1", "ro-2", "ro-3"]);
+  });
+
+  test("a recording error part way through forgets the validators too", async () => {
+    const t = setup({ connectors: [feedConnector()] });
+    etagFeed(t);
+    t.ai.triageResult = triage({ company: "Acme 1" });
+    const spy = failSecondInsert(t, () => new TypeError("disk full"));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const first = await run(t);
+    errors.mockRestore();
+    expect(first.sources[0]).toMatchObject({ status: "error" });
+    expect(t.searchRepo.validators(FEED)).toEqual({ etag: null, lastModified: null });
+
+    spy.mockRestore();
+    advance(t, 2 * DAY);
+    const second = await run(t);
+    expect(second.admittedJobIds).toHaveLength(2);
+  });
+
+  test("a run that finished keeps its validators", async () => {
+    const t = setup({ connectors: [feedConnector()] });
+    etagFeed(t);
+    await run(t);
+    expect(t.searchRepo.validators(FEED)).toEqual({ etag: '"v1"', lastModified: null });
+  });
+});
+
+describe("admission writes", () => {
+  test("a fresh listing's hit is written once, with its job id", async () => {
+    const t = setup({ connectors: [connector("remoteok", ok([listing()]))] });
+    const updates = vi.spyOn(t.searchRepo, "updateHit");
+    const summary = await run(t);
+    expect(summary.admittedJobIds).toHaveLength(1);
+    expect(updates).not.toHaveBeenCalled();
+    expect(t.searchRepo.hitForJob(summary.admittedJobIds[0] ?? 0)).toMatchObject({ status: "admitted" });
+  });
+
+  test("when the hit cannot be written the job row is rolled back, and the listing is admitted next run", async () => {
+    const t = setup({ connectors: [connector("remoteok", ok([listing()]))] });
+    const spy = vi.spyOn(t.searchRepo, "recordHit").mockImplementationOnce(() => {
+      throw new TypeError("disk full");
+    });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const first = await run(t);
+    errors.mockRestore();
+    expect(first.admittedJobIds).toEqual([]);
+    expect(t.repo.list()).toEqual([]);
+
+    spy.mockRestore();
+    advance(t, 2 * DAY);
+    const second = await run(t);
+    expect(second.admittedJobIds).toHaveLength(1);
+    expect(t.repo.list()).toHaveLength(1);
+  });
+});
+
+describe("a bad deferred listing", () => {
+  test("is marked failed and does not stop this run or later runs", async () => {
+    const listings = [1, 2].map((n) =>
+      listing({ externalId: `ro-${n}`, url: `https://remoteok.com/remote-jobs/ro-${n}`, company: `Acme ${n}` }),
+    );
+    const c = connector("remoteok", (_ctx, call) => ok(call === 1 ? listings : []));
+    const t = setup({ search: { maxNewJobsPerRun: 1 }, connectors: [c] });
+    t.ai.triageResult = triage({ company: "Acme 1" });
+    await run(t);
+    expect(t.searchRepo.deferredHits(10).map((h) => h.externalId)).toEqual(["ro-2"]);
+
+    // Admitting the deferred listing throws something unexpected (not a shutdown).
+    const spy = vi.spyOn(t.repo, "insertJob").mockImplementation(() => {
+      throw new TypeError("disk full");
+    });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    advance(t, 2 * DAY);
+    const second = await run(t);
+    errors.mockRestore();
+    spy.mockRestore();
+    expect(c.calls).toBe(2);
+    expect(second.sources.map((s) => s.id)).toEqual(["remoteok"]);
+    expect(t.searchRepo.deferredHits(10)).toEqual([]);
+    expect(t.searchRepo.recentHits(10).find((h) => h.externalId === "ro-2")).toMatchObject({ status: "failed" });
   });
 });

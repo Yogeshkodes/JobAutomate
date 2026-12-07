@@ -61,8 +61,18 @@ describe("outcomeToResult", () => {
 
   test.each<[string, HttpOutcome, object]>([
     ["not_modified", { kind: "not_modified" }, { status: "not_modified", listings: [] }],
-    ["robots", { kind: "blocked", why: "robots" }, { status: "blocked_robots", listings: [] }],
-    ["content signal", { kind: "blocked", why: "content_signal" }, { status: "blocked_robots", listings: [] }],
+    ["robots", { kind: "blocked", why: "robots" }, { status: "blocked_robots", listings: [], detail: "disallowed" }],
+    [
+      "robots unreadable",
+      { kind: "blocked", why: "robots_unreadable" },
+      { status: "blocked_robots", listings: [], detail: "unreadable" },
+    ],
+    ["crawl delay", { kind: "blocked", why: "crawl_delay" }, { status: "blocked_robots", listings: [], detail: "crawl_delay" }],
+    [
+      "content signal",
+      { kind: "blocked", why: "content_signal" },
+      { status: "blocked_robots", listings: [], detail: "content_signal" },
+    ],
     ["forbidden", { kind: "blocked", why: "forbidden" }, { status: "blocked", listings: [] }],
     ["linkedin", { kind: "blocked", why: "linkedin" }, { status: "blocked", listings: [] }],
     ["rate limit", { kind: "rate_limited", retryAfterMs: 90_000 }, { status: "rate_limited", listings: [], retryAfterMs: 90_000 }],
@@ -187,7 +197,7 @@ describe("remotive", () => {
 
   test("stays idle when robots.txt blocks the API: blocked_robots from the HTTP outcome", async () => {
     const { http, requests } = fakeHttp(() => ({ kind: "blocked", why: "robots" }));
-    expect(await remotiveConnector().fetch(ctx(http))).toEqual({ status: "blocked_robots", listings: [] });
+    expect(await remotiveConnector().fetch(ctx(http))).toEqual({ status: "blocked_robots", listings: [], detail: "disallowed" });
     expect(requests).toEqual([url]);
   });
 
@@ -608,8 +618,17 @@ describe("every connector maps non-ok HTTP outcomes", () => {
     });
 
     test("a robots block gives blocked_robots", async () => {
-      expect(await run({ kind: "blocked", why: "robots" })).toEqual({ status: "blocked_robots", listings: [] });
-      expect(await run({ kind: "blocked", why: "content_signal" })).toEqual({ status: "blocked_robots", listings: [] });
+      expect(await run({ kind: "blocked", why: "robots" })).toEqual({ status: "blocked_robots", listings: [], detail: "disallowed" });
+      expect(await run({ kind: "blocked", why: "robots_unreadable" })).toEqual({
+        status: "blocked_robots",
+        listings: [],
+        detail: "unreadable",
+      });
+      expect(await run({ kind: "blocked", why: "content_signal" })).toEqual({
+        status: "blocked_robots",
+        listings: [],
+        detail: "content_signal",
+      });
     });
 
     test("a 403 gives blocked", async () => {
@@ -631,5 +650,120 @@ describe("every connector maps non-ok HTTP outcomes", () => {
         expect(requests).toHaveLength(1);
       }
     });
+  });
+});
+
+describe("optional fields that arrive as null", () => {
+  // A live API may send `null` where a field is empty; the job must still be read, not skipped.
+  const cases: [string, () => Connector, unknown][] = [
+    [
+      "remotive",
+      () => remotiveConnector(),
+      {
+        jobs: [
+          {
+            id: 1,
+            url: "https://remotive.com/remote-jobs/software-dev/backend-engineer-1",
+            title: "Backend Engineer",
+            company_name: "Acme",
+            candidate_required_location: null,
+            publication_date: null,
+            description: null,
+          },
+        ],
+      },
+    ],
+    [
+      "remoteok",
+      () => remoteOkConnector(),
+      [
+        { legal: "notice" },
+        {
+          id: "9",
+          position: "Backend Engineer",
+          company: "Acme",
+          url: "https://remoteok.com/remote-jobs/9",
+          description: null,
+          location: null,
+          apply_url: null,
+          date: null,
+          epoch: null,
+        },
+      ],
+    ],
+    [
+      "himalayas",
+      () => himalayasConnector(),
+      {
+        total_count: null,
+        totalCount: null,
+        limit: null,
+        jobs: [
+          {
+            title: "Backend Engineer",
+            companyName: "Acme",
+            guid: "https://himalayas.app/companies/acme/jobs/backend-engineer",
+            applicationLink: null,
+            locationRestrictions: null,
+            description: null,
+            excerpt: null,
+            pubDate: null,
+          },
+        ],
+      },
+    ],
+    [
+      "jobicy",
+      () => jobicyConnector(),
+      {
+        jobs: [
+          {
+            id: 5,
+            url: "https://jobicy.com/jobs/5-backend-engineer",
+            jobTitle: "Backend Engineer",
+            companyName: "Acme",
+            jobGeo: null,
+            jobDescription: null,
+            jobExcerpt: null,
+            pubDate: null,
+          },
+        ],
+      },
+    ],
+    [
+      "arbeitnow",
+      () => arbeitnowConnector(),
+      {
+        data: [
+          {
+            slug: "backend-engineer-acme",
+            company_name: "Acme",
+            title: "Backend Engineer",
+            url: "https://www.arbeitnow.com/jobs/companies/acme/backend-engineer-acme",
+            description: null,
+            remote: null,
+            location: null,
+            created_at: null,
+          },
+        ],
+        links: { next: null },
+      },
+    ],
+  ];
+
+  test.each(cases)("%s keeps a job whose optional fields are null", async (_id, make, body) => {
+    const { http } = fakeHttp(() => ok(JSON.stringify(body)));
+    const result = await make().fetch(ctx(http));
+    expect(result.status).toBe("ok");
+    expect(result.listings).toHaveLength(1);
+    expect(result.listings[0]).toMatchObject({ title: "Backend Engineer", company: "Acme", text: "", postedAt: null });
+  });
+});
+
+describe("jobicy role cap", () => {
+  test("sends at most 3 roles, like the other boards", async () => {
+    const { http, requests } = fakeHttp(() => "jobicy.json");
+    await jobicyConnector().fetch(ctx(http, { roles: ["Backend Engineer", "Frontend Developer", "Data Analyst", "QA Engineer", "SRE"] }));
+    expect(query(requests[0] ?? "").get("tag")).toBe("Backend Engineer,Frontend Developer,Data Analyst");
   });
 });

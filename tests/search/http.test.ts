@@ -253,7 +253,7 @@ describe("addresses on this machine or its network", () => {
       allowPrivate: false,
       fetchImpl: routes({ "https://jobs.example.com/robots.txt": { status: 302, location: "http://127.0.0.1/robots.txt" } }),
     });
-    expect(await s.http.get("https://jobs.example.com/a")).toEqual({ kind: "blocked", why: "robots" });
+    expect(await s.http.get("https://jobs.example.com/a")).toEqual({ kind: "blocked", why: "robots_unreadable" });
     expect(s.seenUrls.filter(isPrivateRequest)).toEqual([]);
   });
 });
@@ -283,8 +283,8 @@ describe("robots.txt", () => {
   test("robots 500 blocks for now, and is tried again after an hour", async () => {
     server.robotsStatus = 500;
     const s = setup();
-    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots" });
-    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots" });
+    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots_unreadable" });
+    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots_unreadable" });
     expect(robotsRequests()).toHaveLength(1);
     expect(server.requests.some((r) => r.url === "/status/200")).toBe(false);
 
@@ -299,7 +299,7 @@ describe("robots.txt", () => {
       fetchImpl: (url, init) =>
         url.endsWith("/robots.txt") ? Promise.reject(new Error("boom")) : realFetch(url, init),
     });
-    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots" });
+    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots_unreadable" });
     expect(s.repo.robots(new URL(server.url("/")).origin)?.status).toBe(0);
   });
 
@@ -312,14 +312,14 @@ describe("robots.txt", () => {
   test("robots 429 blocks for now", async () => {
     server.robotsStatus = 429;
     const s = setup();
-    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots" });
+    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots_unreadable" });
   });
 
   test("a stored robots.txt answer of 3xx is unreadable on the cached path too (blocks, never fails open)", async () => {
     const s = setup();
     const origin = new URL(server.url("/")).origin;
     s.repo.saveRobots(origin, { status: 302, body: null, fetchedAt: new Date(s.clock()).toISOString() });
-    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots" });
+    expect(await s.http.get(server.url("/status/200"))).toEqual({ kind: "blocked", why: "robots_unreadable" });
     expect(server.requests).toHaveLength(0);
     // Unreadable answers are retried after an hour, like a 5xx.
     s.advance(61 * 60_000);
@@ -445,7 +445,7 @@ describe("per-host gap", () => {
           return stubFetch(`User-agent: *\nCrawl-delay: ${delay}`, () => okPage("hi"))(url, init);
         },
       });
-      expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "robots" });
+      expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "crawl_delay" });
       expect(calls).toEqual(["https://example.test/robots.txt"]);
       expect(s.sleeps.every((ms) => Number.isFinite(ms) && ms <= 60_000)).toBe(true);
     }
@@ -453,9 +453,9 @@ describe("per-host gap", () => {
 
   test("an old huge Crawl-delay never makes a later gap infinite", async () => {
     const s = setup({ fetchImpl: stubFetch("User-agent: *\nCrawl-delay: 1e308", () => okPage("hi")) });
-    expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "robots" });
+    expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "crawl_delay" });
     s.advance(25 * 3_600_000); // robots.txt expired: fetched again, still behind the remembered delay
-    expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "robots" });
+    expect(await s.http.get("https://example.test/a")).toEqual({ kind: "blocked", why: "crawl_delay" });
     expect(s.sleeps.every((ms) => Number.isFinite(ms) && ms <= 60_000)).toBe(true);
   });
 

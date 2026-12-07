@@ -11,7 +11,7 @@ const MAX_PAGES = 2;
 
 const PageSchema = z.looseObject({
   data: z.array(z.unknown()),
-  links: z.looseObject({ next: z.string().nullable().optional() }).optional(),
+  links: z.looseObject({ next: z.string().nullish() }).nullish(),
 });
 
 const JobSchema = z.looseObject({
@@ -19,10 +19,10 @@ const JobSchema = z.looseObject({
   company_name: z.string(),
   title: z.string(),
   url: z.string(),
-  description: z.string().optional(),
-  remote: z.boolean().optional(),
-  location: z.string().optional(),
-  created_at: z.union([z.string(), z.number()]).optional(),
+  description: z.string().nullish(),
+  remote: z.boolean().nullish(),
+  location: z.string().nullish(),
+  created_at: z.union([z.string(), z.number()]).nullish(),
 });
 
 export function arbeitnowConnector(opts?: ConnectorOptions): Connector {

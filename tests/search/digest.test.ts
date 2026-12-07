@@ -475,3 +475,53 @@ describe("TelegramRuntime.sendText", () => {
     await unpaired.runtime.stop();
   });
 });
+
+describe("a job is listed in one sent digest only", () => {
+  const local = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute);
+
+  test("a job that changes state after it was listed is not listed again", async () => {
+    const s = setup();
+    const job = s.found({ company: "Acme", role: "React Developer", fit: 82, state: "ready", reason: "daily_cap" });
+    const sent: string[] = [];
+    const deps = (now: Date) => ({
+      repo: s.repo,
+      search: s.search,
+      getSettings: () => DEFAULT_SETTINGS,
+      send: async (text: string) => {
+        sent.push(text);
+        return true;
+      },
+      now: () => now,
+    });
+
+    expect(await runDigestIfDue(deps(local(7, 19, 30)))).toBe("sent");
+    expect(sent[0]).toContain(`/jobs/${job.id}`);
+
+    // The next day the parked job is sent: its updated_at moves past the mark, but it was already listed.
+    await new Promise((r) => setTimeout(r, 5));
+    s.repo.update(job.id, { state: "sent", reason: null });
+    expect(await runDigestIfDue(deps(local(8, 19, 30)))).toBe("nothing_new");
+    expect(sent).toHaveLength(1);
+
+    // A new job next to it is listed alone.
+    await new Promise((r) => setTimeout(r, 5));
+    const other = s.found({ company: "Beta", role: "Vue Developer", fit: 75 });
+    s.repo.update(job.id, { reason: "touched again" });
+    expect(await runDigestIfDue(deps(local(9, 19, 30)))).toBe("sent");
+    const bullets = (sent[1] ?? "").split("\n").filter((l) => l.startsWith("• "));
+    expect(bullets).toHaveLength(1);
+    expect(bullets[0]).toMatch(new RegExp(`/jobs/${other.id}$`));
+    expect(sent[1]).toContain("New job matches (1)");
+  });
+
+  test("a digest Telegram did not take marks no job as listed", async () => {
+    const s = setup();
+    const job = s.found({ fit: 82 });
+    const send = vi.fn(async (_text: string) => false);
+    const deps = { repo: s.repo, search: s.search, getSettings: () => DEFAULT_SETTINGS, send, now: () => local(7, 19, 30) };
+    expect(await runDigestIfDue(deps)).toBe("no_telegram");
+    send.mockImplementation(async () => true);
+    expect(await runDigestIfDue(deps)).toBe("sent");
+    expect(send.mock.calls[1]?.[0]).toContain(`/jobs/${job.id}`);
+  });
+});

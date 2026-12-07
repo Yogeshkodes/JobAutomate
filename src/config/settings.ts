@@ -25,7 +25,9 @@ const SearchSettingsSchema = z.object({
   maxNewJobsPerDay: z.number().int().min(1).max(300).default(60),
   sources: z
     .object({
-      remotive: z.boolean().default(true),
+      // Off by default: Remotive's robots.txt disallows /api/*, so it could only ever report "blocked by robots.txt".
+      // A settings file that already says true keeps it.
+      remotive: z.boolean().default(false),
       remoteok: z.boolean().default(true),
       himalayas: z.boolean().default(true),
       jobicy: z.boolean().default(true),

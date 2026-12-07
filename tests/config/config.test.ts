@@ -18,7 +18,7 @@ const SEARCH_DEFAULTS = {
   maxAgeDays: 14,
   maxNewJobsPerRun: 25,
   maxNewJobsPerDay: 60,
-  sources: { remotive: true, remoteok: true, himalayas: true, jobicy: true, arbeitnow: true, weworkremotely: true },
+  sources: { remotive: false, remoteok: true, himalayas: true, jobicy: true, arbeitnow: true, weworkremotely: true },
   boards: [],
   companies: [],
   webSearch: { enabled: false, maxSearchesPerDay: 10, generalSearchesPerRun: 3 },
@@ -103,6 +103,15 @@ describe("settings", () => {
 
   test("search settings default to off with the D13 values", () => {
     expect(DEFAULT_SETTINGS.search).toEqual(SEARCH_DEFAULTS);
+  });
+
+  test("Remotive is off by default (its robots.txt blocks its API), but a saved choice to keep it on is not rewritten", () => {
+    expect(DEFAULT_SETTINGS.search.sources.remotive).toBe(false);
+    fs.writeFileSync(p.settingsFile, JSON.stringify({ search: { enabled: true, sources: { remotive: true } } }));
+    const s = loadSettings(p);
+    expect(s.search.sources.remotive).toBe(true);
+    saveSettings(p, s);
+    expect(loadSettings(p).search.sources.remotive).toBe(true);
   });
 
   test("old settings files without search still load", () => {

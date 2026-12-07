@@ -117,9 +117,14 @@ export function workdayConnector(board: Board, opts?: ConnectorOptions): Connect
               continue;
             }
 
-            const detailGot = await gather.get(ctx.http, `${api}${path}`, "application/json");
+            // Only new listings get here, so a conditional GET gains nothing, and a 304 left over from a run
+            // that never recorded this listing would hide it for good. It is always read in full.
+            const detailGot = await gather.get(ctx.http, `${api}${path}`, "application/json", { conditional: false });
             if (detailGot === "stop") return gather.result();
-            if (detailGot === "unchanged") continue;
+            if (detailGot === "unchanged") {
+              gather.add(listing);
+              continue;
+            }
             const detail = DetailSchema.safeParse(parseJson(detailGot.text));
             if (!detail.success) {
               gather.badShape();

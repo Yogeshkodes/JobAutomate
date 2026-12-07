@@ -113,8 +113,10 @@ function duplicateReason(listing: Listing, repo: PipelineDeps["repo"]): string |
 
 /**
  * Turns a listing into a found job (D8), inside the pipeline queue so no run reads or writes jobs at
- * the same time. A deferred listing passes its stored hit, which is updated in one write (status and
- * job id together: the daily cap counts by the time the status was set).
+ * the same time. The job row and its hit are written in one transaction, so a failed hit write never
+ * leaves a job without its hit (the next run would call that listing a duplicate of the orphan). A
+ * deferred listing passes its stored hit, which is updated in one write (status and job id together:
+ * the daily cap counts by the time the status was set); a fresh hit is inserted with its job id.
  */
 async function admit(
   listing: Listing,
@@ -130,20 +132,18 @@ async function admit(
       return { status: "duplicate" as const, reason };
     }
     const input = listingToJobInput(listing);
-    const job = deps.pipeline.repo.insertJob({
-      sourceKind: "url",
-      sourceText: input.text,
-      sourceUrl: listing.url,
-      origin: "search",
+    const jobId = deps.search.transaction(() => {
+      const job = deps.pipeline.repo.insertJob({
+        sourceKind: "url",
+        sourceText: input.text,
+        sourceUrl: listing.url,
+        origin: "search",
+      });
+      if (existing) deps.search.updateHit(existing.id, { status: "admitted", reason: null, jobId: job.id });
+      else deps.search.recordHit(listing, "admitted", null, key, job.id);
+      return job.id;
     });
-    if (existing) {
-      deps.search.updateHit(existing.id, { status: "admitted", reason: null, jobId: job.id });
-    } else {
-      const hit = deps.search.recordHit(listing, "admitted", null, key);
-      // A fresh row already has the admitted status; only the job id is added, so updated_at stays.
-      deps.search.updateHit(hit.id, { jobId: job.id });
-    }
-    return { jobId: job.id };
+    return { jobId };
   });
 }
 
@@ -224,6 +224,15 @@ async function handleListing(raw: Listing, ctx: RunContext, existing: HitRow | n
   return "admitted";
 }
 
+/** A deferred hit that threw is taken out of the queue; if even that write fails, the run still goes on. */
+function markFailed(hit: HitRow, deps: SearchDeps): void {
+  try {
+    deps.search.updateHit(hit.id, { status: "failed", reason: "admit_error" });
+  } catch (err) {
+    console.error(`Marking a search result failed did not work (${errorClass(err)}).`);
+  }
+}
+
 /** Listings that were over a cap on an earlier run go first, oldest first (D8). */
 async function admitDeferred(ctx: RunContext): Promise<void> {
   const tried = new Set<number>();
@@ -234,7 +243,16 @@ async function admitDeferred(ctx: RunContext): Promise<void> {
     if (batch.length === 0) return;
     for (const hit of batch) {
       tried.add(hit.id);
-      const outcome = await handleListing(hit.listing, ctx, hit);
+      let outcome: HitOutcome;
+      try {
+        outcome = await handleListing(hit.listing, ctx, hit);
+      } catch (err) {
+        if (err instanceof PipelineClosedError) throw err;
+        // This hit is first in line on every run: left deferred, one bad row would stop every later search.
+        console.error(`Admitting a deferred search result failed (${errorClass(err)}).`);
+        markFailed(hit, ctx.deps);
+        continue;
+      }
       if (outcome === "deferred") return;
     }
   }
@@ -312,8 +330,9 @@ function isDue(state: SourceState | null, minIntervalMinutes: number, ctx: RunCo
 
 /**
  * The HTTP client saves a URL's ETag / Last-Modified as soon as the answer arrives, before the
- * connector has read it. When the connector then cannot read the answer, those validators are
- * wiped, or every later run would get "304 not modified" and never see the listings.
+ * connector has read it. When the connector then cannot read the answer, or the runner stops before
+ * every listing is recorded (shutdown, a write error), those validators are wiped, or every later run
+ * would get "304 not modified" and never see the listings.
  */
 function trackingHttp(http: SearchHttp): { http: SearchHttp; forget(repo: SearchRepo): void } {
   const asked = new Set<string>();
@@ -326,7 +345,12 @@ function trackingHttp(http: SearchHttp): { http: SearchHttp; forget(repo: Search
       postJson: (url, body) => http.postJson(url, body),
     },
     forget: (repo) => {
-      for (const url of asked) repo.saveValidators(url, { etag: null, lastModified: null });
+      // Called on failure paths: a write error here must not hide the error (or the shutdown) being handled.
+      try {
+        for (const url of asked) repo.saveValidators(url, { etag: null, lastModified: null });
+      } catch (err) {
+        console.error(`Forgetting search validators failed (${errorClass(err)}).`);
+      }
     },
   };
 }
@@ -347,7 +371,10 @@ async function runConnector(connector: Connector, ctx: RunContext): Promise<Sour
         prefilter(listing, ctx.terms, ctx.now).pass && !deps.search.hitSeen(listing.source, listing.externalId),
     });
   } catch (err) {
-    if (err instanceof PipelineClosedError) throw err;
+    if (err instanceof PipelineClosedError) {
+      tracked.forget(deps.search);
+      throw err;
+    }
     console.error(`A search source failed (${errorClass(err)}).`);
     threw = true;
     result = { status: "error", listings: [], detail: errorClass(err) };
@@ -362,6 +389,9 @@ async function runConnector(connector: Connector, ctx: RunContext): Promise<Sour
   try {
     for (const listing of result.listings) count(counts, await handleListing(listing, ctx, null));
   } catch (err) {
+    // The listings after this one were never recorded. With the validators kept, the next run would get
+    // "304 not modified" and never see them again, so they are wiped and the next run reads everything.
+    tracked.forget(deps.search);
     if (err instanceof PipelineClosedError) throw err;
     console.error(`Recording search results failed (${errorClass(err)}).`);
     status = "error";

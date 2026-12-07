@@ -3,7 +3,7 @@ import { DEFAULT_SETTINGS, type Settings } from "../config/settings.js";
 import type { JobRepo, JobRow, JobState } from "../db/jobs.js";
 import { buildConnectors } from "./connectors/index.js";
 import type { SearchRepo } from "./repo.js";
-import type { SourceId, SourceStatus } from "./types.js";
+import { REMOTE_SOURCE_IDS, type SourceId, type SourceStatus } from "./types.js";
 
 /**
  * The daily Telegram digest of jobs found by auto search (D12). Found jobs get no per-job outcome
@@ -39,6 +39,14 @@ export type DigestResult = "sent" | "not_due" | "nothing_new" | "no_telegram";
 export const DIGEST_SENT_KEY = "digest_sent_at";
 /** The newest `updated_at` the last sent digest covered; the next one lists only jobs changed after it. */
 export const DIGEST_SINCE_KEY = "digest_since";
+/**
+ * Set (to the send time) for every job a sent digest counted, as a match or as dropped. A job changes
+ * state after it was listed (parked for the daily cap today, sent tomorrow), which moves its
+ * `updated_at` past the mark; this keeps it out of every later digest.
+ */
+export function digestListedKey(jobId: number): string {
+  return `digest_listed:${jobId}`;
+}
 
 const EPOCH = new Date(0).toISOString();
 const MAX_CHARS = 4000;
@@ -76,9 +84,12 @@ function dropCode(reason: string | null): string {
   return code === "" ? "other" : code;
 }
 
-/** Names for the free boards and web search, taken from the connectors themselves. */
+/** Names for every free board (on by default or not) and web search, taken from the connectors themselves. */
 function defaultLabels(): Map<string, string> {
-  const labels = new Map<string, string>(buildConnectors(DEFAULT_SETTINGS.search).map((c) => [c.id, c.label]));
+  const allBoards = Object.fromEntries(REMOTE_SOURCE_IDS.map((id) => [id, true])) as Settings["search"]["sources"];
+  const labels = new Map<string, string>(
+    buildConnectors({ ...DEFAULT_SETTINGS.search, sources: allBoards }).map((c) => [c.id, c.label]),
+  );
   labels.set("websearch", WEB_SEARCH_LABEL);
   return labels;
 }
@@ -90,19 +101,25 @@ export function sourceLabelsFrom(search: Settings["search"]): (id: SourceId) => 
   return (id) => labels.get(id.toLowerCase()) ?? null;
 }
 
-function digestOf(jobs: JobRow[], deps: DigestDeps, sinceIso: string): DigestData | null {
-  const triaged = jobs.filter((job) => job.state !== "new").map((job) => ({ job, triage: readTriage(job) }));
+/** The digest, and the ids of the jobs it counts (marked listed once it is sent). */
+function digestOf(jobs: JobRow[], deps: DigestDeps, sinceIso: string): { data: DigestData; counted: number[] } | null {
+  const triaged = jobs
+    .filter((job) => job.state !== "new" && deps.search.meta(digestListedKey(job.id)) === null)
+    .map((job) => ({ job, triage: readTriage(job) }));
   if (!triaged.some((t) => t.triage !== null)) return null;
 
   const matches: DigestData["matches"] = [];
   const dropped: Record<string, number> = {};
+  const counted: number[] = [];
   for (const { job, triage } of triaged) {
     if (job.state === "dropped") {
       const code = dropCode(job.reason);
       dropped[code] = (dropped[code] ?? 0) + 1;
+      counted.push(job.id);
       continue;
     }
     if (triage === null || triage.fitScore < deps.fitThreshold) continue;
+    counted.push(job.id);
     matches.push({
       jobId: job.id,
       company: triage.company,
@@ -123,15 +140,15 @@ function digestOf(jobs: JobRow[], deps: DigestDeps, sinceIso: string): DigestDat
     if (label !== null) problemSources.push({ label, status: source.lastStatus });
   }
 
-  return { matches, dropped, filteredBeforeAi: deps.search.countSince("filtered", sinceIso), problemSources };
+  return { data: { matches, dropped, filteredBeforeAi: deps.search.countSince("filtered", sinceIso), problemSources }, counted };
 }
 
 /**
- * What the digest would say about found jobs that changed after `sinceIso`. Null when none of them
- * finished triage (jobs still `new` wait for a later digest).
+ * What the digest would say about found jobs that changed after `sinceIso` and that no sent digest
+ * counted yet. Null when none of them finished triage (jobs still `new` wait for a later digest).
  */
 export function buildDigest(deps: DigestDeps, sinceIso: string): DigestData | null {
-  return digestOf(deps.repo.listFoundSince(sinceIso), deps, sinceIso);
+  return digestOf(deps.repo.listFoundSince(sinceIso), deps, sinceIso)?.data ?? null;
 }
 
 function dropLabel(code: string): string {
@@ -183,9 +200,10 @@ export function digestDue(now: Date, digest: Settings["search"]["digest"], lastS
 }
 
 /**
- * Sends the digest when it is due and there is something to say. The sent time and the `since` mark
- * are stored only after `send` reports success, so a digest Telegram could not take stays due. A
- * `send` that throws (a network error) is passed on, also with nothing marked.
+ * Sends the digest when it is due and there is something to say. The sent time, the `since` mark and
+ * the per-job "listed" marks are stored only after `send` reports success, so a digest Telegram could
+ * not take stays due and lists the same jobs next time. A `send` that throws (a network error) is
+ * passed on, also with nothing marked.
  */
 export async function runDigestIfDue(deps: {
   repo: JobRepo;
@@ -201,17 +219,21 @@ export async function runDigestIfDue(deps: {
   const since = deps.search.meta(DIGEST_SINCE_KEY) ?? EPOCH;
   // Read once: the mark below covers exactly the rows this digest was built from.
   const jobs = deps.repo.listFoundSince(since);
-  const data = digestOf(
+  const digest = digestOf(
     jobs,
     { repo: deps.repo, search: deps.search, fitThreshold: settings.fitThreshold, sourceLabel: sourceLabelsFrom(settings.search) },
     since,
   );
-  if (data === null) return "nothing_new";
+  if (digest === null) return "nothing_new";
   // `updated_at` comes from the database clock, not `now`, so the mark is taken from the rows themselves.
   const mark = jobs.reduce((max, job) => (job.updatedAt > max ? job.updatedAt : max), since);
 
-  if (!(await deps.send(formatDigest(data)))) return "no_telegram";
-  deps.search.setMeta(DIGEST_SENT_KEY, now.toISOString());
-  deps.search.setMeta(DIGEST_SINCE_KEY, mark);
+  if (!(await deps.send(formatDigest(digest.data)))) return "no_telegram";
+  const sentAt = now.toISOString();
+  deps.search.transaction(() => {
+    for (const jobId of digest.counted) deps.search.setMeta(digestListedKey(jobId), sentAt);
+    deps.search.setMeta(DIGEST_SENT_KEY, sentAt);
+    deps.search.setMeta(DIGEST_SINCE_KEY, mark);
+  });
   return "sent";
 }

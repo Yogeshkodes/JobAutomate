@@ -13,9 +13,9 @@ const JobSchema = z.looseObject({
   url: z.string(),
   title: z.string(),
   company_name: z.string(),
-  candidate_required_location: z.string().optional(),
-  publication_date: z.string().optional(),
-  description: z.string().optional(),
+  candidate_required_location: z.string().nullish(),
+  publication_date: z.string().nullish(),
+  description: z.string().nullish(),
 });
 
 export function remotiveConnector(opts?: ConnectorOptions): Connector {

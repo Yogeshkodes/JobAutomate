@@ -432,7 +432,7 @@ describe("every connector maps a failed request without a crash", () => {
   ];
   const outcomes: [string, HttpOutcome, object][] = [
     ["304", { kind: "not_modified" }, { status: "not_modified", listings: [] }],
-    ["robots", { kind: "blocked", why: "robots" }, { status: "blocked_robots", listings: [] }],
+    ["robots", { kind: "blocked", why: "robots" }, { status: "blocked_robots", listings: [], detail: "disallowed" }],
     ["403", { kind: "blocked", why: "forbidden" }, { status: "blocked", listings: [] }],
     ["429", { kind: "rate_limited", retryAfterMs: 90_000 }, { status: "rate_limited", listings: [], retryAfterMs: 90_000 }],
     ["network", { kind: "error", code: "network" }, { status: "error", listings: [], detail: "network" }],
@@ -452,9 +452,8 @@ describe("buildConnectors", () => {
   });
   const ids = (list: Connector[]): string[] => list.map((c) => c.id);
 
-  test("the defaults give the six free boards in D1 order", () => {
+  test("the defaults give the free boards in D1 order, without Remotive (its robots.txt blocks its API)", () => {
     expect(ids(buildConnectors(DEFAULT_SETTINGS.search))).toEqual([
-      "remotive",
       "remoteok",
       "himalayas",
       "jobicy",
@@ -473,7 +472,7 @@ describe("buildConnectors", () => {
       },
     ];
     const settings = search({
-      sources: { ...DEFAULT_SETTINGS.search.sources, remoteok: false, arbeitnow: false },
+      sources: { ...DEFAULT_SETTINGS.search.sources, remotive: true, remoteok: false, arbeitnow: false },
       boards: [
         board("ashby", "marrow", "Marrow Analytics"),
         { ...board("lever", "off", "Off"), enabled: false },
@@ -505,6 +504,42 @@ describe("buildConnectors", () => {
 
   test("companies with no board add no connector", () => {
     const built = buildConnectors(search({ companies: [{ name: "L&T", enabled: true }] }));
-    expect(built).toHaveLength(6);
+    expect(built).toEqual(buildConnectors(DEFAULT_SETTINGS.search).map((c) => expect.objectContaining({ id: c.id })));
+  });
+});
+
+describe("workday detail requests", () => {
+  test("the detail GET is never conditional, so stored validators can never hide a new listing", async () => {
+    const asked: { url: string; conditional: boolean }[] = [];
+    const http: SearchHttp = {
+      async get(url, opts) {
+        asked.push({ url, conditional: opts?.conditional === true });
+        return ok(fixtureText("workday-detail.json"));
+      },
+      async postJson() {
+        return ok(fixtureText("workday-list.json"));
+      },
+    };
+    const result = await workdayConnector(WORKDAY).fetch(ctx(http));
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((a) => !a.conditional)).toBe(true);
+    expect(result.listings).toHaveLength(2);
+  });
+
+  test("a detail answer of 304 keeps the listing (without its description) instead of dropping it", async () => {
+    const http: SearchHttp = {
+      async get() {
+        return { kind: "not_modified" };
+      },
+      async postJson() {
+        return ok(fixtureText("workday-list.json"));
+      },
+    };
+    const result = await workdayConnector(WORKDAY).fetch(ctx(http));
+    expect(result.listings.map((l) => l.externalId)).toEqual([
+      "/job/Pune/Software-Engineer-II_R-1001",
+      "/job/Remote/Data-Analyst_R-1002",
+    ]);
+    expect(result.listings.every((l) => l.text === "")).toBe(true);
   });
 });

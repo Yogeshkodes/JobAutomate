@@ -198,16 +198,21 @@ async function runRequest(
   for (let resumed = 0; ; resumed += 1) {
     let res: Anthropic.Message;
     try {
-      res = await client.messages.create({
-        model,
-        max_tokens: MAX_TOKENS,
-        system: SYSTEM_RULES,
-        // A copy, because the loop below appends to messages after the call.
-        messages: [...messages],
-        // max_uses limits one API call, not the conversation: a resumed turn gets only what is left.
-        tools: [{ ...tool, max_uses: allowance - searchesUsed }],
-        output_config: { effort: "low" },
-      });
+      res = await client.messages.create(
+        {
+          model,
+          max_tokens: MAX_TOKENS,
+          system: SYSTEM_RULES,
+          // A copy, because the loop below appends to messages after the call.
+          messages: [...messages],
+          // max_uses limits one API call, not the conversation: a resumed turn gets only what is left.
+          tools: [{ ...tool, max_uses: allowance - searchesUsed }],
+          output_config: { effort: "low" },
+        },
+        // No SDK retries: an attempt that ran searches and then timed out would be billed, but only the
+        // retry's usage is reported, so the daily budget could be passed without our count seeing it.
+        { maxRetries: 0 },
+      );
     } catch (err) {
       throw new RequestFailure(err, searchesUsed);
     }

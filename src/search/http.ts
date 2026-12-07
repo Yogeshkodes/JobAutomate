@@ -22,7 +22,14 @@ export type HttpHeaders = { get(name: string): string | null };
 export type HttpOutcome =
   | { kind: "ok"; status: number; url: string; text: string; headers: HttpHeaders }
   | { kind: "not_modified" }
-  | { kind: "blocked"; why: "linkedin" | "private_host" | "robots" | "content_signal" | "forbidden" }
+  | {
+      kind: "blocked";
+      /**
+       * `robots`: robots.txt disallows the path. `robots_unreadable`: robots.txt could not be read (5xx, network,
+       * redirect trouble), so we stay out for now. `crawl_delay`: it asks for a longer Crawl-delay than we wait.
+       */
+      why: "linkedin" | "private_host" | "robots" | "robots_unreadable" | "crawl_delay" | "content_signal" | "forbidden";
+    }
   | { kind: "rate_limited"; retryAfterMs: number }
   | {
       kind: "error";
@@ -284,13 +291,13 @@ export function createSearchHttp(deps: SearchHttpDeps): SearchHttp {
 
   async function checkRobots(url: URL): Promise<Extract<HttpOutcome, { kind: "blocked" }> | null> {
     const rules = await robotsFor(url);
-    if (rules === null) return { kind: "blocked", why: "robots" };
+    if (rules === null) return { kind: "blocked", why: "robots_unreadable" };
     // ai-input=no: a host that refuses use as AI input is not read, because its text would go to Claude.
     if (contentSignals(rules, ROBOTS_AGENT)["ai-input"] === "no") return { kind: "blocked", why: "content_signal" };
     if (!robotsAllows(rules, ROBOTS_AGENT, `${url.pathname}${url.search}`)) return { kind: "blocked", why: "robots" };
     // The host asks for more patience than we will give, so we stay out instead of waiting (or waiting forever).
     const delay = crawlDelaySeconds(rules, ROBOTS_AGENT);
-    if (delay !== null && delay > MAX_CRAWL_DELAY_SECONDS) return { kind: "blocked", why: "robots" };
+    if (delay !== null && delay > MAX_CRAWL_DELAY_SECONDS) return { kind: "blocked", why: "crawl_delay" };
     return null;
   }
 

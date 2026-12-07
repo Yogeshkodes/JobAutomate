@@ -13,20 +13,20 @@ const PAGE_SIZE = 20;
 
 const PageSchema = z.looseObject({
   jobs: z.array(z.unknown()),
-  total_count: z.number().optional(),
-  totalCount: z.number().optional(),
-  limit: z.number().optional(),
+  total_count: z.number().nullish(),
+  totalCount: z.number().nullish(),
+  limit: z.number().nullish(),
 });
 
 const JobSchema = z.looseObject({
   title: z.string(),
   companyName: z.string(),
   guid: z.string(),
-  applicationLink: z.string().optional(),
-  locationRestrictions: z.array(z.unknown()).optional(),
-  description: z.string().optional(),
-  excerpt: z.string().optional(),
-  pubDate: z.union([z.string(), z.number()]).optional(),
+  applicationLink: z.string().nullish(),
+  locationRestrictions: z.array(z.unknown()).nullish(),
+  description: z.string().nullish(),
+  excerpt: z.string().nullish(),
+  pubDate: z.union([z.string(), z.number()]).nullish(),
 });
 
 export function himalayasConnector(opts?: ConnectorOptions): Connector {
@@ -77,7 +77,8 @@ export function himalayasConnector(opts?: ConnectorOptions): Connector {
             };
             gather.add(listing);
           }
-          const total = body.data.total_count ?? body.data.totalCount;
+          // A null count is the same as no count: page size decides when to stop.
+          const total = body.data.total_count ?? body.data.totalCount ?? undefined;
           const size = body.data.limit ?? PAGE_SIZE;
           if (body.data.jobs.length === 0) break;
           if (total !== undefined ? page * size >= total : body.data.jobs.length < size) break;

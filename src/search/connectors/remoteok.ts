@@ -11,11 +11,11 @@ const JobSchema = z.looseObject({
   position: z.string(),
   company: z.string(),
   url: z.string(),
-  description: z.string().optional(),
-  location: z.string().optional(),
-  apply_url: z.string().optional(),
-  date: z.string().optional(),
-  epoch: z.number().optional(),
+  description: z.string().nullish(),
+  location: z.string().nullish(),
+  apply_url: z.string().nullish(),
+  date: z.string().nullish(),
+  epoch: z.number().nullish(),
 });
 
 export function remoteOkConnector(opts?: ConnectorOptions): Connector {

@@ -9,16 +9,18 @@ import type { Connector } from "./types.js";
 // free-API apply links stay on Jobicy pages (listing_only, D2). Only explicitly closed jobs count as closed; this
 // feed lists open jobs only, so nothing is marked closed here.
 const MAX_ROLE_CHARS = 140;
+/** Like Himalayas and Workday: the first three roles only, so the tag list stays focused. */
+const MAX_ROLES = 3;
 
 const JobSchema = z.looseObject({
   id: z.union([z.string(), z.number()]),
   url: z.string(),
   jobTitle: z.string(),
   companyName: z.string(),
-  jobGeo: z.union([z.string(), z.array(z.unknown())]).optional(),
-  jobDescription: z.string().optional(),
-  jobExcerpt: z.string().optional(),
-  pubDate: z.string().optional(),
+  jobGeo: z.union([z.string(), z.array(z.unknown())]).nullish(),
+  jobDescription: z.string().nullish(),
+  jobExcerpt: z.string().nullish(),
+  pubDate: z.string().nullish(),
 });
 
 export function jobicyConnector(opts?: ConnectorOptions): Connector {
@@ -31,7 +33,8 @@ export function jobicyConnector(opts?: ConnectorOptions): Connector {
       // A comma would split one role into two tags, so it becomes a space.
       const tags = ctx.terms.roles
         .map((role) => role.replace(/,/g, " ").replace(/\s+/g, " ").trim())
-        .filter((role) => role !== "" && role.length <= MAX_ROLE_CHARS);
+        .filter((role) => role !== "" && role.length <= MAX_ROLE_CHARS)
+        .slice(0, MAX_ROLES);
       if (tags.length === 0) return { status: "no_search_terms", listings: [] };
 
       const url = new URL(`${base}/api/jobs`);

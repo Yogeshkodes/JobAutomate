@@ -77,14 +77,31 @@ export class SearchRepo {
     return row !== undefined;
   }
 
+  /**
+   * Runs `fn` in one transaction: everything it writes is kept, or nothing is. `fn` must be synchronous.
+   * The job repo shares this database, so job rows written inside are covered too.
+   */
+  transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN");
+    let result: T;
+    try {
+      result = fn();
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    this.db.exec("COMMIT");
+    return result;
+  }
+
   /** Records a listing once; a second insert of the same (source, externalId) throws (UNIQUE). */
-  recordHit(listing: Listing, status: HitStatus, reason: string | null, dedupKey: string): HitRow {
+  recordHit(listing: Listing, status: HitStatus, reason: string | null, dedupKey: string, jobId: number | null = null): HitRow {
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
         `INSERT INTO search_hits (source, external_id, url, apply_url, company, title, location, remote, posted_at,
-           dedup_key, apply_policy, listing_json, status, reason, found_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           dedup_key, apply_policy, listing_json, status, reason, job_id, found_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         listing.source,
@@ -101,6 +118,7 @@ export class SearchRepo {
         JSON.stringify(listing),
         status,
         reason,
+        jobId,
         now,
         now,
       );

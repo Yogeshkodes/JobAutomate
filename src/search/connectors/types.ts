@@ -25,6 +25,16 @@ export type Connector = {
   fetch(ctx: ConnectorContext): Promise<ConnectorResult>;
 };
 
+type BlockedWhy = Extract<HttpOutcome, { kind: "blocked" }>["why"];
+
+/** The robots.txt reasons, as the source's detail code. Any other block is a plain `blocked`. */
+const ROBOTS_DETAIL: Partial<Record<BlockedWhy, string>> = {
+  robots: "disallowed",
+  robots_unreadable: "unreadable",
+  crawl_delay: "crawl_delay",
+  content_signal: "content_signal",
+};
+
 /** Maps a non-ok HTTP outcome to a connector result; an ok outcome is the caller's to read, so it gives null. */
 export function outcomeToResult(outcome: HttpOutcome): ConnectorResult | null {
   switch (outcome.kind) {
@@ -32,11 +42,13 @@ export function outcomeToResult(outcome: HttpOutcome): ConnectorResult | null {
       return null;
     case "not_modified":
       return { status: "not_modified", listings: [] };
-    case "blocked":
-      return {
-        status: outcome.why === "robots" || outcome.why === "content_signal" ? "blocked_robots" : "blocked",
-        listings: [],
-      };
+    case "blocked": {
+      // One status for scheduling; the detail tells the user why robots.txt keeps us out.
+      const robotsDetail = ROBOTS_DETAIL[outcome.why];
+      return robotsDetail === undefined
+        ? { status: "blocked", listings: [] }
+        : { status: "blocked_robots", listings: [], detail: robotsDetail };
+    }
     case "rate_limited":
       return { status: "rate_limited", listings: [], retryAfterMs: outcome.retryAfterMs };
     case "error":
