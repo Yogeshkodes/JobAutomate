@@ -48,6 +48,7 @@ import type { MessageRef, TelegramState } from "./state.js";
  * - sent / practiced / dropped / failed / expired: a short outcome, only for jobs Telegram already
  *   knows: those with a remembered message (a question, a hand-off, or the bot's own intake summary).
  *   A job with a portal result is always reported, since the extension works on it outside the chat.
+ *   A job found by auto search gets no outcome message at all (D12): the daily digest lists it.
  *
  * Each job gets one message per state it enters: the key of what was last sent is stored, so a
  * re-run that ends on the same question or the same hand-off sends nothing. Sending is best effort
@@ -335,6 +336,8 @@ export function createNotifier(deps: NotifierDeps): TelegramNotifier {
     }
     if (job.state === "expired") return { kind: "expired", key: "x:expired" };
     if (job.state === "sent" || job.state === "practiced" || job.state === "dropped" || job.state === "failed") {
+      // D12: a found job's outcome goes into the daily digest instead of its own message.
+      if (job.origin === "search") return { kind: "none" };
       return { kind: "outcome", key: `o:${job.state}:${job.reason ?? ""}` };
     }
     return { kind: "none" };

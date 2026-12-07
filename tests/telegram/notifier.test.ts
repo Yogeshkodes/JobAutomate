@@ -222,8 +222,8 @@ function factCheckJob(h: H): JobRow {
 }
 
 /** A job the form channel handed over, with the prepared answers of its last form attempt. */
-function handoffJob(h: H): JobRow {
-  const job = h.repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null });
+function handoffJob(h: H, origin: JobRow["origin"] = "user"): JobRow {
+  const job = h.repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null, origin });
   h.repo.recordApplication({
     jobId: job.id,
     channel: "form",
@@ -777,6 +777,88 @@ describe("outcome messages", () => {
     expect(h.client.sent).toHaveLength(1);
     expect(lastSent(h).text).toMatch(/expired/i);
     expect(lastSent(h).text).toContain(`job ${known.id}`);
+  });
+});
+
+describe("found jobs (D12): the daily digest reports their outcomes", () => {
+  const submitFound = (h: H) => {
+    const job = h.repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null, origin: "search" });
+    return processJob(job.id, { kind: "text", text: POST, url: null }, h.pipeline);
+  };
+
+  test("a found job that is practiced, sent, dropped or failed gets no outcome message", async () => {
+    const h = harness();
+    // Through the pipeline: the question goes out, the answer ends in a sent email, and that outcome is not reported.
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const job = await submitFound(h);
+    expect(job.state).toBe("needs_input");
+    expect(h.client.sent).toHaveLength(1);
+    h.ai.draft = { subject: "A", body: "Hello, I would like to apply.", factsUsed: [], unknownQuestion: null };
+    await reply(h, lastSent(h), "30 days");
+    expect(h.repo.get(job.id)?.state).toBe("sent");
+    expect(h.client.sent).toHaveLength(1);
+
+    // Every outcome state, on a found job the chat already knows.
+    const known = h.repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null, origin: "search" });
+    h.state.rememberMessage(901, { jobId: known.id, kind: "summary" });
+    for (const [state, reason] of [
+      ["practiced", null],
+      ["sent", null],
+      ["dropped", "low_fit: not a match"],
+      ["failed", "email: smtp_error"],
+    ] as const) {
+      await h.notifier.onStateChange(h.repo.update(known.id, { triageJson: JSON.stringify(triage()), state, reason }));
+    }
+    expect(h.client.sent).toHaveLength(1);
+  });
+
+  test("a found job with a question still gets the question at once", async () => {
+    const h = harness();
+    h.ai.draft = { subject: "A", body: "Hello", factsUsed: [], unknownQuestion: "What is your notice period?" };
+    const job = await submitFound(h);
+    expect(job.origin).toBe("search");
+    expect(h.client.sent).toHaveLength(1);
+    expect(lastSent(h).text).toContain("What is your notice period?");
+    expect(ref(h, lastSent(h).messageId)).toMatchObject({ jobId: job.id, kind: "question" });
+  });
+
+  test("a found job hand-off is still sent", async () => {
+    const h = harness();
+    const job = handoffJob(h, "search");
+    await h.notifier.onStateChange(job);
+    expect(h.client.sent).toHaveLength(1);
+    expect(lastSent(h).text).toContain("Over to you");
+    expect(buttonTexts(lastSent(h))).toEqual(["Mark as done"]);
+
+    // An unconfirmed submit is a hand-off too, so it is still sent for a found job.
+    const unconfirmed = h.repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null, origin: "search" });
+    h.repo.recordApplication({
+      jobId: unconfirmed.id,
+      channel: "form",
+      target: APPLY,
+      status: "failed",
+      payloadJson: JSON.stringify({ url: APPLY, fills: [], resumeLabel: "General", outcome: "unconfirmed" }),
+      error: "unconfirmed",
+    });
+    await h.notifier.onStateChange(
+      h.repo.update(unconfirmed.id, {
+        triageJson: JSON.stringify(triage({ contactEmails: [], applyUrls: [APPLY] })),
+        state: "failed",
+        reason: "form: unconfirmed_submit",
+        pendingData: JSON.stringify({ kind: "channels", channels: { form: { state: "failed", reason: "unconfirmed_submit" } } }),
+      }),
+    );
+    expect(h.client.sent).toHaveLength(2);
+    expect(buttonTexts(lastSent(h))).toContain("Mark as done");
+  });
+
+  test("a shared job's outcome message is unchanged", async () => {
+    const h = harness();
+    const job = h.repo.insertJob({ sourceKind: "text", sourceText: POST, sourceUrl: null });
+    h.state.rememberMessage(900, { jobId: job.id, kind: "summary" });
+    await h.notifier.onStateChange(h.repo.update(job.id, { triageJson: JSON.stringify(triage()), state: "sent" }));
+    expect(h.client.sent).toHaveLength(1);
+    expect(lastSent(h).text).toContain("Status: sent");
   });
 });
 

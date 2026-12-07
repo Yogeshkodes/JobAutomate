@@ -18,6 +18,7 @@ import type { PortalTaskRepo } from "./portal/tasks.js";
 import type { Profile } from "./profile/schema.js";
 import { buildConnectors } from "./search/connectors/index.js";
 import { createSearchHttp, type FetchLike } from "./search/http.js";
+import { runDigestIfDue } from "./search/digest.js";
 import { readJobPage } from "./search/readPage.js";
 import { SearchRepo } from "./search/repo.js";
 import { runSearch, type SearchDeps } from "./search/runner.js";
@@ -208,6 +209,11 @@ export type SearchRuntimeDeps = {
   /** The wait between two requests to one site. Defaults to a real timer; tests make it instant. */
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
+  /**
+   * Sends the daily digest of found jobs (D12); pass `TelegramRuntime.sendText`. It is tried after
+   * every timer tick and goes out at most once a day. Without it no digest is sent.
+   */
+  sendDigest?: (text: string) => Promise<boolean>;
 };
 
 export type SearchRuntime = {
@@ -246,7 +252,26 @@ export function createSearchRuntime(deps: SearchRuntimeDeps): SearchRuntime {
     now,
     random: deps.random ?? Math.random,
   };
-  const scheduler = createSearchScheduler({ run: (opts) => runSearch(searchDeps, opts), now });
+  const sendDigest = deps.sendDigest;
+  const scheduler = createSearchScheduler({
+    run: (opts) => runSearch(searchDeps, opts),
+    now,
+    // Failures reach the scheduler, which logs them by class; the next tick tries again.
+    ...(sendDigest
+      ? {
+          afterTick: async (at: Date) => {
+            const result = await runDigestIfDue({
+              repo: pipeline.repo,
+              search: repo,
+              getSettings: pipeline.getSettings,
+              send: sendDigest,
+              now: () => at,
+            });
+            if (result === "sent") console.log("Sent the daily Telegram digest of found jobs.");
+          },
+        }
+      : {}),
+  });
   return { scheduler, repo };
 }
 
@@ -276,6 +301,11 @@ export type TelegramRuntime = {
   onStateChange(job: JobRow): void;
   /** One notifier sweep now (expiry, redelivery, reminders). Skipped while one is still running. */
   sweepNow(): Promise<void>;
+  /**
+   * Sends one plain-text message to the bound chat. False (nothing sent) while there is no client
+   * or no bound chat; a send that fails rejects, so the caller can try again later.
+   */
+  sendText(text: string): Promise<boolean>;
   /**
    * Aborts the bot loop and cancels the sweep timer at once. The returned promise settles when the
    * loop and any notification in flight have ended, so the caller can drain the pipeline first and
@@ -416,6 +446,16 @@ export function createTelegramRuntime(deps: TelegramRuntimeDeps): TelegramRuntim
       );
     },
     sweepNow,
+    async sendText(text) {
+      const current = client;
+      const chatId = deps.getSecrets()?.telegramChatId;
+      if (current === null || chatId === undefined) return false;
+      const sending = current.sendMessage(chatId, text);
+      // `stop` waits for it, so the database is not closed under a send that is still going.
+      track(sending.then(() => undefined, () => undefined));
+      await sending;
+      return true;
+    },
     async stop() {
       stopped = true;
       if (timer !== null) clearInterval(timer);

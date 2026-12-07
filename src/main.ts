@@ -68,7 +68,13 @@ const basePipelineDeps: PortalPipelineDeps = {
 
 // Auto search: its tables, polite HTTP client, sources and timer. Nothing runs until the scheduler is
 // started below, and with search off in the settings a run makes no request at all.
-const searchRuntime = createSearchRuntime({ pipeline: basePipelineDeps, db, searchAi: services.searchAi });
+// The daily digest of found jobs goes out through the bot below; the first tick is minutes after startup.
+const searchRuntime = createSearchRuntime({
+  pipeline: basePipelineDeps,
+  db,
+  searchAi: services.searchAi,
+  sendDigest: (text) => telegram.sendText(text),
+});
 
 // Every other place the pipeline runs (web page, Telegram, portal) shares one repo for found jobs, so
 // the "listing only" apply rule of Himalayas and Jobicy jobs holds there too.
