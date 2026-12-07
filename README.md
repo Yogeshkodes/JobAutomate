@@ -23,7 +23,7 @@ Safety rules built in:
 - **No double applications.** The same post pasted twice (even with different spacing or case) is recognised, and no second email goes out.
 - **LinkedIn links are never opened.** Paste the post text or upload a screenshot instead.
 
-Phase 2 adds career-page forms (see [Career page forms](#career-page-forms)). Phase 3 adds [Telegram](#telegram) and a [Chrome extension](#chrome-extension). Phase 4 adds [Naukri applications](#naukri-applications), with a risk you should read first. Not built yet: automatic job search.
+Phase 2 adds career-page forms (see [Career page forms](#career-page-forms)). Phase 3 adds [Telegram](#telegram) and a [Chrome extension](#chrome-extension). Phase 4 adds [Naukri applications](#naukri-applications), with a risk you should read first. Phase 5 adds [Auto search](#auto-search), which looks for jobs for you. It is off until you turn it on.
 
 ## Requirements
 
@@ -194,6 +194,74 @@ Privacy:
 - It talks only to your own computer (`127.0.0.1` or `localhost`) and, for the portal runner, to `www.naukri.com`. The tool rejects any request without your token.
 - The tool still never opens a LinkedIn link itself: it only works with the text you send.
 
+## Auto search
+
+Auto search looks for new jobs on a few public job boards and company career sites, a few times a day. Every job it finds goes through the same steps as a job you paste: fit score, resume choice, application. It is **off by default**. While it is off, it makes no network request at all.
+
+**LinkedIn is never searched or opened.** Not as a source, not as a link inside a listing, not in a web search result.
+
+Everything is set on the **Search** page: <http://127.0.0.1:4477/search>. The page also shows each source's status and the last 50 things it found, with the reason each one was kept or skipped.
+
+### Sources
+
+The free boards are on once you turn search on. Each one has its own rules, and the tool follows them:
+
+- **Remotive.** Each job links back to Remotive and names it. At most 4 reads a day. Right now Remotive's robots.txt (a file where a site says what automated tools may read) blocks its job feed, so Remotive stays idle and the page says "blocked by robots.txt".
+- **Remote OK.** Each job links back to Remote OK and names it. At most one read every 6 hours.
+- **Himalayas.** Credited, and you apply only through Himalayas' own link for the job. At most one read every 2 hours.
+- **Jobicy.** Credited, and you apply only through Jobicy's own link for the job. At most one read an hour.
+- **Arbeitnow.** Free for personal use. Mostly jobs in Europe, so your locations filter out most of them. At most one read every 3 hours.
+- **We Work Remotely.** Credited. It may answer 403 (the site refusing an automated request). Then it is marked blocked and left alone for a day. The tool never retries with a different identity.
+
+Every found job shows where it came from, such as "via Himalayas", with a link back to the listing, on the jobs list, the job page and in the digest.
+
+You can also add **company job boards**: public job lists that companies host on Greenhouse, Lever, Ashby or Workday. Type one per line on the Search page as `kind id label`, for example `greenhouse acme Acme Corp`. Workday has no documented public feed, so it may stop working when Workday changes it. A company board is read at most every 6 hours (Workday every 12).
+
+What gets in: a listing must match one of your roles by title, be newer than the age limit (14 days by default), skip your exclude words, and fit your locations. Roles, locations and regions come from your profile when you leave them empty on the page. With no roles at all, nothing is fetched.
+
+### Companies
+
+Type company names on the Search page, one per line. Some big names are known to the tool: Deloitte, Capgemini, L&T, TCS, Infosys, Accenture, Wipro and Cognizant. For those it knows the career site. For any other name, write `Name | careers.example.com` to give the career site, or just the name to have it looked up by name.
+
+Most big-company career sites have no public job feed. So companies are searched with Claude web search, which is paid and off by default (see below). While web search is off, the page lists those companies under "need web search", and nothing is done for them.
+
+### Web search costs
+
+Claude web search costs **USD 10 per 1,000 searches plus tokens** (the text Claude reads and writes), billed to your Claude API key. That is about USD 0.01 per search. It is off by default.
+
+When you turn it on:
+
+- It runs at most once a day.
+- **Web searches per day** is the budget, 10 by default. The tool never goes over it.
+- **Searches per run for your roles** is 3 by default. Each company you listed adds one request of up to 2 searches. When the career site is known, that request only looks there. Requests are trimmed or skipped so the day's budget still holds.
+- Claude only gets your roles, skills, locations, regions, "remote only" and the age limit. Never your name, email or phone.
+- A job it reports is only kept when the link really appeared in the search results.
+
+### Turn it on
+
+1. Open <http://127.0.0.1:4477/search>.
+2. Tick **Search for jobs automatically**.
+3. Under **What to look for**, type your roles, one per line (for example `Backend Developer`). Check the locations too.
+4. Click **Save**.
+5. Click **Search now** to run once right away. Otherwise the tool checks for due sources every 5 minutes (the first check is 2 minutes after the app starts), and each source then runs again every 12 hours by default (**Search every**).
+
+Refresh the page to see the status table and the finds. Found jobs show up on the jobs page like any other job.
+
+### Safety
+
+- **Practice mode and the daily caps apply to found jobs exactly as to shared ones.** So does the fit threshold. Auto search never changes those settings.
+- **No duplicates.** A listing seen before is skipped. So is a job that is already in the tool, from any source, by its link or by company and title. After the AI reads it, a found job that turns out to be a copy of another job is dropped.
+- **Volume limits.** At most 25 new jobs per run and 60 per day by default. Extra finds wait for the next run, unless they are too old by then.
+- **Slow and polite.** The tool names itself as `JobAutomate` to every site and obeys its robots.txt. It waits at least 2 seconds between two requests to the same site (31 seconds for Remotive). "Search now" still waits for each source's minimum gap.
+- **Backoff** (waiting longer after a failure). If a site says "slow down", the tool waits as long as the site asks, or an hour. After an error it waits 30 minutes, then twice as long after each new failure, up to a day. One success resets it.
+- A listing with only a short text gets its page read once (in the app's browser when the page needs JavaScript). If the page is still unreadable, the job is skipped.
+
+### Telegram digest
+
+If [Telegram](#telegram) is set up, the bot sends one summary a day after 19:00 (change the hour on the Search page). It lists the new matches by fit score, with "via" and the job's page path, how many jobs were dropped or filtered, and which sources had problems. It is only sent on a day when found jobs finished their check. Without Telegram, nothing is sent and nothing is lost.
+
+Found jobs do not get one Telegram message each for sent, practised, dropped or failed. Those go into the digest. Questions and hand-offs still come at once, because they need you.
+
 ## Turn practice mode off
 
 On the setup page, untick **Practice mode** and save. From then on, jobs that pass every check are really sent. The jobs page shows a banner while practice mode is on.
@@ -207,7 +275,7 @@ Everything is stored in the `data/` folder inside the project (or in the folder 
 - `secrets.json` – Claude key, Gmail app password, and the optional Telegram bot token, the bound chat and the extension token (stored as plain text; the file is made readable by your user only, where the operating system allows it)
 - `profile.json`, `settings.json` – your profile and settings
 - `resumes/` – your uploaded resumes
-- `jobautomate.sqlite` – the job records
+- `jobautomate.sqlite` – the job records, and for auto search: what each source found, each source's status and schedule, and cached robots.txt files
 - `telegram-state.json` – the bot's place in your messages, the pairing code and which messages belong to which job
 - `vault.json` and `vault.key` – site logins the tool created (passwords encrypted) and the key that opens them. Whoever has both files can read the passwords, so keep them together and private
 - `browser-profile/` – the Chromium profile the tool uses (cookies and site sessions)
@@ -221,6 +289,7 @@ Everything is stored in the `data/` folder inside the project (or in the folder 
 - The job text, or the screenshot, you pasted.
 - For career forms: the questions and answer options of the form fields the tool could not fill by rule, with the job details.
 - For Naukri applications: the screening questions and answer options the page shows, with the job details.
+- For auto search: the text of each found job (like a pasted post). With web search on, also your roles, skills, locations, regions, "remote only" and the age limit, but no name or contact details.
 
 Your Claude API key, Gmail app password, Telegram bot token, extension token, site passwords and inbox mail are never put in a prompt, a log, or an error message. Resume files are not sent to Claude; they are only attached to the email or uploaded to the form.
 
