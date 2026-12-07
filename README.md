@@ -68,6 +68,16 @@ Leave **practice mode** on for your first jobs. Check the emails the tool writes
 
 Official pages: [Get your Claude API key](https://platform.claude.com/docs/en/get-api-key), [Rate limits and spend limits](https://platform.claude.com/docs/en/api/rate-limits#spend-limits).
 
+### One key or several
+
+One API key is enough, and it works on its own. If you have more keys, paste them on the setup page under **More Anthropic API keys**, one per line (up to 10). Everyone who runs this tool enters their own keys; nothing is shared.
+
+- Claude calls always use the first key that works, starting with the main key.
+- The tool moves to the next key only when Anthropic refused the call: the key was rejected (it is skipped until you save the setup page again), it hit a rate limit (it rests for the wait Anthropic gives, or 60 seconds), or its credit ran out (it rests for an hour). Any other error is shown as it is and never repeated on another key, so a call is never paid for twice.
+- The saved keys are never shown again. The page only says how many extra keys are saved. Leave the box blank to keep them, type new ones to replace them, or tick **Remove the saved extra keys**.
+- Keys from the same Anthropic organization share that organization's rate and spend limits, so a second key from the same organization does not raise them. Only keys from different organizations add capacity.
+- Paste API keys only (they start with `sk-ant-api`). A Claude Code login token (starts with `sk-ant-oat`) is refused: those tokens are for Claude Code itself, not for other apps.
+
 ### Create a Gmail app password
 
 The tool signs in to Gmail's mail server with an app password (a 16-character password that works for one app), not with your normal Google password.

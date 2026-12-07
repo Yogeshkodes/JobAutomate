@@ -1,4 +1,11 @@
-import { generateExtensionToken, SecretsSchema, type Secrets } from "../config/secrets.js";
+import {
+  generateExtensionToken,
+  isClaudeCodeLoginToken,
+  LOGIN_TOKEN_MESSAGE,
+  MAX_EXTRA_API_KEYS,
+  SaveSecretsSchema,
+  type Secrets,
+} from "../config/secrets.js";
 import { SettingsSchema, type Settings } from "../config/settings.js";
 import { emptyProfile, ProfileSchema, type Profile } from "../profile/schema.js";
 
@@ -112,7 +119,16 @@ function list(body: RawBody, name: string): string[] {
   return items.map((i) => (typeof i === "string" ? i : ""));
 }
 
-export type SubmittedSetup = { form: SetupForm; apiKey: string; appPassword: string; botToken: string };
+export type SubmittedSetup = {
+  form: SetupForm;
+  apiKey: string;
+  /** The extra keys textarea as typed: one key per line. Blank keeps the stored extra keys. */
+  extraApiKeys: string;
+  /** The "Remove the saved extra keys" checkbox. */
+  removeExtraApiKeys: boolean;
+  appPassword: string;
+  botToken: string;
+};
 
 export function readSetupBody(body: RawBody): SubmittedSetup {
   const rows = <T>(names: string[], make: (cells: string[]) => T): T[] => {
@@ -122,6 +138,8 @@ export function readSetupBody(body: RawBody): SubmittedSetup {
   };
   return {
     apiKey: str(body, "anthropicApiKey").trim(),
+    extraApiKeys: str(body, "extraAnthropicApiKeys"),
+    removeExtraApiKeys: str(body, "removeExtraAnthropicApiKeys") !== "",
     appPassword: str(body, "gmailAppPassword").trim(),
     botToken: str(body, "telegramBotToken").trim(),
     form: {
@@ -188,6 +206,27 @@ function addIssues(errors: FieldErrors, issues: readonly { path: PropertyKey[]; 
   }
 }
 
+export const EXTRA_KEYS_FIELD = "extraAnthropicApiKeys";
+
+/**
+ * Reads the extra keys textarea. Problems name the line number only, never the line, because the
+ * line is a secret. Duplicates and copies of the main key are dropped.
+ */
+function parseExtraKeys(raw: string, mainKey: string): { keys: string[] } | { error: string } {
+  const problems: string[] = [];
+  const keys: string[] = [];
+  for (const [index, line] of raw.split(/\r?\n/).entries()) {
+    const key = line.trim();
+    if (key === "") continue;
+    if (/\s/.test(key)) problems.push(`Line ${index + 1}: a key must not contain spaces.`);
+    else if (isClaudeCodeLoginToken(key)) problems.push(`Line ${index + 1}: ${LOGIN_TOKEN_MESSAGE}`);
+    else if (key !== mainKey && !keys.includes(key)) keys.push(key);
+  }
+  if (problems.length > 0) return { error: problems.join(" ") };
+  if (keys.length > MAX_EXTRA_API_KEYS) return { error: `Enter at most ${MAX_EXTRA_API_KEYS} extra keys.` };
+  return { keys };
+}
+
 export type ParsedSetup =
   | { ok: true; secrets: Secrets; profile: Profile; settings: Settings }
   | { ok: false; errors: FieldErrors };
@@ -205,8 +244,19 @@ export function parseSetup(
   const { form } = submitted;
   const errors: FieldErrors = {};
 
-  const secrets = SecretsSchema.safeParse({
-    anthropicApiKey: submitted.apiKey || existing.secrets?.anthropicApiKey || "",
+  const anthropicApiKey = submitted.apiKey || existing.secrets?.anthropicApiKey || "";
+  // Typed keys replace the stored ones; a blank box keeps them unless the remove box is ticked.
+  let extraKeys = submitted.removeExtraApiKeys ? [] : (existing.secrets?.extraAnthropicApiKeys ?? []);
+  if (submitted.extraApiKeys.trim() !== "") {
+    const extra = parseExtraKeys(submitted.extraApiKeys, anthropicApiKey);
+    if ("error" in extra) errors[EXTRA_KEYS_FIELD] = extra.error;
+    else extraKeys = extra.keys;
+  }
+  extraKeys = extraKeys.filter((key) => key !== anthropicApiKey);
+
+  const secrets = SaveSecretsSchema.safeParse({
+    anthropicApiKey,
+    ...(extraKeys.length > 0 ? { extraAnthropicApiKeys: extraKeys } : {}),
     gmailAddress: form.gmailAddress || existing.secrets?.gmailAddress || "",
     gmailAppPassword: submitted.appPassword || existing.secrets?.gmailAppPassword || "",
     telegramBotToken: submitted.botToken || existing.secrets?.telegramBotToken,
@@ -214,8 +264,15 @@ export function parseSetup(
     extensionToken: existing.secrets?.extensionToken ?? makeToken(),
   });
   if (!secrets.success) {
-    // Only the path and zod's generic message are shown, never the value.
-    addIssues(errors, secrets.error.issues.map((i) => ({ path: i.path, message: i.message })));
+    // Only the path and zod's generic message are shown, never the value. Extra key problems are
+    // shown at the textarea, since its lines are never sent back.
+    addIssues(
+      errors,
+      secrets.error.issues.map((i) => ({
+        path: i.path[0] === EXTRA_KEYS_FIELD ? [EXTRA_KEYS_FIELD] : i.path,
+        message: i.message,
+      })),
+    );
   }
 
   const prior = existing.profile ?? emptyProfile();
@@ -299,6 +356,8 @@ export function parseSetup(
     addIssues(errors, settings.error.issues.map((i) => ({ path: i.path, message: i.message })));
   }
 
-  if (!secrets.success || !profile.success || !settings.success) return { ok: false, errors };
+  if (!secrets.success || !profile.success || !settings.success || errors[EXTRA_KEYS_FIELD] !== undefined) {
+    return { ok: false, errors };
+  }
   return { ok: true, secrets: secrets.data, profile: profile.data, settings: settings.data };
 }

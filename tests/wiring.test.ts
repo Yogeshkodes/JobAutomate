@@ -20,8 +20,11 @@ import { createTelegramState } from "../src/telegram/state.js";
 import type { Bot, BotDeps } from "../src/telegram/bot.js";
 import type { TelegramClient } from "../src/telegram/client.js";
 import type { NotifierDeps, TelegramNotifier } from "../src/telegram/notifier.js";
+import type { ClaudeClient } from "../src/ai/keyPool.js";
 import {
   DEFAULT_PORT,
+  claudeApiKeys,
+  createLiveFactories,
   SETUP_REQUIRED_MESSAGE,
   createAppBrowser,
   createFetchFn,
@@ -120,6 +123,75 @@ describe("createServices", () => {
     services.onSecretsChanged(next);
 
     expect(factories.makeSender).toHaveBeenLastCalledWith(next, "");
+  });
+});
+
+describe("the Claude key pool in the live factories", () => {
+  const triage = {
+    company: "Acme",
+    role: "Engineer",
+    location: null,
+    isRemote: false,
+    contactEmails: [],
+    applyUrls: [],
+    requirements: [],
+    fitScore: 70,
+    fitReasons: [],
+    resumeId: null,
+    postText: "",
+  };
+
+  function fakeClaude() {
+    const parse = vi.fn().mockResolvedValue({ stop_reason: "end_turn", parsed_output: triage });
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [],
+      usage: { server_tool_use: { web_search_requests: 0 } },
+    });
+    const client = { messages: { parse, create }, beta: { messages: { parse: vi.fn() } } } as unknown as ClaudeClient;
+    return { client, parse, create };
+  }
+
+  test("the AI and web search share one pool of the main and extra keys, rebuilt when the secrets change", async () => {
+    const pools: { keys: string[]; fake: ReturnType<typeof fakeClaude> }[] = [];
+    const factories = createLiveFactories((keys) => {
+      const fake = fakeClaude();
+      pools.push({ keys: [...keys], fake });
+      return fake.client;
+    });
+    const services = createServices(null, emptyProfile, () => DEFAULT_SETTINGS, factories);
+    expect(pools).toHaveLength(0);
+
+    services.onSecretsChanged({ ...secrets, extraAnthropicApiKeys: ["sk-ant-two", "sk-ant-three"] });
+    expect(pools.map((p) => p.keys)).toEqual([["sk-ant-test", "sk-ant-two", "sk-ant-three"]]);
+    await services.ai.triage(input, emptyProfile());
+    await services.searchAi.findJobs({ general: { maxUses: 1 }, companies: [] }, {
+      roles: ["Engineer"],
+      skills: [],
+      locations: [],
+      regions: [],
+      remoteOnly: false,
+      maxAgeDays: 14,
+      excludeKeywords: [],
+      country: "",
+    });
+    expect(pools[0]!.fake.parse).toHaveBeenCalledTimes(1);
+    expect(pools[0]!.fake.create).toHaveBeenCalledTimes(1);
+
+    services.onSecretsChanged(secrets);
+    expect(pools.map((p) => p.keys)).toEqual([["sk-ant-test", "sk-ant-two", "sk-ant-three"], ["sk-ant-test"]]);
+    await services.ai.triage(input, emptyProfile());
+    expect(pools[1]!.fake.parse).toHaveBeenCalledTimes(1);
+    expect(pools[0]!.fake.parse).toHaveBeenCalledTimes(1);
+  });
+
+  test("claudeApiKeys lists the main key first, then the extras, without duplicates", () => {
+    expect(claudeApiKeys(secrets)).toEqual(["sk-ant-test"]);
+    expect(claudeApiKeys({ ...secrets, extraAnthropicApiKeys: ["sk-ant-b", "sk-ant-test", "sk-ant-b", "sk-ant-c"] })).toEqual([
+      "sk-ant-test",
+      "sk-ant-b",
+      "sk-ant-c",
+    ]);
   });
 });
 

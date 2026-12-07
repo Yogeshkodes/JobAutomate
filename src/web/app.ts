@@ -242,6 +242,7 @@ export function createApp(deps: AppDeps): Hono {
         ...(opts.notice !== undefined ? { notice: opts.notice } : {}),
         ...(opts.resumeError !== undefined ? { resumeError: opts.resumeError } : {}),
         hasApiKey: secrets !== null,
+        extraKeyCount: secrets?.extraAnthropicApiKeys?.length ?? 0,
         hasAppPassword: secrets !== null,
         hasBotToken: secrets?.telegramBotToken !== undefined,
         pairingCode: getPairingCode(deps.paths),

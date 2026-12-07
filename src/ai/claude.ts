@@ -4,6 +4,7 @@ import type { Settings } from "../config/settings.js";
 import type { FieldDescriptor } from "../forms/fields.js";
 import type { JobInput } from "../intake/intake.js";
 import type { Profile } from "../profile/schema.js";
+import type { ClaudeClient } from "./keyPool.js";
 import {
   AiRefusalError,
   EmailDraftSchema,
@@ -128,7 +129,7 @@ function failParse(what: string, stopReason: string | null): Error {
   return new Error(`The AI response could not be parsed as ${what} (stop reason: ${stopReason ?? "unknown"}).`);
 }
 
-export function createClaudeAi(client: Anthropic, settings: Settings): Ai {
+export function createClaudeAi(client: ClaudeClient, settings: Settings): Ai {
   return {
     async triage(input: JobInput, profile: Profile): Promise<Triage> {
       const res = await client.messages.parse({

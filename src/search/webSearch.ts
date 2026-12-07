@@ -1,4 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
+import type { ClaudeClient } from "../ai/keyPool.js";
 import type { Settings } from "../config/settings.js";
 import { isLinkedIn } from "../intake/intake.js";
 import type { SearchTerms } from "./terms.js";
@@ -181,7 +182,7 @@ class RequestFailure {
 }
 
 async function runRequest(
-  client: Anthropic,
+  client: ClaudeClient,
   model: string,
   tool: SearchTool,
   prompt: string,
@@ -267,7 +268,7 @@ function describeFailure(err: unknown): string {
 }
 
 export function createClaudeJobSearch(
-  client: Anthropic,
+  client: ClaudeClient,
   getSettings: () => Settings,
   log: (line: string) => void = (line) => console.warn(line),
 ): JobSearchAi {

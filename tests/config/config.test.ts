@@ -403,6 +403,43 @@ describe("secrets", () => {
     expect(fs.existsSync(p.secretsFile)).toBe(false);
   });
 
+  test("an old secrets file without extra keys loads unchanged", () => {
+    fs.writeFileSync(p.secretsFile, JSON.stringify(valid));
+    const loaded = loadSecrets(p);
+    expect(loaded).toEqual(valid);
+    expect(loaded?.extraAnthropicApiKeys).toBeUndefined();
+  });
+
+  test("extra API keys round-trip with duplicates removed, in order", () => {
+    saveSecrets(p, { ...valid, extraAnthropicApiKeys: ["sk-ant-two", "sk-ant-three", "sk-ant-two"] });
+    expect(loadSecrets(p)?.extraAnthropicApiKeys).toEqual(["sk-ant-two", "sk-ant-three"]);
+  });
+
+  test("more than 10 extra keys are refused", () => {
+    const eleven = Array.from({ length: 11 }, (_, i) => `sk-ant-key${i}`);
+    expect(() => saveSecrets(p, { ...valid, extraAnthropicApiKeys: eleven })).toThrow(/extraAnthropicApiKeys/);
+    expect(fs.existsSync(p.secretsFile)).toBe(false);
+    // Ten distinct keys are fine, and so are eleven entries that dedupe to ten.
+    saveSecrets(p, { ...valid, extraAnthropicApiKeys: [...eleven.slice(0, 10), "sk-ant-key0"] });
+    expect(loadSecrets(p)?.extraAnthropicApiKeys).toHaveLength(10);
+  });
+
+  test("an extra key must be non-empty and have no spaces", () => {
+    expect(() => saveSecrets(p, { ...valid, extraAnthropicApiKeys: [""] })).toThrow(/extraAnthropicApiKeys/);
+    expect(() => saveSecrets(p, { ...valid, extraAnthropicApiKeys: ["sk-ant two"] })).toThrow(/extraAnthropicApiKeys/);
+    expect(fs.existsSync(p.secretsFile)).toBe(false);
+  });
+
+  test("a Claude Code login token is refused as the main key and as an extra key, without echoing it", () => {
+    const oat = "sk-ant-oat01-LEAKME";
+    const main = errorMessage(() => saveSecrets(p, { ...valid, anthropicApiKey: oat }));
+    const extra = errorMessage(() => saveSecrets(p, { ...valid, extraAnthropicApiKeys: ["sk-ant-two", oat] }));
+    expect(main).toMatch(/anthropicApiKey/);
+    expect(extra).toMatch(/extraAnthropicApiKeys/);
+    expect(`${main} ${extra}`).not.toContain("LEAKME");
+    expect(fs.existsSync(p.secretsFile)).toBe(false);
+  });
+
   test("generateExtensionToken gives 32 random bytes as 64 hex characters", () => {
     const a = generateExtensionToken();
     expect(a).toMatch(/^[0-9a-f]{64}$/);

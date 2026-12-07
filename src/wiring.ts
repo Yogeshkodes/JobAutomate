@@ -1,8 +1,8 @@
-import Anthropic from "@anthropic-ai/sdk";
 import type { BrowserContext } from "playwright";
 import type { DatabaseSync } from "node:sqlite";
 import { MailReadError, createImapMailSource, type MailSource } from "./accounts/verification.js";
 import { createClaudeAi } from "./ai/claude.js";
+import { createKeyPool, type ClaudeClient } from "./ai/keyPool.js";
 import { SetupRequiredError, type Ai } from "./ai/types.js";
 import { createGmailSender, type EmailSender } from "./apply/emailSender.js";
 import { launchAppBrowser } from "./browser/browser.js";
@@ -42,26 +42,47 @@ export type ServiceFactories = {
   makeSearchAi?(secrets: Secrets, getSettings: () => Settings): JobSearchAi;
 };
 
-function makeLiveSearchAi(secrets: Secrets, getSettings: () => Settings): JobSearchAi {
-  return createClaudeJobSearch(new Anthropic({ apiKey: secrets.anthropicApiKey }), getSettings);
+/** The keys Claude calls may use, in the order they are tried: the main key, then the extras. */
+export function claudeApiKeys(secrets: Secrets): string[] {
+  return [...new Set([secrets.anthropicApiKey, ...(secrets.extraAnthropicApiKeys ?? [])])];
 }
 
-export const liveFactories: ServiceFactories = {
-  makeAi(secrets, getSettings) {
-    const client = new Anthropic({ apiKey: secrets.anthropicApiKey });
-    // Settings are read per call so a model change on the setup page applies without a restart.
-    return {
-      triage: (input, profile) => createClaudeAi(client, getSettings()).triage(input, profile),
-      writeEmail: (job, profile, resumeLabel) =>
-        createClaudeAi(client, getSettings()).writeEmail(job, profile, resumeLabel),
-      answerFormFields: (fields, job, profile) =>
-        createClaudeAi(client, getSettings()).answerFormFields(fields, job, profile),
-    };
-  },
-  makeSender: (secrets, fromName) => createGmailSender(secrets, fromName),
-  makeMail: (secrets) => createImapMailSource(secrets),
-  makeSearchAi: makeLiveSearchAi,
-};
+/**
+ * The real services. `makePool` builds the Claude client over the keys (tests pass a fake). One
+ * pool serves both the AI and web search for a given secrets object, so a key one of them found
+ * rejected or rate limited is skipped by the other too. Saving secrets builds a new pool.
+ */
+export function createLiveFactories(
+  makePool: (keys: readonly string[]) => ClaudeClient = (keys) => createKeyPool(keys),
+): ServiceFactories {
+  let current: { secrets: Secrets; pool: ClaudeClient } | null = null;
+  const poolFor = (secrets: Secrets): ClaudeClient => {
+    if (current?.secrets !== secrets) current = { secrets, pool: makePool(claudeApiKeys(secrets)) };
+    return current.pool;
+  };
+  return {
+    makeAi(secrets, getSettings) {
+      const client = poolFor(secrets);
+      // Settings are read per call so a model change on the setup page applies without a restart.
+      return {
+        triage: (input, profile) => createClaudeAi(client, getSettings()).triage(input, profile),
+        writeEmail: (job, profile, resumeLabel) =>
+          createClaudeAi(client, getSettings()).writeEmail(job, profile, resumeLabel),
+        answerFormFields: (fields, job, profile) =>
+          createClaudeAi(client, getSettings()).answerFormFields(fields, job, profile),
+      };
+    },
+    makeSender: (secrets, fromName) => createGmailSender(secrets, fromName),
+    makeMail: (secrets) => createImapMailSource(secrets),
+    makeSearchAi: (secrets, getSettings) => createClaudeJobSearch(poolFor(secrets), getSettings),
+  };
+}
+
+export const liveFactories: ServiceFactories = createLiveFactories();
+
+function makeLiveSearchAi(secrets: Secrets, getSettings: () => Settings): JobSearchAi {
+  return createClaudeJobSearch(createKeyPool(claudeApiKeys(secrets)), getSettings);
+}
 
 export type Services = {
   /** Delegates to whatever client is current, so the web app can hold one stable reference. */

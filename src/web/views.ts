@@ -74,6 +74,8 @@ export type SetupView = {
   errors: FieldErrors;
   notice?: string;
   hasApiKey: boolean;
+  /** How many extra Anthropic API keys are stored. The keys themselves are never rendered. */
+  extraKeyCount: number;
   hasAppPassword: boolean;
   hasBotToken: boolean;
   /** Shown so the user can send `/start <code>` to the bot. */
@@ -93,6 +95,22 @@ function secretInput(name: string, label: string, stored: boolean, errors: Field
   return `<label for="${name}">${e(label)}</label>
 <input type="password" id="${name}" name="${name}" value="" autocomplete="off">
 <div class="hint">${hint}</div>${fieldError(errors, name)}`;
+}
+
+// The textarea is always rendered empty: stored keys are never sent back to the browser, only their count.
+function extraKeysInput(count: number, errors: FieldErrors): string {
+  const stored =
+    count > 0
+      ? `${count} more ${count === 1 ? "key" : "keys"} saved. Leave blank to keep them; keys typed here replace them.`
+      : "Optional.";
+  const remove =
+    count > 0
+      ? `<label><input type="checkbox" name="removeExtraAnthropicApiKeys" value="on"> Remove the saved extra keys</label>`
+      : "";
+  return `<label for="extraAnthropicApiKeys">More Anthropic API keys (optional, one per line)</label>
+<textarea id="extraAnthropicApiKeys" name="extraAnthropicApiKeys" autocomplete="off" spellcheck="false"></textarea>
+<div class="hint">${e(stored)} Claude calls use the main key first and move to the next key when a key is rejected, rate limited or out of credit. Keys from one Anthropic organization share the same limits.</div>
+${remove}${fieldError(errors, "extraAnthropicApiKeys")}`;
 }
 
 // The Unpair and Regenerate buttons sit inside their fieldsets but submit separate forms (see the
@@ -190,6 +208,7 @@ ${cell("expStart", "Start (e.g. 2020-07)", r.start)}${cell("expEnd", "End (blank
 <form method="post" action="/setup">
 <fieldset><legend>Accounts</legend>
 ${secretInput("anthropicApiKey", "Anthropic API key", view.hasApiKey, errors)}
+${extraKeysInput(view.extraKeyCount, errors)}
 ${textInput("gmailAddress", "Gmail address", form.gmailAddress, errors, "email")}
 ${secretInput("gmailAppPassword", "Gmail app password", view.hasAppPassword, errors)}
 </fieldset>

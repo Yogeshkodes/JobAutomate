@@ -199,6 +199,103 @@ const VALID_SETUP: Record<string, string | string[]> = {
 
 const BOT_TOKEN = "123456789:AAH-bot_token_value-XYZ";
 
+describe("several Anthropic API keys", () => {
+  const EXTRA_A = "sk-ant-api03-EXTRA_A-value";
+  const EXTRA_B = "sk-ant-api03-EXTRA_B-value";
+  const LOGIN_TOKEN = "This looks like a Claude Code login token, not an API key. Create an API key at console.anthropic.com.";
+
+  test("extra keys are saved in order, deduplicated, counted on the page and never rendered", async () => {
+    const { app, paths, changed } = setup();
+    const res = await post(app, "/setup", {
+      ...VALID_SETUP,
+      extraAnthropicApiKeys: `${EXTRA_A}\r\n\r\n  ${EXTRA_B}  \n${EXTRA_A}\n`,
+    });
+    expect(res.status).toBe(302);
+    expect(loadSecrets(paths)?.extraAnthropicApiKeys).toEqual([EXTRA_A, EXTRA_B]);
+    expect(changed.at(-1)?.extraAnthropicApiKeys).toEqual([EXTRA_A, EXTRA_B]);
+
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toContain("More Anthropic API keys (optional, one per line)");
+    expect(html).toContain("2 more keys saved");
+    expect(html).toContain("Remove the saved extra keys");
+    for (const fragment of ["EXTRA_A", "EXTRA_B", API_KEY]) expect(html).not.toContain(fragment);
+    expect(html).toMatch(/<textarea[^>]*name="extraAnthropicApiKeys"[^>]*><\/textarea>/);
+  });
+
+  test("a single saved extra key reads '1 more key saved'", async () => {
+    const { app } = setup();
+    await post(app, "/setup", { ...VALID_SETUP, extraAnthropicApiKeys: EXTRA_A });
+    expect(await (await req(app, "/setup")).text()).toContain("1 more key saved");
+  });
+
+  test("an extra key equal to the main key is dropped", async () => {
+    const { app, paths } = setup();
+    await post(app, "/setup", { ...VALID_SETUP, extraAnthropicApiKeys: `${API_KEY}\n${EXTRA_A}` });
+    expect(loadSecrets(paths)?.extraAnthropicApiKeys).toEqual([EXTRA_A]);
+  });
+
+  test("a blank textarea keeps the saved extra keys; new lines replace them", async () => {
+    const { app, paths } = setup();
+    await post(app, "/setup", { ...VALID_SETUP, extraAnthropicApiKeys: `${EXTRA_A}\n${EXTRA_B}` });
+    await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "", extraAnthropicApiKeys: "  \n" });
+    expect(loadSecrets(paths)?.extraAnthropicApiKeys).toEqual([EXTRA_A, EXTRA_B]);
+    await post(app, "/setup", { ...VALID_SETUP, extraAnthropicApiKeys: EXTRA_B });
+    expect(loadSecrets(paths)?.extraAnthropicApiKeys).toEqual([EXTRA_B]);
+  });
+
+  test("the remove checkbox clears the saved extra keys", async () => {
+    const { app, paths } = setup();
+    await post(app, "/setup", { ...VALID_SETUP, extraAnthropicApiKeys: EXTRA_A });
+    await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", removeExtraAnthropicApiKeys: "on" });
+    const saved = loadSecrets(paths);
+    expect(saved?.extraAnthropicApiKeys).toBeUndefined();
+    expect(saved?.anthropicApiKey).toBe(API_KEY);
+    expect(await (await req(app, "/setup")).text()).not.toContain("more key");
+  });
+
+  test("a bad line is reported by its line number, without the value, and nothing is saved", async () => {
+    const { app, paths } = setup();
+    await post(app, "/setup", { ...VALID_SETUP, extraAnthropicApiKeys: EXTRA_A });
+    const res = await post(app, "/setup", {
+      ...VALID_SETUP,
+      extraAnthropicApiKeys: `${EXTRA_B}\n\nsk-ant has SPACEDKEY inside`,
+    });
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain("Line 3");
+    for (const fragment of ["SPACEDKEY", "EXTRA_B", "EXTRA_A"]) expect(html).not.toContain(fragment);
+    expect(loadSecrets(paths)?.extraAnthropicApiKeys).toEqual([EXTRA_A]);
+  });
+
+  test("more than 10 extra keys are refused", async () => {
+    const { app, paths } = setup();
+    const eleven = Array.from({ length: 11 }, (_, i) => `sk-ant-api03-MANY${i}`).join("\n");
+    const res = await post(app, "/setup", { ...VALID_SETUP, extraAnthropicApiKeys: eleven });
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain("at most 10");
+    expect(html).not.toContain("MANY");
+    expect(loadSecrets(paths)?.extraAnthropicApiKeys).toBeUndefined();
+  });
+
+  test("a Claude Code login token is refused as the main key and as an extra line", async () => {
+    const { app, paths } = setup();
+    const main = await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "sk-ant-oat01-MAINLEAK" });
+    expect(main.status).toBe(400);
+    const mainHtml = await main.text();
+    expect(mainHtml).toContain(LOGIN_TOKEN);
+    expect(mainHtml).not.toContain("MAINLEAK");
+
+    const extra = await post(app, "/setup", { ...VALID_SETUP, extraAnthropicApiKeys: `${EXTRA_A}\nsk-ant-oat01-EXTRALEAK` });
+    expect(extra.status).toBe(400);
+    const extraHtml = await extra.text();
+    expect(extraHtml).toContain("Line 2");
+    expect(extraHtml).toContain(LOGIN_TOKEN);
+    expect(extraHtml).not.toContain("EXTRALEAK");
+    expect(loadSecrets(paths)).toEqual(SECRETS);
+  });
+});
+
 describe("telegram and extension settings", () => {
   test("a bot token is saved, kept when the field is blank, and never rendered", async () => {
     const { app, paths } = setup();
