@@ -157,10 +157,7 @@ function readScreenshot(dir: string, name: string): Buffer | null {
 
 /** Re-runs jobs that were parked by the daily cap. The pipeline re-checks the cap itself. */
 export async function runDailySweep(deps: PipelineDeps): Promise<number> {
-  const parked = deps.repo
-    .list(1000)
-    .filter((j) => j.state === "ready" && j.reason === "daily_cap")
-    .reverse();
+  const parked = deps.repo.listByState("ready").filter((j) => j.reason === "daily_cap");
   for (const job of parked) await retryJob(job.id, deps);
   return parked.length;
 }

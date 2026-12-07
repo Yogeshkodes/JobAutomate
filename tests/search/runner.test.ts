@@ -517,6 +517,30 @@ describe("listings that are not admitted", () => {
     });
   });
 
+  test("a page that could not be read this time is deferred, retried next run, and does not hold up the queue", async () => {
+    const thin = (id: string, company: string) =>
+      listing({ externalId: id, url: `https://remoteok.com/${id}`, text: "short", company });
+    const c = connector("remoteok", (_ctx, call) => ok(call === 1 ? [thin("a", "Alpha"), thin("b", "Beta"), thin("c", "Gamma")] : []));
+    const t = setup({ search: { maxNewJobsPerRun: 1 }, connectors: [c] });
+    t.readPage.mockImplementation(async (url: string) =>
+      url.endsWith("/a") ? { ok: false, reason: "transient" } : { ok: true, text: TEXT },
+    );
+
+    const first = await run(t);
+    expect(first.admittedJobIds).toHaveLength(1);
+    expect(t.searchRepo.deferredHits(10).map((h) => [h.externalId, h.reason])).toEqual([
+      ["a", "page_transient"],
+      ["c", "over_run_cap"],
+    ]);
+
+    advance(t, 2 * DAY);
+    const second = await run(t);
+    // "a" fails again but stays deferred; "c" behind it is still admitted in the same run.
+    expect(second.admittedJobIds).toHaveLength(1);
+    expect(t.searchRepo.hitForJob(second.admittedJobIds[0] ?? 0)?.externalId).toBe("c");
+    expect(t.searchRepo.deferredHits(10).map((h) => [h.externalId, h.reason])).toEqual([["a", "page_transient"]]);
+  });
+
   test("keep() passes only listings that pass the pre-filter and were not stored before", async () => {
     const seen = listing({ externalId: "seen", url: "https://remoteok.com/seen" });
     let keepResults: boolean[] = [];

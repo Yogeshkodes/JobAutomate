@@ -221,7 +221,7 @@ async function settleTask(task: PortalTaskRow, outcome: EndedOutcome, deps: Pipe
 export async function settleOrphanedPortalJobs(deps: PipelineDeps): Promise<number> {
   const tasks = deps.portalTasks;
   if (tasks === undefined) return 0;
-  const candidates = deps.repo.list(1000).filter((j) => j.state === "ready" && j.reason?.includes(PORTAL_QUEUED) === true);
+  const candidates = deps.repo.listByState("ready").filter((j) => j.reason?.includes(PORTAL_QUEUED) === true);
   let settled = 0;
   for (const candidate of candidates) {
     // Read again inside the queue: a run or a decision that came first may have moved the job on.

@@ -212,7 +212,10 @@ async function handleListing(raw: Listing, ctx: RunContext, existing: HitRow | n
   if (listing.text.trim().length < MIN_DESCRIPTION_CHARS) {
     // Outside the queue on purpose (D10): the browser fallback enters it by itself.
     const page = await deps.readPage(listing.url);
-    if (!page.ok) return settle("failed", `page_${page.reason}`);
+    if (!page.ok) {
+      // A timeout or network blip is tried again on a later run; anything else will not change by waiting.
+      return page.reason === "transient" ? settle("deferred", "page_transient") : settle("failed", `page_${page.reason}`);
+    }
     listing = { ...listing, text: page.text };
   }
 
@@ -253,7 +256,8 @@ async function admitDeferred(ctx: RunContext): Promise<void> {
         markFailed(hit, ctx.deps);
         continue;
       }
-      if (outcome === "deferred") return;
+      // Stop only when a cap is reached; a page that could not be read this time must not hold up the hits behind it.
+      if (outcome === "deferred" && overCap(ctx) !== null) return;
     }
   }
 }

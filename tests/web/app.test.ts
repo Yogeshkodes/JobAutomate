@@ -1869,6 +1869,15 @@ describe("runDailySweep", () => {
     expect(await runDailySweep(deps)).toBe(0);
   });
 
+  test("runDailySweep still finds a parked job behind more than 1000 newer jobs", async () => {
+    const { deps, repo } = setup();
+    const parked = repo.insertJob({ sourceKind: "text", sourceText: "x", sourceUrl: null });
+    repo.update(parked.id, { state: "ready", reason: "daily_cap" });
+    for (let i = 0; i < 1001; i += 1) repo.insertJob({ sourceKind: "text", sourceText: `n${i}`, sourceUrl: null });
+    expect(repo.listByState("ready").map((j) => j.id)).toEqual([parked.id]);
+    expect(await runDailySweep(deps)).toBe(1);
+  });
+
   test("runDailySweep ignores other ready jobs", async () => {
     const { deps, repo } = setup();
     const job = repo.insertJob({ sourceKind: "text", sourceText: "x", sourceUrl: null });

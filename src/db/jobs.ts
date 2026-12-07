@@ -177,6 +177,11 @@ export class JobRepo {
     return this.db.prepare("SELECT * FROM jobs ORDER BY id DESC LIMIT ?").all(limit).map(toJob);
   }
 
+  /** Jobs in `state`, oldest first. Sweeps use this so an old parked job is never cut off by a row limit. */
+  listByState(state: JobState): JobRow[] {
+    return this.db.prepare("SELECT * FROM jobs WHERE state = ? ORDER BY id ASC").all(state).map(toJob);
+  }
+
   update(id: number, patch: JobPatch): JobRow {
     const now = new Date().toISOString();
     const sets: string[] = [];

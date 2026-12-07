@@ -327,7 +327,7 @@ describe("runPeriodicSweep", () => {
     const t = setup();
     const queued = await t.submit();
     t.clock.now = new Date(t.clock.now.getTime() + QUEUE_TTL_MS + 1000);
-    vi.spyOn(t.repo, "list").mockImplementationOnce(() => {
+    vi.spyOn(t.repo, "listByState").mockImplementationOnce(() => {
       throw new RangeError("boom");
     });
 
