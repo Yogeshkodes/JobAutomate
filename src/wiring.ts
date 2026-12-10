@@ -2,6 +2,9 @@ import type { BrowserContext } from "playwright";
 import type { DatabaseSync } from "node:sqlite";
 import { MailReadError, createImapMailSource, type MailSource } from "./accounts/verification.js";
 import { createClaudeAi } from "./ai/claude.js";
+import { SubscriptionLimitError, localHhMm } from "./ai/claudeCode/errors.js";
+import type { ClaudeCodeRunner } from "./ai/claudeCode/run.js";
+import { createClaudeCodeAi } from "./ai/claudeCodeAi.js";
 import { createKeyPool, type ClaudeClient } from "./ai/keyPool.js";
 import { SetupRequiredError, type Ai } from "./ai/types.js";
 import { createGmailSender, type EmailSender } from "./apply/emailSender.js";
@@ -16,6 +19,7 @@ import { recoverInterruptedSubmits, type PipelineDeps } from "./pipeline/process
 import { decidePortalAction, type PortalDecideDeps } from "./portal/decide.js";
 import type { PortalTaskRepo } from "./portal/tasks.js";
 import type { Profile } from "./profile/schema.js";
+import { createClaudeCodeJobSearch } from "./search/claudeCodeSearch.js";
 import { buildConnectors } from "./search/connectors/index.js";
 import { createSearchHttp, type FetchLike } from "./search/http.js";
 import { runDigestIfDue } from "./search/digest.js";
@@ -52,48 +56,134 @@ const refuseWithoutKeys = async (): Promise<never> => {
   throw new SetupRequiredError(SETUP_REQUIRED_MESSAGE);
 };
 
-/** With no API key saved there is nothing to call: every method refuses like before setup. */
-const noKeyAi: Ai = { triage: refuseWithoutKeys, writeEmail: refuseWithoutKeys, answerFormFields: refuseWithoutKeys };
-const noKeySearchAi: JobSearchAi = { findJobs: refuseWithoutKeys };
+/** A limit from an AI job, or from web search (which wraps it as the `cause` of a WebSearchError). */
+export function isSubscriptionLimit(err: unknown): boolean {
+  return err instanceof SubscriptionLimitError || (err instanceof Error && err.cause instanceof SubscriptionLimitError);
+}
+
+const noRunner = async (): Promise<never> => {
+  throw new Error("Subscription mode needs Claude Code, but this app was started without it.");
+};
+
+export type LiveFactoryOptions = {
+  /** Runs `claude -p` for subscription mode. Without it, subscription mode refuses every call. */
+  runner?: ClaudeCodeRunner;
+};
 
 /**
  * The real services. `makePool` builds the Claude client over the keys (tests pass a fake). One
  * pool serves both the AI and web search for a given secrets object, so a key one of them found
  * rejected or rate limited is skipped by the other too. Saving secrets builds a new pool.
+ *
+ * `settings.ai` is read on every call, so switching between the API keys and the subscription on the
+ * setup page applies to the next call. In subscription mode the API keys are used only when the backup
+ * is ticked, and only for a call the subscription limit refused (or while that limit lasts).
  */
 export function createLiveFactories(
   makePool: (keys: readonly string[]) => ClaudeClient = (keys) => createKeyPool(keys),
-): ServiceFactories {
+  opts: LiveFactoryOptions = {},
+): ServiceFactories & Required<Pick<ServiceFactories, "makeSearchAi">> {
+  const runner = opts.runner;
   let current: { secrets: Secrets; pool: ClaudeClient } | null = null;
   const poolFor = (secrets: Secrets): ClaudeClient => {
     if (current?.secrets !== secrets) current = { secrets, pool: makePool(claudeApiKeys(secrets)) };
     return current.pool;
   };
+
+  /**
+   * Picks the route for one call. `replayOnLimit` is false for web search: a run the limit stopped has
+   * already spent searches and kept none of its finds, so it is not run again; the next run uses the pool.
+   */
+  function route<T>(
+    getSettings: () => Settings,
+    viaSubscription: (() => Promise<T>) | null,
+    viaPool: (() => Promise<T>) | null,
+    replayOnLimit: boolean,
+  ): Promise<T> {
+    const ai = getSettings().ai;
+    // With no API key saved there is nothing to call: API mode refuses like before setup.
+    if (ai.mode === "api") return viaPool ? viaPool() : refuseWithoutKeys();
+    if (!viaSubscription || !runner) return noRunner();
+    const backup = ai.useApiKeysWhenLimited ? viaPool : null;
+    if (!backup) return viaSubscription();
+    if (runner.limitedUntil() !== null) return backup();
+    return viaSubscription().catch((err: unknown) => {
+      if (replayOnLimit && isSubscriptionLimit(err)) return backup();
+      throw err;
+    });
+  }
+
   return {
     makeAi(secrets, getSettings) {
-      if (claudeApiKeys(secrets).length === 0) return noKeyAi;
-      const client = poolFor(secrets);
+      const client = claudeApiKeys(secrets).length === 0 ? null : poolFor(secrets);
+      const subscription = runner ? createClaudeCodeAi(runner, getSettings) : null;
       // Settings are read per call so a model change on the setup page applies without a restart.
+      const via = <T>(call: (ai: Ai) => Promise<T>): Promise<T> =>
+        route(
+          getSettings,
+          subscription ? () => call(subscription) : null,
+          client ? () => call(createClaudeAi(client, getSettings())) : null,
+          true,
+        );
       return {
-        triage: (input, profile) => createClaudeAi(client, getSettings()).triage(input, profile),
-        writeEmail: (job, profile, resumeLabel) =>
-          createClaudeAi(client, getSettings()).writeEmail(job, profile, resumeLabel),
-        answerFormFields: (fields, job, profile) =>
-          createClaudeAi(client, getSettings()).answerFormFields(fields, job, profile),
+        triage: (input, profile) => via((ai) => ai.triage(input, profile)),
+        writeEmail: (job, profile, resumeLabel) => via((ai) => ai.writeEmail(job, profile, resumeLabel)),
+        answerFormFields: (fields, job, profile) => via((ai) => ai.answerFormFields(fields, job, profile)),
       };
     },
     makeSender: (secrets, fromName) => createGmailSender(secrets, fromName),
     makeMail: (secrets) => createImapMailSource(secrets),
-    makeSearchAi: (secrets, getSettings) =>
-      claudeApiKeys(secrets).length === 0 ? noKeySearchAi : createClaudeJobSearch(poolFor(secrets), getSettings),
+    makeSearchAi(secrets, getSettings) {
+      const pool = claudeApiKeys(secrets).length === 0 ? null : createClaudeJobSearch(poolFor(secrets), getSettings);
+      const subscription = runner ? createClaudeCodeJobSearch(runner, getSettings) : null;
+      return {
+        findJobs: (plan, terms) =>
+          route(
+            getSettings,
+            subscription ? () => subscription.findJobs(plan, terms) : null,
+            pool ? () => pool.findJobs(plan, terms) : null,
+            false,
+          ),
+      };
+    },
   };
 }
 
-export const liveFactories: ServiceFactories = createLiveFactories();
+export const liveFactories = createLiveFactories();
 
 function makeLiveSearchAi(secrets: Secrets, getSettings: () => Settings): JobSearchAi {
-  const keys = claudeApiKeys(secrets);
-  return keys.length === 0 ? noKeySearchAi : createClaudeJobSearch(createKeyPool(keys), getSettings);
+  return liveFactories.makeSearchAi(secrets, getSettings);
+}
+
+/** The Telegram text sent when a limited period starts. */
+export function subscriptionLimitNotice(resetAt: Date): string {
+  return `Your Claude subscription limit is reached. Jobs that need Claude will fail until about ${localHhMm(resetAt)}; press Retry on them after that.`;
+}
+
+export type LimitNotice = {
+  /** Pass as the runner's `onLimit`. Never throws; the send runs in the background. */
+  onLimit(resetAt: Date): void;
+  /** Late binding: the runner exists before Telegram does. Pass `TelegramRuntime.sendText`. */
+  setSend(send: (text: string) => Promise<boolean>): void;
+};
+
+/** Tells the owner on Telegram that the subscription limit was reached (once per limited period; the runner decides when). */
+export function createLimitNotice(log: (line: string) => void = (line) => console.error(line)): LimitNotice {
+  let send: ((text: string) => Promise<boolean>) | null = null;
+  return {
+    onLimit(resetAt) {
+      if (!send) {
+        log("Claude Code: the subscription limit notice was not sent (Telegram is not ready).");
+        return;
+      }
+      send(subscriptionLimitNotice(resetAt)).catch((err: unknown) => {
+        log(`Claude Code: the subscription limit notice could not be sent (${errorClass(err)}).`);
+      });
+    },
+    setSend(next) {
+      send = next;
+    },
+  };
 }
 
 export type Services = {

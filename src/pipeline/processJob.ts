@@ -10,6 +10,12 @@ import type { Page } from "playwright";
 import { z } from "zod";
 import type { Vault } from "../accounts/vault.js";
 import type { MailSource, WaitOptions } from "../accounts/verification.js";
+import {
+  ClaudeCodeError,
+  ClaudeCodeNotFoundError,
+  ClaudeCodeNotLoggedInError,
+  SubscriptionLimitError,
+} from "../ai/claudeCode/errors.js";
 import { AiRefusalError, SetupRequiredError, TriageSchema, type Ai, type EmailDraft, type Triage } from "../ai/types.js";
 import { EmailSendError, type EmailSender } from "../apply/emailSender.js";
 import type { Paths } from "../config/paths.js";
@@ -290,6 +296,14 @@ function finish(deps: Pick<PipelineDeps, "repo">, jobId: number, outcome: Outcom
 export function failureReason(err: unknown): string {
   if (err instanceof AiRefusalError || err instanceof EmailSendError) return err.message;
   if (err instanceof SetupRequiredError) return "Finish setup first.";
+  if (
+    err instanceof SubscriptionLimitError ||
+    err instanceof ClaudeCodeNotLoggedInError ||
+    err instanceof ClaudeCodeNotFoundError
+  ) {
+    return err.message;
+  }
+  if (err instanceof ClaudeCodeError) return `Claude Code failed (${err.category}). Retry, or check the server log.`;
   // Anthropic SDK errors carry the server's message text, so only the kind (class or status) is used.
   if (err instanceof AuthenticationError) return "Claude rejected the API key. Check it on the setup page.";
   if (err instanceof PermissionDeniedError) return "This API key is not allowed to use the model.";

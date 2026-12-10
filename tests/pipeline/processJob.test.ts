@@ -12,6 +12,12 @@ import {
   type Triage,
 } from "../../src/ai/types.js";
 import { Vault } from "../../src/accounts/vault.js";
+import {
+  ClaudeCodeError,
+  ClaudeCodeNotFoundError,
+  ClaudeCodeNotLoggedInError,
+  SubscriptionLimitError,
+} from "../../src/ai/claudeCode/errors.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
@@ -26,6 +32,7 @@ import {
   StaleAnswerError,
   answerQuestion,
   expireJob,
+  failureReason,
   processJob,
   retryJob,
   retryKind,
@@ -1108,5 +1115,22 @@ describe("jobs found by auto search", () => {
     const { job } = foundJob(t, null);
     const done = await processJob(job.id, { kind: "text", text: POST, url: null }, t.deps);
     expect(done.state).toBe("sent");
+  });
+});
+
+describe("failureReason for Claude Code errors", () => {
+  test("failureReason maps the four Claude Code errors to their exact copy", () => {
+    const resetAt = new Date(2026, 11, 10, 15, 30);
+    expect(failureReason(new SubscriptionLimitError(resetAt))).toBe("Claude subscription limit reached. Retry after about 15:30.");
+    expect(failureReason(new ClaudeCodeNotLoggedInError())).toBe(
+      "Claude Code is not logged in on this computer. Run `claude` once and log in.",
+    );
+    expect(failureReason(new ClaudeCodeNotFoundError())).toBe(
+      "Claude Code was not found. Install it, or set its path on the setup page.",
+    );
+    expect(failureReason(new ClaudeCodeError("timeout"))).toBe("Claude Code failed (timeout). Retry, or check the server log.");
+    expect(failureReason(new ClaudeCodeError("bad-output"))).toBe(
+      "Claude Code failed (bad-output). Retry, or check the server log.",
+    );
   });
 });

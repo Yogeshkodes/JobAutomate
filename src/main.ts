@@ -1,4 +1,6 @@
+import path from "node:path";
 import { serve } from "@hono/node-server";
+import { createClaudeCodeRunner } from "./ai/claudeCode/run.js";
 import { resolvePaths } from "./config/paths.js";
 import { loadSecrets, saveSecrets, type Secrets } from "./config/secrets.js";
 import { loadSettings } from "./config/settings.js";
@@ -13,6 +15,8 @@ import { Vault } from "./accounts/vault.js";
 import {
   createAppBrowser,
   createFetchFn,
+  createLimitNotice,
+  createLiveFactories,
   createPortalApiDeps,
   createSearchRuntime,
   createServices,
@@ -41,7 +45,22 @@ const db = openDb(paths.dbFile);
 const getProfile = () => loadProfile(paths) ?? emptyProfile();
 const getSettings = () => loadSettings(paths);
 
-const services = createServices(loadSecrets(paths), getProfile, getSettings);
+// Subscription mode runs the local `claude` command here, one call at a time, in an empty folder of its own.
+// The limit notice is sent through Telegram, which is created further down.
+const limitNotice = createLimitNotice();
+const claudeCode = createClaudeCodeRunner({
+  command: () => getSettings().ai.claudeCommand,
+  workDir: path.join(paths.dataDir, "claude-code-workdir"),
+  log: (line) => console.error(line),
+  onLimit: (resetAt) => limitNotice.onLimit(resetAt),
+});
+
+const services = createServices(
+  loadSecrets(paths),
+  getProfile,
+  getSettings,
+  createLiveFactories(undefined, { runner: claudeCode }),
+);
 
 // Chromium only starts when the first job with an application form needs it.
 const browser = createAppBrowser(paths, getSettings);
@@ -103,6 +122,8 @@ const telegram = createTelegramRuntime({
     onSecretsChanged(secrets);
   },
 });
+
+limitNotice.setSend((text) => telegram.sendText(text));
 
 /** Saving secrets on the setup page rebuilds the AI, sender and inbox reader, and the bot if its token changed. */
 function onSecretsChanged(secrets: Secrets): void {
@@ -189,6 +210,12 @@ async function shutdown(): Promise<void> {
   // The bot loop and any message in flight must be done before the database closes.
   const telegramGrace = new Promise<void>((resolve) => setTimeout(resolve, TELEGRAM_STOP_GRACE_MS).unref());
   await Promise.race([telegramStopped, telegramGrace]);
+  // After the drain, so a Claude call of the running job could finish; this ends any call still going.
+  try {
+    await claudeCode.close();
+  } catch (err) {
+    console.error(`Claude Code did not stop cleanly (${errorName(err)}).`);
+  }
   try {
     await browser.close();
   } catch (err) {
