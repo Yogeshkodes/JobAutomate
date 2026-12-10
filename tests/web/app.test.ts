@@ -334,6 +334,8 @@ describe("how the app reaches Claude", () => {
     // Old settings load as API mode, so that option is the one selected.
     expect(html).toMatch(/<input type="radio" name="aiMode" value="api" checked>/);
     expect(html).toContain('action="/setup/check-claude-code"');
+    // The button checks the saved command, not the text typed in the field.
+    expect(html).toContain("The check uses the saved command. Save first if you changed it.");
   });
 
   test("saves subscription mode without any API key", async () => {

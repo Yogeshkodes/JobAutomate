@@ -39,6 +39,7 @@ describe("subscription mode documentation", () => {
       "runs your own installed `claude`",
       "Check Claude Code",
       "logged in with an API key",
+      "The check uses the command path that is saved, so press **Save** first if you changed it",
     ]) {
       expect(body, needle).toContain(needle);
     }

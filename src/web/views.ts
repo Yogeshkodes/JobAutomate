@@ -153,6 +153,7 @@ ${textInput("claudeCommand", "Claude Code command (subscription only)", form.cla
 <div class="hint">Usually just claude. Enter the full path if the app cannot find it.</div>
 ${checkLine}
 <button type="submit" form="claude-check-form">Check Claude Code</button>
+<div class="hint">The check uses the saved command. Save first if you changed it.</div>
 <label><input type="checkbox" name="useApiKeysWhenLimited" value="on"${form.useApiKeysWhenLimited && view.hasAnyApiKey ? " checked" : ""}${view.hasAnyApiKey ? "" : " disabled"}> ${e(AI_CHOICE_TEXT.backup)}</label>
 <div class="hint">${e(backupHint)}</div>
 </fieldset>`;

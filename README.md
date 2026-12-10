@@ -87,7 +87,7 @@ Instead of API keys, the app can use your own Claude subscription (Pro or Max) t
 2. In a terminal, run `claude` once and log in with your Claude account (not with an API key).
 3. On the setup page, under **How should the app reach Claude?**, choose **My Claude subscription (uses the Claude Code installed on this computer)**. No API key is needed for this.
 4. If the app cannot find Claude Code, enter its full path in **Claude Code command** (the default is `claude`).
-5. Save, or press **Check Claude Code**. The check finds Claude Code, reads its version, and makes one tiny call to prove the login works. The result shows on the setup page. The setup saves even when the check fails; fix what it says and press **Check Claude Code** again. When the app starts, it runs the same check without the tiny call and writes the result to the log.
+5. Press **Save**. Saving also runs the check. You can press **Check Claude Code** later to run it again. The check uses the command path that is saved, so press **Save** first if you changed it. The check finds Claude Code, reads its version, and makes one tiny call to prove the login works. The result shows on the setup page. The setup saves even when the check fails; fix what it says and press **Check Claude Code** again. When the app starts, it runs the same check without the tiny call and writes the result to the log.
 
 Good to know:
 
