@@ -185,6 +185,54 @@ describe("the Claude key pool in the live factories", () => {
     expect(pools[0]!.fake.parse).toHaveBeenCalledTimes(1);
   });
 
+  test("claudeApiKeys skips a missing main key", () => {
+    const { anthropicApiKey: _main, ...noMain } = secrets;
+    expect(claudeApiKeys({ ...noMain, extraAnthropicApiKeys: ["k2"] })).toEqual(["k2"]);
+    expect(claudeApiKeys(noMain)).toEqual([]);
+  });
+
+  test("with no keys at all, the AI and web search refuse with 'Finish setup first' and no pool is built", async () => {
+    const { anthropicApiKey: _main, ...noMain } = secrets;
+    const makePool = vi.fn(() => fakeClaude().client);
+    const factories = createLiveFactories(makePool);
+    const services = createServices(noMain, emptyProfile, () => DEFAULT_SETTINGS, factories);
+
+    await expect(services.ai.triage(input, emptyProfile())).rejects.toBeInstanceOf(SetupRequiredError);
+    await expect(services.ai.triage(input, emptyProfile())).rejects.toThrow(SETUP_REQUIRED_MESSAGE);
+    await expect(
+      services.searchAi.findJobs({ general: { maxUses: 1 }, companies: [] }, {
+        roles: [],
+        skills: [],
+        locations: [],
+        regions: [],
+        remoteOnly: false,
+        maxAgeDays: 14,
+        excludeKeywords: [],
+        country: "",
+      }),
+    ).rejects.toBeInstanceOf(SetupRequiredError);
+    expect(makePool).not.toHaveBeenCalled();
+  });
+
+  test("the default web search (no makeSearchAi factory) also refuses when there are no keys", async () => {
+    const { anthropicApiKey: _main, ...noMain } = secrets;
+    const { factories } = fakeFactories();
+    const services = createServices(noMain, emptyProfile, () => DEFAULT_SETTINGS, factories);
+
+    await expect(
+      services.searchAi.findJobs({ general: { maxUses: 1 }, companies: [] }, {
+        roles: [],
+        skills: [],
+        locations: [],
+        regions: [],
+        remoteOnly: false,
+        maxAgeDays: 14,
+        excludeKeywords: [],
+        country: "",
+      }),
+    ).rejects.toThrow(SETUP_REQUIRED_MESSAGE);
+  });
+
   test("claudeApiKeys lists the main key first, then the extras, without duplicates", () => {
     expect(claudeApiKeys(secrets)).toEqual(["sk-ant-test"]);
     expect(claudeApiKeys({ ...secrets, extraAnthropicApiKeys: ["sk-ant-b", "sk-ant-test", "sk-ant-b", "sk-ant-c"] })).toEqual([

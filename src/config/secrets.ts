@@ -18,8 +18,8 @@ export function isClaudeCodeLoginToken(key: string): boolean {
 }
 
 export const SecretsSchema = z.object({
-  /** The first key Claude calls use. */
-  anthropicApiKey: z.string().min(1),
+  /** The first key Claude calls use. Optional: subscription mode needs no API key. */
+  anthropicApiKey: z.string().min(1).optional(),
   /**
    * Optional further keys, tried in order when the keys before them cannot serve a call (see
    * src/ai/keyPool.ts). Duplicates are dropped. Files from before this field load unchanged.
@@ -45,7 +45,7 @@ export type Secrets = z.infer<typeof SecretsSchema>;
  * file saved before this check still starts the app, and the setup page then asks for an API key.
  */
 export const SaveSecretsSchema = SecretsSchema.superRefine((s, ctx) => {
-  if (isClaudeCodeLoginToken(s.anthropicApiKey)) {
+  if (s.anthropicApiKey !== undefined && isClaudeCodeLoginToken(s.anthropicApiKey)) {
     ctx.addIssue({ code: "custom", path: ["anthropicApiKey"], message: LOGIN_TOKEN_MESSAGE });
   }
   for (const [index, key] of (s.extraAnthropicApiKeys ?? []).entries()) {

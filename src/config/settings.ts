@@ -52,6 +52,17 @@ const SearchSettingsSchema = z.object({
     .prefault({}),
 });
 
+/**
+ * Which Claude the app talks to. "api" uses the saved API keys; "subscription" runs the local
+ * Claude Code command. Old settings files without this block load as "api".
+ */
+const AiSettingsSchema = z.object({
+  mode: z.enum(["api", "subscription"]).default("api"),
+  claudeCommand: z.string().min(1).default("claude"),
+  /** Subscription mode only: fall back to the API keys after the subscription limit is reached. */
+  useApiKeysWhenLimited: z.boolean().default(false),
+});
+
 export const SettingsSchema = z.object({
   practiceMode: z.boolean().default(true),
   fitThreshold: z.number().min(0).max(100).default(60),
@@ -75,6 +86,7 @@ export const SettingsSchema = z.object({
     })
     .default(DEFAULT_MODELS),
   search: SearchSettingsSchema.prefault({}),
+  ai: AiSettingsSchema.prefault({}),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

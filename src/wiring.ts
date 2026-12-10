@@ -42,10 +42,19 @@ export type ServiceFactories = {
   makeSearchAi?(secrets: Secrets, getSettings: () => Settings): JobSearchAi;
 };
 
-/** The keys Claude calls may use, in the order they are tried: the main key, then the extras. */
+/** The keys Claude calls may use, in the order they are tried: the main key (if saved), then the extras. May be empty. */
 export function claudeApiKeys(secrets: Secrets): string[] {
-  return [...new Set([secrets.anthropicApiKey, ...(secrets.extraAnthropicApiKeys ?? [])])];
+  const main = secrets.anthropicApiKey === undefined ? [] : [secrets.anthropicApiKey];
+  return [...new Set([...main, ...(secrets.extraAnthropicApiKeys ?? [])])];
 }
+
+const refuseWithoutKeys = async (): Promise<never> => {
+  throw new SetupRequiredError(SETUP_REQUIRED_MESSAGE);
+};
+
+/** With no API key saved there is nothing to call: every method refuses like before setup. */
+const noKeyAi: Ai = { triage: refuseWithoutKeys, writeEmail: refuseWithoutKeys, answerFormFields: refuseWithoutKeys };
+const noKeySearchAi: JobSearchAi = { findJobs: refuseWithoutKeys };
 
 /**
  * The real services. `makePool` builds the Claude client over the keys (tests pass a fake). One
@@ -62,6 +71,7 @@ export function createLiveFactories(
   };
   return {
     makeAi(secrets, getSettings) {
+      if (claudeApiKeys(secrets).length === 0) return noKeyAi;
       const client = poolFor(secrets);
       // Settings are read per call so a model change on the setup page applies without a restart.
       return {
@@ -74,14 +84,16 @@ export function createLiveFactories(
     },
     makeSender: (secrets, fromName) => createGmailSender(secrets, fromName),
     makeMail: (secrets) => createImapMailSource(secrets),
-    makeSearchAi: (secrets, getSettings) => createClaudeJobSearch(poolFor(secrets), getSettings),
+    makeSearchAi: (secrets, getSettings) =>
+      claudeApiKeys(secrets).length === 0 ? noKeySearchAi : createClaudeJobSearch(poolFor(secrets), getSettings),
   };
 }
 
 export const liveFactories: ServiceFactories = createLiveFactories();
 
 function makeLiveSearchAi(secrets: Secrets, getSettings: () => Settings): JobSearchAi {
-  return createClaudeJobSearch(createKeyPool(claudeApiKeys(secrets)), getSettings);
+  const keys = claudeApiKeys(secrets);
+  return keys.length === 0 ? noKeySearchAi : createClaudeJobSearch(createKeyPool(keys), getSettings);
 }
 
 export type Services = {

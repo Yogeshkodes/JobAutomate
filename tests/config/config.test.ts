@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { resolvePaths, type Paths } from "../../src/config/paths.js";
 import { generateExtensionToken, loadSecrets, saveSecrets, type Secrets } from "../../src/config/secrets.js";
-import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "../../src/config/settings.js";
+import { DEFAULT_SETTINGS, SettingsSchema, loadSettings, saveSettings } from "../../src/config/settings.js";
 
 const SEARCH_DEFAULTS = {
   enabled: false,
@@ -24,6 +24,8 @@ const SEARCH_DEFAULTS = {
   webSearch: { enabled: false, maxSearchesPerDay: 10, generalSearchesPerRun: 3 },
   digest: { enabled: true, hour: 19 },
 };
+
+const AI_DEFAULTS = { mode: "api", claudeCommand: "claude", useApiKeysWhenLimited: false };
 
 let tmp: string;
 let p: Paths;
@@ -98,7 +100,17 @@ describe("settings", () => {
       browserHeadless: false,
       models: { triage: "claude-haiku-5-5", writing: "claude-opus-5-5" },
       search: SEARCH_DEFAULTS,
+      ai: AI_DEFAULTS,
     });
+  });
+
+  test("loads an old settings file without ai as api mode", () => {
+    fs.writeFileSync(p.settingsFile, JSON.stringify({}));
+    expect(loadSettings(p).ai).toEqual({ mode: "api", claudeCommand: "claude", useApiKeysWhenLimited: false });
+  });
+
+  test("rejects an empty claudeCommand", () => {
+    expect(SettingsSchema.safeParse({ ai: { claudeCommand: "" } }).success).toBe(false);
   });
 
   test("search settings default to off with the D13 values", () => {
@@ -355,6 +367,13 @@ describe("secrets", () => {
   test("saveSecrets rejects an invalid gmail address and writes nothing", () => {
     expect(() => saveSecrets(p, { ...valid, gmailAddress: "not-an-email" })).toThrow();
     expect(fs.existsSync(p.secretsFile)).toBe(false);
+  });
+
+  test("loads secrets without anthropicApiKey", () => {
+    fs.writeFileSync(p.secretsFile, JSON.stringify({ gmailAddress: "me@gmail.com", gmailAppPassword: "abcd efgh ijkl mnop" }));
+    const loaded = loadSecrets(p);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.anthropicApiKey).toBeUndefined();
   });
 
   test("saveSecrets rejects an empty api key", () => {
