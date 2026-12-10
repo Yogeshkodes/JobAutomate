@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test, vi, type Mock } from "vitest";
 import { SubscriptionLimitError, ClaudeCodeError } from "../../src/ai/claudeCode/errors.js";
 import type { ClaudeCodeCall, ClaudeCodeResult, ClaudeCodeRunner } from "../../src/ai/claudeCode/run.js";
+import { LOGIN_GATE_OFF } from "../helpers/fakeClaudeCodeRunner.js";
 import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 import { createClaudeCodeJobSearch } from "../../src/search/claudeCodeSearch.js";
@@ -33,7 +34,7 @@ type Setup = {
 
 function setup(): Setup {
   const run = vi.fn<(call: ClaudeCodeCall) => Promise<ClaudeCodeResult>>();
-  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {} };
+  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {}, ...LOGIN_GATE_OFF };
   const log = vi.fn<(line: string) => void>();
   const settings: Settings = DEFAULT_SETTINGS;
   return {

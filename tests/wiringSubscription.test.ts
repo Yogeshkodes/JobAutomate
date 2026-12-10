@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ClaudeCodeError, ClaudeCodeLoginTypeError, SubscriptionLimitError } from "../src/ai/claudeCode/errors.js";
 import { createClaudeCodeRunner, type ClaudeCodeResult, type ClaudeCodeRunner } from "../src/ai/claudeCode/run.js";
+import { LOGIN_GATE_OFF } from "./helpers/fakeClaudeCodeRunner.js";
 import type { ClaudeClient } from "../src/ai/keyPool.js";
 import { SetupRequiredError, type Triage } from "../src/ai/types.js";
 import type { Secrets } from "../src/config/secrets.js";
@@ -90,7 +91,7 @@ function fakeRunner(...answers: (ClaudeCodeResult | Error)[]) {
     if (next instanceof Error) throw next;
     return next;
   });
-  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => limited, setLoginBlock: () => {} };
+  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => limited, setLoginBlock: () => {}, ...LOGIN_GATE_OFF };
   return { runner, run, endLimit: () => (limited = null) };
 }
 

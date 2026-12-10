@@ -50,19 +50,22 @@ export async function checkClaudeCode(opts: {
 }): Promise<ClaudeCodeCheck> {
   const once = (args: string[]) =>
     runClaudeCommandOnce({ command: opts.command, args, workDir: opts.workDir, timeoutMs: COMMAND_TIMEOUT_MS, ...(opts.spawnImpl ? { spawnImpl: opts.spawnImpl } : {}) });
+  // Settings saved while this check runs make its answer stale; the runner then ignores it.
+  const token = opts.runner.loginCheckToken();
+  const loginRead = (block: string | null) => opts.runner.setLoginChecked(token, opts.command, block);
 
   const versionRun = await once(["--version"]);
   if (versionRun.kind === "not-found") {
-    opts.runner.setLoginBlock(null);
+    loginRead(null);
     return { ok: false, message: NOT_FOUND };
   }
   const version = versionRun.code === 0 ? parseVersion(versionRun.stdout) : undefined;
   if (!version) {
-    opts.runner.setLoginBlock(null);
+    loginRead(null);
     return { ok: false, message: "The command on the setup page did not answer like Claude Code. Check its path." };
   }
   if (isOlder(version, MIN_VERSION)) {
-    opts.runner.setLoginBlock(null);
+    loginRead(null);
     return {
       ok: false,
       version,
@@ -71,7 +74,7 @@ export async function checkClaudeCode(opts: {
   }
 
   const login = await readLogin(once);
-  opts.runner.setLoginBlock(login === "api_key" ? LOGIN_TYPE_MESSAGE : null);
+  loginRead(login === "api_key" ? LOGIN_TYPE_MESSAGE : null);
   if (login === "logged-out") return { ok: false, version, message: NOT_LOGGED_IN };
   // The tiny call would be paid for with that key, so it is not made.
   if (login === "api_key") return { ok: false, version, login, message: LOGIN_TYPE_MESSAGE };
@@ -164,9 +167,14 @@ export type ClaudeCodeChecker = {
   run(ping: boolean): Promise<ClaudeCodeCheck>;
   /** The latest finished check, or null before the first one. */
   last(): ClaudeCodeCheck | null;
+  /** The mode or command was saved: subscription calls wait for a new check before they start. */
+  invalidate(): void;
 };
 
-/** Holds the latest check result for the setup page; reads the command and model from the settings per check. */
+/**
+ * Holds the latest check result for the setup page; reads the command and model from the settings per check.
+ * Also the check the runner asks for when a call is waiting to learn how Claude Code is logged in.
+ */
 export function createClaudeCodeChecker(opts: {
   runner: ClaudeCodeRunner;
   getSettings: () => { ai: { claudeCommand: string }; models: { triage: string } };
@@ -174,13 +182,17 @@ export function createClaudeCodeChecker(opts: {
   spawnImpl?: SpawnImpl;
 }): ClaudeCodeChecker {
   let last: ClaudeCodeCheck | null = null;
-  let running: { ping: boolean; done: Promise<ClaudeCodeCheck> } | null = null;
+  type Running = { ping: boolean; token: number; command: string; done: Promise<ClaudeCodeCheck> };
+  let running: Running | null = null;
   const run = (pingNow: boolean): Promise<ClaudeCodeCheck> => {
-    if (running) {
+    const settings = opts.getSettings();
+    // A check started for other settings is not joined: its tiny call may be queued behind calls that wait
+    // for this very check, so waiting on it could never end.
+    if (running && running.token === opts.runner.loginCheckToken() && running.command === settings.ai.claudeCommand) {
       if (running.ping || !pingNow) return running.done;
       return running.done.then(() => run(pingNow));
     }
-    const settings = opts.getSettings();
+    const token = opts.runner.loginCheckToken();
     const done = checkClaudeCode({
       command: settings.ai.claudeCommand,
       runner: opts.runner,
@@ -194,12 +206,16 @@ export function createClaudeCodeChecker(opts: {
         message: `The Claude Code check failed (${err instanceof Error ? err.name : typeof err}).`,
       }))
       .then((result) => {
-        last = result;
-        running = null;
+        if (running === current) {
+          last = result;
+          running = null;
+        }
         return result;
       });
-    running = { ping: pingNow, done };
+    const current: Running = { ping: pingNow, token, command: settings.ai.claudeCommand, done };
+    running = current;
     return done;
   };
-  return { run, last: () => last };
+  opts.runner.setLoginCheck(() => run(false));
+  return { run, last: () => last, invalidate: () => opts.runner.invalidateLogin() };
 }

@@ -1,8 +1,8 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import {
   ClaudeCodeError,
@@ -42,6 +42,19 @@ export type ClaudeCodeRunner = {
    * ones too) fails with ClaudeCodeLoginTypeError carrying this message, without starting `claude`.
    */
   setLoginBlock(message: string | null): void;
+  /** Ends a running call at once (synchronously), for the shutdown deadline right before the app exits. */
+  killNow(): void;
+  /** Identifies the login state a check starts from; a check finished after `invalidateLogin()` is ignored. */
+  loginCheckToken(): number;
+  /**
+   * The check read how `command` is logged in: sets the block (null = none) and lets queued calls for that
+   * command start. Ignored when `token` is stale.
+   */
+  setLoginChecked(token: number, command: string, block: string | null): void;
+  /** How the runner asks for a check when a call is waiting for one (registered by the checker). */
+  setLoginCheck(check: () => Promise<unknown>): void;
+  /** The saved settings changed: calls wait for a fresh check before they start. */
+  invalidateLogin(): void;
 };
 
 type SpawnImpl = typeof import("node:child_process").spawn;
@@ -51,10 +64,38 @@ const MAX_REST_MS = 6 * HOUR_MS;
 const KILL_GRACE_MS = 5_000;
 const STDERR_CAP = 64 * 1024;
 const STRIPPED_ENV = new Set(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+/**
+ * Set in every child, over any value the user has. The job post and form labels are untrusted, so an
+ * `@path` in them must stay text (not attach a file such as data/secrets.json), and the owner's CLAUDE.md,
+ * auto memory, claude.ai connectors and other customisations must not reach app calls.
+ */
+const LOCKED_ENV: Readonly<Record<string, string>> = {
+  CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+  CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+  ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+  CLAUDE_CODE_SAFE_MODE: "1",
+};
 const WEB_TOOLS = "WebSearch,WebFetch";
 const EMPTY_MCP_CONFIG = '{"mcpServers":{}}';
-// Without --bare the CLI loads the user's settings; their hooks must not run in (or inject into) app calls.
-const HOOKS_OFF_SETTINGS = '{"disableAllHooks":true}';
+// Without --bare the CLI loads the user's settings; these keys switch off what must not run in (or
+// inject into) app calls. `--settings` sits above every settings file except managed ones.
+const LOCKED_SETTINGS = JSON.stringify({
+  disableAllHooks: true,
+  disableClaudeAiConnectors: true,
+  autoMemoryEnabled: false,
+  outputStyle: "default",
+  syncClaudeAiSkills: false,
+  syncClaudeAiPlugins: false,
+  permissions: { blockReadsOutsideWorkingDirectories: true },
+});
+const NO_MCP_TOOLS = "mcp__*";
+const PROMPT_FILE = /^system-prompt-.*\.txt$/;
+// Claude Code reads a word-initial "@" as a file mention; a word joiner after it keeps the text as text.
+// Email addresses ("hr@acme.com") have a word character before the "@" and are left alone.
+const WORD_JOINER = "\u2060";
+const MENTION = /(^|[^\w.+-])@/g;
 
 type Job = { call: ClaudeCodeCall; resolve: (r: ClaudeCodeResult) => void; reject: (e: unknown) => void };
 type Running = { stop: (reason: "closed") => void; done: Promise<unknown> };
@@ -68,6 +109,11 @@ export function createClaudeCodeRunner(opts: {
   log?: (line: string) => void;
   /** Called each time a limited period starts, including a new one right after the previous one expired. */
   onLimit?: (resetAt: Date) => void;
+  /**
+   * When true, no call starts until a check has read how the current command is logged in (an API-key
+   * login would spend API money). Calls wait in the queue; the runner asks the registered check to run.
+   */
+  requireLoginCheck?: boolean;
 }): ClaudeCodeRunner {
   const now = opts.now ?? Date.now;
   const spawnImpl = opts.spawnImpl ?? spawn;
@@ -77,16 +123,61 @@ export function createClaudeCodeRunner(opts: {
   let closed = false;
   let limitedUntilMs: number | null = null;
   let loginBlock: string | null = null;
+  let loginToken = 0;
+  let checkedCommand: string | null = null;
+  let loginCheck: (() => Promise<unknown>) | undefined;
+  let loginCheckRunning = false;
+  let activeChild: ChildProcess | undefined;
+  let leftoversSwept: Promise<void> | undefined;
 
   function activeLimit(): Date | null {
     return limitedUntilMs !== null && now() < limitedUntilMs ? new Date(limitedUntilMs) : null;
   }
 
+  function loginReady(command: string): boolean {
+    return !opts.requireLoginCheck || checkedCommand === command;
+  }
+
+  function rejectQueued(error: Error): void {
+    for (const job of [...queues.ai.splice(0), ...queues.search.splice(0)]) job.reject(error);
+  }
+
+  function requestLoginCheck(command: string): void {
+    if (loginCheckRunning) return;
+    if (!loginCheck) {
+      log("Claude Code: login type not checked");
+      rejectQueued(new ClaudeCodeError("login-unchecked"));
+      return;
+    }
+    loginCheckRunning = true;
+    const token = loginToken;
+    void loginCheck()
+      .catch(() => {})
+      .then(() => {
+        loginCheckRunning = false;
+        const current = normaliseCommand(opts.command());
+        // The settings moved on while that check ran: check again rather than fail.
+        if (loginReady(current) || current !== command || loginToken !== token) {
+          pump();
+          return;
+        }
+        log("Claude Code: login type not checked");
+        rejectQueued(new ClaudeCodeError("login-unchecked"));
+      });
+  }
+
   function pump(): void {
     if (running || closed) return;
+    if (queues.ai.length === 0 && queues.search.length === 0) return;
+    // The command is read once here, so the process that starts is the one the check looked at.
+    const command = normaliseCommand(opts.command());
+    if (!loginReady(command)) {
+      requestLoginCheck(command);
+      return;
+    }
     const job = queues.ai.shift() ?? queues.search.shift();
     if (!job) return;
-    const done = execute(job.call).then(job.resolve, job.reject);
+    const done = execute(job.call, command).then(job.resolve, job.reject);
     running = { stop: () => {}, done };
     void done.finally(() => {
       running = undefined;
@@ -94,15 +185,15 @@ export function createClaudeCodeRunner(opts: {
     });
   }
 
-  async function execute(call: ClaudeCodeCall): Promise<ClaudeCodeResult> {
+  async function execute(call: ClaudeCodeCall, command: string): Promise<ClaudeCodeResult> {
     if (loginBlock !== null) throw new ClaudeCodeLoginTypeError(loginBlock);
     const limit = activeLimit();
     if (limit) throw new SubscriptionLimitError(limit);
-    const outcome = await runOnce(call);
+    const outcome = await runOnce(call, command);
     switch (outcome.kind) {
       case "ok":
         limitedUntilMs = null;
-        return outcome.summary;
+        return withoutWordJoiners(outcome.summary);
       case "limit":
         throw enterLimit(outcome.resetAt);
       case "not-logged-in":
@@ -134,21 +225,42 @@ export function createClaudeCodeRunner(opts: {
     return new SubscriptionLimitError(resetAt);
   }
 
-  async function runOnce(call: ClaudeCodeCall): Promise<Outcome> {
-    const command = normaliseCommand(opts.command());
+  async function runOnce(call: ClaudeCodeCall, command: string): Promise<Outcome> {
     if (!command) return { kind: "not-found" };
     const env = childEnv();
     await mkdir(opts.workDir, { recursive: true });
+    leftoversSwept ??= sweepPromptFiles();
+    await leftoversSwept;
     // The system prompt carries the candidate profile, so it goes in a file, never in argv.
     const promptFile = join(opts.workDir, `system-prompt-${randomUUID()}.txt`);
-    await writeFile(promptFile, call.systemPrompt, { encoding: "utf8", mode: 0o600 });
     try {
+      await writeFile(promptFile, call.systemPrompt, { encoding: "utf8", mode: 0o600 });
       const target = spawnTarget(command, buildArgs(call, promptFile), env);
       if (!target) return { kind: "not-found" };
       return await spawnAndRead(call, target, env);
     } finally {
-      await rm(promptFile, { force: true });
+      await removePromptFile(promptFile);
     }
+  }
+
+  // A failed removal (antivirus holding the file on Windows) must not replace the call's real outcome.
+  async function removePromptFile(file: string): Promise<void> {
+    try {
+      await rm(file, { force: true });
+    } catch {
+      log("Claude Code: could not remove a prompt file");
+    }
+  }
+
+  /** Prompt files left by an app that stopped mid-call hold the profile; remove them before the first call. */
+  async function sweepPromptFiles(): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(opts.workDir);
+    } catch {
+      return;
+    }
+    for (const name of names) if (PROMPT_FILE.test(name)) await removePromptFile(join(opts.workDir, name));
   }
 
   function spawnAndRead(call: ClaudeCodeCall, target: SpawnTarget, env: NodeJS.ProcessEnv): Promise<Outcome> {
@@ -166,6 +278,7 @@ export function createClaudeCodeRunner(opts: {
         settled = true;
         clearTimeout(timer);
         for (const t of killTimers) clearTimeout(t);
+        if (activeChild === child) activeChild = undefined;
         resolve(outcome);
       };
       const finish = (): void => {
@@ -205,6 +318,7 @@ export function createClaudeCodeRunner(opts: {
         return;
       }
       if (running) running.stop = stop;
+      activeChild = child;
 
       child.on("error", (error) => {
         if (child.pid === undefined) settle(isNotFound(error) ? { kind: "not-found" } : { kind: "error", category: "crash" });
@@ -220,7 +334,8 @@ export function createClaudeCodeRunner(opts: {
       });
       // A child that exits before reading stdin causes EPIPE here; its exit is classified on "close".
       child.stdin?.on("error", () => {});
-      const message = { type: "user", message: { role: "user", content: call.content }, parent_tool_use_id: null };
+      const content = call.content.map(neutraliseMentions);
+      const message = { type: "user", message: { role: "user", content }, parent_tool_use_id: null };
       child.stdin?.end(`${JSON.stringify(message)}\n`);
     });
   }
@@ -238,15 +353,34 @@ export function createClaudeCodeRunner(opts: {
     },
     async close() {
       closed = true;
-      for (const job of [...queues.ai.splice(0), ...queues.search.splice(0)]) job.reject(new ClaudeCodeError("closed"));
+      rejectQueued(new ClaudeCodeError("closed"));
       if (running) {
         running.stop("closed");
         await running.done.catch(() => {});
       }
     },
+    killNow() {
+      closed = true;
+      rejectQueued(new ClaudeCodeError("closed"));
+      if (activeChild) killNowSync(activeChild);
+    },
     limitedUntil: activeLimit,
     setLoginBlock(message) {
       loginBlock = message;
+    },
+    loginCheckToken: () => loginToken,
+    setLoginChecked(token, command, block) {
+      if (token !== loginToken) return;
+      loginBlock = block;
+      checkedCommand = normaliseCommand(command);
+      pump();
+    },
+    setLoginCheck(check) {
+      loginCheck = check;
+    },
+    invalidateLogin() {
+      loginToken += 1;
+      checkedCommand = null;
     },
   };
 }
@@ -336,8 +470,9 @@ function buildArgs(call: ClaudeCodeCall, promptFile: string): string[] {
     "--strict-mcp-config",
     "--mcp-config", EMPTY_MCP_CONFIG,
     "--no-session-persistence",
-    "--settings", HOOKS_OFF_SETTINGS,
+    "--settings", LOCKED_SETTINGS,
     "--tools", call.tools === "web" ? WEB_TOOLS : "",
+    "--disallowedTools", NO_MCP_TOOLS,
   ];
   if (call.tools === "web") args.push("--allowedTools", WEB_TOOLS);
   if (call.jsonSchema) args.push("--json-schema", JSON.stringify(call.jsonSchema));
@@ -347,9 +482,28 @@ function buildArgs(call: ClaudeCodeCall, promptFile: string): string[] {
 function childEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (!STRIPPED_ENV.has(key.toUpperCase())) env[key] = value;
+    const upper = key.toUpperCase();
+    if (!STRIPPED_ENV.has(upper) && !Object.hasOwn(LOCKED_ENV, upper)) env[key] = value;
   }
-  return env;
+  return { ...env, ...LOCKED_ENV };
+}
+
+function neutraliseMentions(block: Anthropic.ContentBlockParam): Anthropic.ContentBlockParam {
+  return block.type === "text" ? { ...block, text: block.text.replace(MENTION, `$1@${WORD_JOINER}`) } : block;
+}
+
+/** Takes back the word joiners `neutraliseMentions` added, should the answer quote the text. */
+function withoutWordJoiners(summary: ClaudeCodeResult): ClaudeCodeResult {
+  return { ...summary, text: stripJoiners(summary.text) as string, structuredOutput: stripJoiners(summary.structuredOutput) };
+}
+
+function stripJoiners(value: unknown): unknown {
+  if (typeof value === "string") return value.replaceAll(`@${WORD_JOINER}`, "@");
+  if (Array.isArray(value)) return value.map(stripJoiners);
+  if (typeof value === "object" && value !== null) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stripJoiners(item)]));
+  }
+  return value;
 }
 
 function normaliseCommand(raw: string): string {
@@ -383,6 +537,16 @@ function terminate(child: ChildProcess, timers: NodeJS.Timeout[], onStuck: () =>
       timers.push(setTimeout(onStuck, KILL_GRACE_MS));
     }, KILL_GRACE_MS),
   );
+}
+
+/** Used right before the process exits, so nothing may be left to a callback. */
+function killNowSync(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32" && child.pid !== undefined) {
+    const result = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 5_000 });
+    if (result.status === 0) return;
+  }
+  child.kill("SIGKILL");
 }
 
 function killTreeOnWindows(child: ChildProcess): void {

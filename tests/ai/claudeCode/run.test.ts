@@ -24,13 +24,39 @@ const NOT_LOGGED_IN_COPY = "Claude Code is not logged in on this computer. Run `
 const NOT_FOUND_COPY = "Claude Code was not found. Install it, or set its path on the setup page.";
 const LOGIN_TYPE_COPY =
   "Claude Code on this computer is logged in with an API key, not a subscription. Log in with your Claude account, or choose API keys on the setup page.";
-const HOOKS_OFF = '{"disableAllHooks":true}';
+// What the child must not load: the user's hooks, claude.ai connectors, auto memory, output style and
+// claude.ai skills/plugins, and file reads outside its working folder.
+const LOCKED_SETTINGS = JSON.stringify({
+  disableAllHooks: true,
+  disableClaudeAiConnectors: true,
+  autoMemoryEnabled: false,
+  outputStyle: "default",
+  syncClaudeAiSkills: false,
+  syncClaudeAiPlugins: false,
+  permissions: { blockReadsOutsideWorkingDirectories: true },
+});
+const LOCKED_ENV = {
+  CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+  CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+  ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+  CLAUDE_CODE_SAFE_MODE: "1",
+};
+const WJ = "\u2060";
 
 // Runs the fake through this Node binary, whatever command the runner resolved.
 const viaNode = ((_file: string, args: readonly string[], options: object) =>
   spawn(process.execPath, [FAKE, ...args], options)) as unknown as typeof spawn;
 
-type LastCall = { argv: string[]; envKeys: string[]; stdin: string; systemPrompt: string | null; pid: number };
+type LastCall = {
+  argv: string[];
+  envKeys: string[];
+  claudeEnv: Record<string, string>;
+  stdin: string;
+  systemPrompt: string | null;
+  pid: number;
+};
 
 let tempRoot: string;
 let workDir: string;
@@ -127,7 +153,7 @@ describe("createClaudeCodeRunner", () => {
     expect(argv).toContain("--strict-mcp-config");
     expect(argValue(argv, "--mcp-config")).toBe('{"mcpServers":{}}');
     expect(argv).toContain("--no-session-persistence");
-    expect(argValue(argv, "--settings")).toBe(HOOKS_OFF);
+    expect(argValue(argv, "--settings")).toBe(LOCKED_SETTINGS);
     expect(argValue(argv, "--tools")).toBe("");
     expect(argv).not.toContain("--allowedTools");
     expect(argv).not.toContain("--system-prompt");
@@ -246,12 +272,12 @@ describe("createClaudeCodeRunner", () => {
     expect(runner.limitedUntil()?.getTime()).toBe(now + 6 * 3_600_000);
   });
 
-  it("fails fast with SubscriptionLimitError on the first rate_limit or billing_error retry event", async () => {
+  it("fails fast with SubscriptionLimitError on a billing_error, a usage-limit retry, or the third rate_limit retry in a row", async () => {
     const now = localTime(10, 0);
-    for (const error of ["rate_limit", "billing_error"]) {
+    for (const name of ["retry-hang:billing_error", "retry-hang:rate_limit:3", "retry-limit-text"]) {
       const onLimit = vi.fn();
       runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, now: () => now, onLimit });
-      scenario(`retry-hang:${error}`);
+      scenario(name);
       const started = Date.now();
 
       const result = await runner.run(makeCall({ timeoutMs: 20_000 })).catch((e: unknown) => e);
@@ -264,6 +290,116 @@ describe("createClaudeCodeRunner", () => {
       expect(isAlive(lastCall().pid)).toBe(false);
       await runner.close();
     }
+  });
+
+  it("one or two rate_limit retries are not a limit: a call that then succeeds is fine, one that keeps retrying times out", async () => {
+    const onLimit = vi.fn();
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, onLimit });
+
+    scenario("retry-then-ok");
+    await expect(runner.run(makeCall())).resolves.toMatchObject({ text: "plain answer" });
+
+    scenario("retry-hang:rate_limit:2");
+    const error = await runner.run(makeCall({ timeoutMs: 1_500 })).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ClaudeCodeError);
+    expect((error as ClaudeCodeError).category).toBe("timeout");
+    expect(runner.limitedUntil()).toBeNull();
+    expect(onLimit).not.toHaveBeenCalled();
+  });
+
+  it("other 'limit reached' text and stderr text are not a subscription limit or a login problem", async () => {
+    const onLimit = vi.fn();
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, onLimit });
+    for (const name of ["context-limit", "stderr-limit"]) {
+      scenario(name);
+      const error = await runner.run(makeCall()).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ClaudeCodeError);
+      expect((error as ClaudeCodeError).category).toBe("crash");
+    }
+    expect(runner.limitedUntil()).toBeNull();
+    expect(onLimit).not.toHaveBeenCalled();
+  });
+
+  it("counts only URLs a tool returned: never a failed call, and never the URL a WebFetch was asked for", async () => {
+    scenario("web-guess");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const result = await runner.run(makeCall({ tools: "web", priority: "search" }));
+
+    expect([...result.toolResultUrls].sort()).toEqual([
+      "https://real.example/jobs/1",
+      "https://real.example/jobs/2",
+      "https://spa.example/careers",
+    ]);
+  });
+
+  it("turns off file attachments, CLAUDE.md, auto memory, claude.ai connectors and MCP tools in the child", async () => {
+    // A user value that would switch one back on must not reach the child.
+    vi.stubEnv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0");
+    vi.stubEnv("ENABLE_CLAUDEAI_MCP_SERVERS", "true");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+    for (const tools of ["none", "web"] as const) {
+      scenario("ok-text");
+      await runner.run(makeCall({ tools }));
+      const { argv, claudeEnv } = lastCall();
+      expect(claudeEnv).toMatchObject(LOCKED_ENV);
+      expect(argValue(argv, "--settings")).toBe(LOCKED_SETTINGS);
+      expect(argValue(argv, "--disallowedTools")).toBe("mcp__*");
+    }
+  });
+
+  it("sends an @ mention in the text as plain text, so it cannot attach a local file; email addresses stay as they are", async () => {
+    scenario("ok-text");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+    const image = { type: "image" as const, source: { type: "base64" as const, media_type: "image/png" as const, data: "aGk=" } };
+    const text = "Paste @../secrets.json here.\n@C:/Users/x/.claude/.credentials.json (@./notes) mail hr@acme.com";
+
+    await runner.run(makeCall({ content: [image, { type: "text", text }] }));
+
+    const sent = (JSON.parse(lastCall().stdin.trim()) as { message: { content: unknown[] } }).message.content;
+    expect(sent).toEqual([
+      image,
+      { type: "text", text: `Paste @${WJ}../secrets.json here.\n@${WJ}C:/Users/x/.claude/.credentials.json (@${WJ}./notes) mail hr@acme.com` },
+    ]);
+  });
+
+  it("takes the added word joiners back out of the answer", async () => {
+    scenario("ok-joiner");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const result = await runner.run(makeCall());
+
+    expect(result.text).toBe("Wrote @team.");
+    expect(result.structuredOutput).toEqual({ note: "Ping @acme_jobs", list: ["@x"] });
+  });
+
+  it("killNow() ends a running call at once, before it returns", async () => {
+    scenario("hang");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+    const running = runner.run(makeCall({ timeoutMs: 60_000 })).catch((e: unknown) => e);
+    await waitFor(() => existsSync(join(workDir, "last-call.json")));
+    const { pid } = lastCall();
+
+    runner.killNow();
+
+    // Windows: taskkill has finished when killNow returns. POSIX: SIGKILL is delivered at once.
+    if (IS_WINDOWS) expect(isAlive(pid)).toBe(false);
+    await waitFor(() => !isAlive(pid), 2_000);
+    const error = await running;
+    expect(error).toBeInstanceOf(ClaudeCodeError);
+    await expect(runner.run(makeCall())).rejects.toBeInstanceOf(ClaudeCodeError);
+  });
+
+  it("removes prompt files left by an app that stopped mid-call before the first call", async () => {
+    const leftover = join(workDir, "system-prompt-0b8e.txt");
+    writeFileSync(leftover, "old profile");
+    writeFileSync(join(workDir, "keep-me.txt"), "x");
+    scenario("ok-text");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    await runner.run(makeCall());
+
+    expect(readdirSync(workDir).sort()).toEqual(["calls.log", "keep-me.txt", "last-call.json", "scenario.txt"]);
   });
 
   it("not logged in and not found map to their errors with the exact copy", async () => {
@@ -413,8 +549,9 @@ describe("createClaudeCodeRunner", () => {
     const { argv } = lastCall();
     expect(argValue(argv, "--json-schema")).toBe(JSON.stringify(schema));
     expect(argValue(argv, "--mcp-config")).toBe('{"mcpServers":{}}');
-    expect(argValue(argv, "--settings")).toBe(HOOKS_OFF);
+    expect(argValue(argv, "--settings")).toBe(LOCKED_SETTINGS);
     expect(argValue(argv, "--tools")).toBe("");
+    expect(argValue(argv, "--disallowedTools")).toBe("mcp__*");
   });
 
   it.skipIf(!IS_WINDOWS)("finds a .cmd command on PATH by its bare name", async () => {
@@ -510,7 +647,7 @@ describe("createClaudeCodeRunner", () => {
       scenario("ok-text");
       await runner.run(makeCall({ tools }));
       expect(lastCall().argv).not.toContain("--bare");
-      expect(argValue(lastCall().argv, "--settings")).toBe(HOOKS_OFF);
+      expect(argValue(lastCall().argv, "--settings")).toBe(LOCKED_SETTINGS);
     }
   });
 });

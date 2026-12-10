@@ -459,6 +459,8 @@ export function createApp(deps: AppDeps): Hono {
     deps.onSecretsChanged(parsed.secrets);
     // Saving never waits on the check's outcome: a failed check shows as a warning on the page.
     if (parsed.settings.ai.mode === "subscription" && deps.claudeCodeCheck) {
+      // The login may have changed since the last check (or the mode was API until now): calls wait for this check.
+      deps.claudeCodeCheck.invalidate();
       if (!(await checkClaudeCodeBriefly(deps.claudeCodeCheck))) return c.redirect("/setup?saved=1&checking=1");
     }
     return c.redirect("/setup?saved=1");

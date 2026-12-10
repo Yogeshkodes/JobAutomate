@@ -12,6 +12,7 @@ import {
   ClaudeCodeNotLoggedInError,
 } from "../../../src/ai/claudeCode/errors.js";
 import { createClaudeCodeRunner, type ClaudeCodeCall, type ClaudeCodeResult, type ClaudeCodeRunner } from "../../../src/ai/claudeCode/run.js";
+import { LOGIN_GATE_OFF } from "../../helpers/fakeClaudeCodeRunner.js";
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "fixtures");
 const FAKE = join(FIXTURES, "fake-claude.mjs");
@@ -52,9 +53,9 @@ function fakeRunner(answer: ClaudeCodeResult | Error = okPing) {
     if (answer instanceof Error) throw answer;
     return answer;
   });
-  const setLoginBlock = vi.fn<ClaudeCodeRunner["setLoginBlock"]>();
-  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null, setLoginBlock };
-  return { runner, run, setLoginBlock };
+  const setLoginChecked = vi.fn<ClaudeCodeRunner["setLoginChecked"]>();
+  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {}, ...LOGIN_GATE_OFF, setLoginChecked };
+  return { runner, run, setLoginChecked };
 }
 
 function authStatus(value: string): void {
@@ -125,21 +126,21 @@ describe("checkClaudeCode", () => {
 
   test("an auth status the app cannot read reports an unknown login and says so", async () => {
     authStatus("garbage");
-    const { runner, setLoginBlock } = fakeRunner();
+    const { runner, setLoginChecked } = fakeRunner();
     const result = await check(runner);
     expect(result).toMatchObject({ ok: true, login: "unknown" });
     expect(result.message).toContain("could not tell");
-    expect(setLoginBlock).toHaveBeenLastCalledWith(null);
+    expect(setLoginChecked).toHaveBeenLastCalledWith(0, FAKE, null);
   });
 
   test("reports an api-key login and refuses subscription calls", async () => {
     authStatus("api_key");
-    const { runner, run, setLoginBlock } = fakeRunner();
+    const { runner, run, setLoginChecked } = fakeRunner();
     const result = await check(runner);
     expect(result).toMatchObject({ ok: false, version: "2.1.300", login: "api_key", message: LOGIN_TYPE_COPY });
     // The tiny call would be paid for with that key, so it is not made.
     expect(run).not.toHaveBeenCalled();
-    expect(setLoginBlock).toHaveBeenLastCalledWith(LOGIN_TYPE_COPY);
+    expect(setLoginChecked).toHaveBeenLastCalledWith(0, FAKE, LOGIN_TYPE_COPY);
   });
 
   test("an api-key login blocks the real runner until a later check finds a subscription", async () => {
@@ -228,5 +229,110 @@ describe("createClaudeCodeChecker", () => {
     expect(run.mock.calls[0]?.[0].model).toBe(DEFAULT_SETTINGS.models.triage);
     expect(commandsRun()).toEqual(["--version", "auth status", "--version", "auth status"]);
     expect(checker.last()).toMatchObject({ ok: true, login: "subscription" });
+  });
+});
+
+describe("no subscription call before the login type is known", () => {
+  const settingsFor = (command: string) => ({ ...DEFAULT_SETTINGS, ai: { ...DEFAULT_SETTINGS.ai, claudeCommand: command } });
+  const call: ClaudeCodeCall = {
+    model: "claude-test",
+    systemPrompt: "Rules.",
+    content: [{ type: "text", text: "hello" }],
+    tools: "none",
+    priority: "ai",
+    timeoutMs: 15_000,
+  };
+  const callsStarted = (): string[] => {
+    const file = join(workDir, "calls.log");
+    return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter((l) => l.startsWith("start")) : [];
+  };
+  let runner: ClaudeCodeRunner | undefined;
+
+  beforeEach(() => {
+    writeFileSync(join(workDir, "scenario.txt"), "ok-text");
+    // A slow check, so a call made at startup would otherwise start before it ends.
+    writeFileSync(join(workDir, "info-delay.txt"), "300");
+  });
+  afterEach(async () => {
+    await runner?.close();
+    runner = undefined;
+  });
+
+  function gated(getCommand: () => string = () => FAKE) {
+    runner = createClaudeCodeRunner({ command: getCommand, workDir, spawnImpl: viaNode, requireLoginCheck: true });
+    const checker = createClaudeCodeChecker({ runner, getSettings: () => settingsFor(getCommand()), workDir, spawnImpl: viaNode });
+    return { runner, checker };
+  }
+
+  test("a call made while the startup check runs waits for it, and an API-key login refuses it without starting claude", async () => {
+    authStatus("api_key");
+    const { runner, checker } = gated();
+    const startup = checker.run(false);
+
+    const error = await runner.run(call).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaudeCodeLoginTypeError);
+    expect(callsStarted()).toEqual([]);
+    expect((await startup).login).toBe("api_key");
+  });
+
+  test("a call with no check running starts one, waits for it, then runs", async () => {
+    const { runner } = gated();
+
+    await expect(runner.run(call)).resolves.toMatchObject({ text: "plain answer" });
+
+    expect(commandsRun()).toEqual(["--version", "auth status"]);
+    expect(callsStarted()).toEqual(["start claude-test"]);
+  });
+
+  test("after a setup save the next call waits for a fresh check", async () => {
+    const { runner, checker } = gated();
+    await runner.run(call);
+
+    authStatus("api_key");
+    checker.invalidate();
+    const error = await runner.run(call).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaudeCodeLoginTypeError);
+    expect(callsStarted()).toEqual(["start claude-test"]);
+  });
+
+  test("a changed command is checked before it is used", async () => {
+    let command = FAKE;
+    const { runner } = gated(() => command);
+    await runner.run(call);
+
+    const other = join(tempRoot, "other-claude.mjs");
+    writeFileSync(other, readFileSync(FAKE));
+    command = other;
+    authStatus("api_key");
+    const error = await runner.run(call).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaudeCodeLoginTypeError);
+    expect(callsStarted()).toEqual(["start claude-test"]);
+  });
+
+  test("a setup save during a check with the tiny call cannot deadlock the queue", async () => {
+    const { runner, checker } = gated();
+    const setupSave = checker.run(true);
+    checker.invalidate();
+    const later = runner.run(call);
+
+    await expect(later).resolves.toMatchObject({ text: "plain answer" });
+    // The fake answers without JSON, so the tiny call itself reports a bad answer; what matters is that it ended.
+    await expect(setupSave).resolves.toMatchObject({ login: "subscription", message: "Claude Code ran, but did not give the expected answer. Check again later." });
+  });
+
+  test("when the check cannot finish, waiting calls fail with a clear error instead of starting", async () => {
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, requireLoginCheck: true });
+    const unregistered = await runner.run(call).catch((e: unknown) => e);
+    runner.setLoginCheck(async () => {});
+    const unanswered = await runner.run(call).catch((e: unknown) => e);
+
+    for (const error of [unregistered, unanswered]) {
+      expect(error).toBeInstanceOf(ClaudeCodeError);
+      expect((error as ClaudeCodeError).category).toBe("login-unchecked");
+    }
+    expect(callsStarted()).toEqual([]);
   });
 });

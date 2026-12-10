@@ -37,8 +37,11 @@ export class ClaudeCodeLoginTypeError extends Error {
   }
 }
 
-/** "model": the CLI did not accept the model id. */
-export type ClaudeCodeErrorCategory = "timeout" | "crash" | "bad-output" | "closed" | "model";
+/**
+ * "model": the CLI did not accept the model id. "login-unchecked": the check of how Claude Code is logged in
+ * could not finish, so the call was not started (it might have been paid with an API key).
+ */
+export type ClaudeCodeErrorCategory = "timeout" | "crash" | "bad-output" | "closed" | "model" | "login-unchecked";
 
 /** Timeout, crash or unusable output. The message names the category only, never prompt or output text. */
 export class ClaudeCodeError extends Error {

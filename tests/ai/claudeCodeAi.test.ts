@@ -3,6 +3,7 @@ import { z } from "zod";
 import { EMAIL_RULES, FORM_RULES, profileBlock, triageRules } from "../../src/ai/claude.js";
 import { createClaudeCodeAi } from "../../src/ai/claudeCodeAi.js";
 import type { ClaudeCodeCall, ClaudeCodeResult, ClaudeCodeRunner } from "../../src/ai/claudeCode/run.js";
+import { LOGIN_GATE_OFF } from "../helpers/fakeClaudeCodeRunner.js";
 import { AiRefusalError, EmailDraftSchema, FormAnswersSchema, TriageSchema, type Triage } from "../../src/ai/types.js";
 import { DEFAULT_SETTINGS } from "../../src/config/settings.js";
 import type { FieldDescriptor } from "../../src/forms/fields.js";
@@ -42,7 +43,7 @@ function result(over: Partial<ClaudeCodeResult>): ClaudeCodeResult {
 
 function makeRunner(res: ClaudeCodeResult) {
   const run = vi.fn<(call: ClaudeCodeCall) => Promise<ClaudeCodeResult>>().mockResolvedValue(res);
-  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {} };
+  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {}, ...LOGIN_GATE_OFF };
   return { runner, run };
 }
 
@@ -153,7 +154,7 @@ describe("createClaudeCodeAi", () => {
   test("a runner error passes through unchanged", async () => {
     const boom = new Error("limit");
     const run = vi.fn().mockRejectedValue(boom);
-    const ai = createClaudeCodeAi({ run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {} }, () => DEFAULT_SETTINGS);
+    const ai = createClaudeCodeAi({ run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {}, ...LOGIN_GATE_OFF }, () => DEFAULT_SETTINGS);
     await expect(ai.triage(textInput, profile)).rejects.toBe(boom);
   });
 });

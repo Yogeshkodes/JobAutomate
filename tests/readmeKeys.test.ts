@@ -44,4 +44,24 @@ describe("subscription mode documentation", () => {
       expect(body, needle).toContain(needle);
     }
   });
+
+  test("the README says exactly what is switched off for app calls, and what is not", () => {
+    const start = readme.indexOf("\n### Use your Claude subscription\n");
+    const next = readme.indexOf("\n### ", start + 5);
+    const body = readme.slice(start, next === -1 ? undefined : next);
+    for (const needle of [
+      "CLAUDE.md files and auto memory",
+      "all MCP servers (your own and the claude.ai connectors)",
+      "skills and plugins from your claude.ai account",
+      "your output style",
+      "safe mode",
+      "never attaches a file",
+      "refuse reading files outside the app's folder",
+      "What the app cannot switch off",
+      "managed settings",
+    ]) {
+      expect(body, needle).toContain(needle);
+    }
+    expect(body).not.toContain("Your own hooks and MCP servers are switched off");
+  });
 });

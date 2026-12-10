@@ -8,6 +8,7 @@ import { loadSettings } from "./config/settings.js";
 import { openDb } from "./db/db.js";
 import { JobRepo } from "./db/jobs.js";
 import { drainPipeline, type PipelineDeps } from "./pipeline/processJob.js";
+import { runShutdown } from "./shutdown.js";
 import { PortalTaskRepo } from "./portal/tasks.js";
 import { emptyProfile } from "./profile/schema.js";
 import { loadProfile } from "./profile/store.js";
@@ -30,13 +31,6 @@ import {
 
 const HOST = "127.0.0.1";
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
-// How long shutdown waits for a running job (a form mid-submit) before it stops anyway.
-const DRAIN_TIMEOUT_MS = 30_000;
-// How long shutdown waits for a search run in flight before it moves on to draining the pipeline.
-const SEARCH_STOP_GRACE_MS = 10_000;
-// How long shutdown waits for the Telegram loop and a message in flight to end after the pipeline drained.
-const TELEGRAM_STOP_GRACE_MS = 5_000;
-const EXIT_DEADLINE_MS = DRAIN_TIMEOUT_MS + 10_000;
 
 const port = parsePort(process.env["JOBAUTOMATE_PORT"]);
 const paths = resolvePaths();
@@ -55,8 +49,11 @@ const claudeCode = createClaudeCodeRunner({
   workDir: claudeCodeWorkDir,
   log: (line) => console.error(line),
   onLimit: (resetAt) => limitNotice.onLimit(resetAt),
+  // An API-key login would spend API money, so no call starts before the check has read the login type.
+  requireLoginCheck: true,
 });
-// Also tells the runner to refuse calls while Claude Code is logged in with an API key.
+// Also tells the runner to refuse calls while Claude Code is logged in with an API key, and runs when a
+// call is waiting for that answer.
 const claudeCodeCheck = createClaudeCodeChecker({ runner: claudeCode, getSettings, workDir: claudeCodeWorkDir });
 
 const services = createServices(
@@ -191,8 +188,6 @@ server.on("error", (err: NodeJS.ErrnoException) => {
 
 const timer = setInterval(() => void sweep(), SWEEP_INTERVAL_MS);
 
-const errorName = (err: unknown): string => (err instanceof Error ? err.name : typeof err);
-
 let shuttingDown = false;
 /**
  * Stops taking new work, lets the running job finish (a form mid-submit records its outcome), and
@@ -203,43 +198,22 @@ async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(timer);
-  // Last resort if closing hangs; a run cut off here is marked unconfirmed on the next start.
-  setTimeout(() => process.exit(1), EXIT_DEADLINE_MS).unref();
   // No new connections; open keep-alive ones may still post, and the pipeline refuses that work.
   server.close();
-  // Search stops first: its timer is cancelled at once, so no new run (and no new job) can start.
-  const searchStopped = searchRuntime.scheduler.stop();
-  // The bot stops taking messages first, so no new job starts while the running one finishes.
-  const telegramStopped = telegram.stop();
-  console.log("Shutting down: waiting for the running job to finish...");
-  // A search run in flight ends before the pipeline drains; if it is slow, the pipeline refuses its next admission.
-  const searchGrace = new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), SEARCH_STOP_GRACE_MS).unref());
-  if ((await Promise.race([searchStopped.then(() => "done" as const), searchGrace])) === "slow") {
-    console.error("A search run was still going after 10 seconds. Moving on; the pipeline will refuse any job it still finds.");
-  }
-  if (!(await drainPipeline(DRAIN_TIMEOUT_MS))) {
-    console.error("A job was still running after 30 seconds. Stopping anyway; the next start checks it.");
-  }
-  // The bot loop and any message in flight must be done before the database closes.
-  const telegramGrace = new Promise<void>((resolve) => setTimeout(resolve, TELEGRAM_STOP_GRACE_MS).unref());
-  await Promise.race([telegramStopped, telegramGrace]);
-  // After the drain, so a Claude call of the running job could finish; this ends any call still going.
-  try {
-    await claudeCode.close();
-  } catch (err) {
-    console.error(`Claude Code did not stop cleanly (${errorName(err)}).`);
-  }
-  try {
-    await browser.close();
-  } catch (err) {
-    console.error(`The browser did not close cleanly (${errorName(err)}).`);
-  }
-  try {
-    db.close();
-  } catch (err) {
-    console.error(`The database did not close cleanly (${errorName(err)}).`);
-  }
-  process.exit(0);
+  await runShutdown({
+    // Search stops first: its timer is cancelled at once, so no new run (and no new job) can start.
+    searchStopped: searchRuntime.scheduler.stop(),
+    // The bot stops taking messages, so no new job starts while the running one finishes.
+    telegramStopped: telegram.stop(),
+    drain: drainPipeline,
+    closeClaude: () => claudeCode.close(),
+    killClaudeNow: () => claudeCode.killNow(),
+    closeBrowser: () => browser.close(),
+    closeDb: () => db.close(),
+    exit: (code) => process.exit(code),
+    log: (line) => console.log(line),
+    logError: (line) => console.error(line),
+  });
 }
 const onSignal = (): void => void shutdown();
 process.on("SIGINT", onSignal);

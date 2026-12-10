@@ -1,8 +1,12 @@
 import type { ClaudeCodeErrorCategory } from "./errors.js";
 
-const LIMIT_CATEGORIES = new Set(["rate_limit", "billing_error"]);
 const AUTH_CATEGORIES = new Set(["authentication_failed", "oauth_org_not_allowed"]);
-const LIMIT_TEXT = /usage limit|limit reached|5-hour limit|weekly limit/i;
+// A short burst of 429s is retried by the CLI and usually clears; only this many in a row is a limit.
+const RATE_LIMIT_RETRIES_FOR_LIMIT = 3;
+// No bare "limit reached": other messages use it too (for example "Context limit reached").
+const LIMIT_TEXT = /usage limit|5-hour limit|weekly limit|session limit/i;
+// Fields of an api_retry event that are not message text.
+const RETRY_EVENT_FIELDS = new Set(["type", "subtype", "error", "session_id", "uuid"]);
 const AUTH_TEXT = /not logged in|please run \/login|invalid api key/i;
 // To confirm in the owner's live test: the CLI's text for a model id it does not accept.
 const MODEL_TEXT = /issue with the selected model|model[^\n]{0,80}(?:not found|not_found_error|does not exist|may not exist)|invalid model/i;
@@ -43,13 +47,20 @@ export class StreamReader {
   private buffer = "";
   private result: ResultEvent | undefined;
   private limitSignal = false;
+  private limitEventText = "";
+  private rateLimitStreak = 0;
   private authSignal = false;
   private refusalSignal = false;
   private readonly webToolIds = new Set<string>();
   private readonly webSearchIds = new Set<string>();
+  /** WebFetch tool_use id -> the URL Claude asked for (its own input, never proof the page exists). */
+  private readonly fetchRequests = new Map<string, string>();
   private readonly urls = new Set<string>();
 
-  /** `onLimitSignal` runs once, on the first retry event that reports a subscription limit. */
+  /**
+   * `onLimitSignal` runs once, when the retry events show a subscription limit: a `billing_error`, a retry
+   * whose text names a usage limit, or the third `rate_limit` retry in a row.
+   */
   constructor(private readonly onLimitSignal: () => void = () => {}) {}
 
   feed(chunk: string): void {
@@ -68,21 +79,22 @@ export class StreamReader {
   }
 
   /**
-   * A limit retry event always means a limit (the runner kills the call on it). Otherwise a successful
-   * result wins, even after a timeout kill; then limit text beats login, login beats refusal, and
-   * anything left is a plain error.
+   * A limit signal from the retry events always means a limit (the runner kills the call on it). Otherwise
+   * a successful result wins, even after a timeout kill; then limit text beats login, login beats refusal,
+   * and anything left is a plain error. A limit or a login problem is read from the stream's events and
+   * result only, never from stderr: a crash can print anything there.
    */
   classify(exit: { stderr: string; killedFor: KillReason | undefined }, now: number): Outcome {
     if (exit.killedFor === "closed") return { kind: "error", category: "closed" };
     const result = this.result;
-    const failureText = `${result?.text ?? ""}\n${exit.stderr}`;
-    if (this.limitSignal) return { kind: "limit", resetAt: parseResetAt(failureText, now) };
+    const resultText = result?.text ?? "";
+    if (this.limitSignal) return { kind: "limit", resetAt: parseResetAt(`${this.limitEventText}\n${resultText}`, now) };
     if (result && !result.isError) return { kind: "ok", summary: this.summary(result) };
 
-    if (LIMIT_TEXT.test(failureText)) return { kind: "limit", resetAt: parseResetAt(failureText, now) };
-    if (this.authSignal || AUTH_TEXT.test(failureText)) return { kind: "not-logged-in" };
+    if (LIMIT_TEXT.test(resultText)) return { kind: "limit", resetAt: parseResetAt(resultText, now) };
+    if (this.authSignal || AUTH_TEXT.test(resultText)) return { kind: "not-logged-in" };
     if (exit.killedFor === "timeout") return { kind: "error", category: "timeout" };
-    if (MODEL_TEXT.test(failureText)) return { kind: "error", category: "model" };
+    if (MODEL_TEXT.test(`${resultText}\n${exit.stderr}`)) return { kind: "error", category: "model" };
     if (result && this.refusalSignal) return { kind: "ok", summary: { ...this.summary(result), structuredOutput: undefined } };
     if (result?.subtype.includes("structured_output")) return { kind: "error", category: "bad-output" };
     return { kind: "error", category: "crash" };
@@ -113,18 +125,15 @@ export class StreamReader {
   private event(event: Record<string, unknown>): void {
     switch (event.type) {
       case "system":
-        if (event.subtype === "api_retry" && typeof event.error === "string") {
-          if (LIMIT_CATEGORIES.has(event.error) && !this.limitSignal) {
-            this.limitSignal = true;
-            this.onLimitSignal();
-          }
-          if (AUTH_CATEGORIES.has(event.error)) this.authSignal = true;
-        }
+        if (event.subtype === "api_retry" && typeof event.error === "string") this.retry(event, event.error);
         return;
       case "assistant":
+        // An answer means the retries before it recovered.
+        this.rateLimitStreak = 0;
         this.assistant(event.message);
         return;
       case "user":
+        this.rateLimitStreak = 0;
         this.toolResults(event);
         return;
       case "result":
@@ -139,6 +148,23 @@ export class StreamReader {
     }
   }
 
+  private retry(event: Record<string, unknown>, error: string): void {
+    if (AUTH_CATEGORIES.has(error)) this.authSignal = true;
+    const text = Object.entries(event)
+      .filter(([key, value]) => !RETRY_EVENT_FIELDS.has(key) && typeof value === "string")
+      .map(([, value]) => value as string)
+      .join("\n");
+    this.rateLimitStreak = error === "rate_limit" ? this.rateLimitStreak + 1 : 0;
+    const limit =
+      error === "billing_error" ||
+      LIMIT_TEXT.test(text) ||
+      (error === "rate_limit" && this.rateLimitStreak >= RATE_LIMIT_RETRIES_FOR_LIMIT);
+    if (!limit || this.limitSignal) return;
+    this.limitSignal = true;
+    this.limitEventText = text;
+    this.onLimitSignal();
+  }
+
   private assistant(message: unknown): void {
     if (!isRecord(message)) return;
     if (message.stop_reason === "refusal") this.refusalSignal = true;
@@ -147,32 +173,50 @@ export class StreamReader {
       if (!isRecord(block) || block.type !== "tool_use" || typeof block.id !== "string" || typeof block.name !== "string") continue;
       if (WEB_TOOLS.has(block.name)) this.webToolIds.add(block.id);
       if (block.name === "WebSearch") this.webSearchIds.add(block.id);
+      if (block.name === "WebFetch" && isRecord(block.input) && typeof block.input.url === "string") {
+        this.fetchRequests.set(block.id, block.input.url);
+      }
     }
   }
 
+  /**
+   * Only what a tool returned counts as seen: WebSearch results (text and structured links) and the text of
+   * a successful WebFetch. A failed call counts nothing, and a WebFetch never vouches for the URL it was
+   * asked to fetch (a made-up URL can still answer with a 404 page or a redirect).
+   */
   private toolResults(event: Record<string, unknown>): void {
     const message = event.message;
     if (!isRecord(message) || !Array.isArray(message.content)) return;
-    let fromWebTool = false;
+    let searchResult = false;
     for (const block of message.content) {
       if (!isRecord(block) || block.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
-      if (!this.webToolIds.has(block.tool_use_id)) continue;
-      fromWebTool = true;
-      this.collectUrls(block.content);
+      if (!this.webToolIds.has(block.tool_use_id) || block.is_error === true) continue;
+      const found = new Set<string>();
+      collectUrls(block.content, found);
+      const requested = this.fetchRequests.get(block.tool_use_id);
+      if (requested !== undefined) for (const url of found) if (sameUrl(url, requested)) found.delete(url);
+      for (const url of found) this.urls.add(url);
+      if (this.webSearchIds.has(block.tool_use_id)) searchResult = true;
     }
-    // Claude Code also attaches the tool's structured result (for WebSearch, the result links) next to the message.
-    if (fromWebTool) this.collectUrls(event.tool_use_result);
+    // Claude Code also attaches the tool's structured result next to the message. For WebSearch that is the
+    // result links; for WebFetch it echoes the requested URL, so it is not read.
+    if (searchResult) collectUrls(event.tool_use_result, this.urls);
   }
+}
 
-  private collectUrls(value: unknown): void {
-    if (typeof value === "string") {
-      for (const match of value.matchAll(URL_PATTERN)) this.urls.add(match[0].replace(/[.,;:!?]+$/, ""));
-    } else if (Array.isArray(value)) {
-      for (const item of value) this.collectUrls(item);
-    } else if (isRecord(value)) {
-      for (const item of Object.values(value)) this.collectUrls(item);
-    }
+function collectUrls(value: unknown, into: Set<string>): void {
+  if (typeof value === "string") {
+    for (const match of value.matchAll(URL_PATTERN)) into.add(match[0].replace(/[.,;:!?]+$/, ""));
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectUrls(item, into);
+  } else if (isRecord(value)) {
+    for (const item of Object.values(value)) collectUrls(item, into);
   }
+}
+
+function sameUrl(a: string, b: string): boolean {
+  const trim = (url: string) => url.replace(/\/+$/, "").toLowerCase();
+  return trim(a) === trim(b);
 }
 
 /**

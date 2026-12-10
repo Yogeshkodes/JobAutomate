@@ -473,7 +473,9 @@ describe("app code stays on the safe side", () => {
     expect(telegramStart).toBeGreaterThan(-1);
     expect(searchStart).toBeGreaterThan(telegramStart);
     const searchStop = main.indexOf("searchRuntime.scheduler.stop()");
-    const drain = main.indexOf("await drainPipeline(");
+    // runShutdown waits for the search to stop before it drains (tests/shutdown.test.ts).
+    const drain = main.indexOf("drain: drainPipeline");
+    expect(drain).toBeGreaterThan(-1);
     expect(searchStop).toBeGreaterThan(-1);
     expect(searchStop).toBeLessThan(drain);
   });

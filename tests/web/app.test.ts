@@ -306,8 +306,9 @@ function fakeChecker(result: ClaudeCodeCheck) {
     last = result;
     return result;
   });
-  const checker: ClaudeCodeChecker = { run, last: () => last };
-  return { checker, run };
+  const invalidate = vi.fn<ClaudeCodeChecker["invalidate"]>();
+  const checker: ClaudeCodeChecker = { run, last: () => last, invalidate };
+  return { checker, run, invalidate };
 }
 
 describe("how the app reaches Claude", () => {
@@ -339,7 +340,7 @@ describe("how the app reaches Claude", () => {
   });
 
   test("saves subscription mode without any API key", async () => {
-    const { checker, run } = fakeChecker(WORKS);
+    const { checker, run, invalidate } = fakeChecker(WORKS);
     const { app, paths } = setup({ secrets: false, profile: false, checker });
     const res = await post(app, "/setup", subscriptionSetup());
     expect(res.status).toBe(302);
@@ -349,6 +350,9 @@ describe("how the app reaches Claude", () => {
     expect(saved?.extraAnthropicApiKeys).toBeUndefined();
     // The save runs the check with the tiny call.
     expect(run).toHaveBeenCalledWith(true);
+    // Calls wait for that check: the login may have changed since the last one.
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate.mock.invocationCallOrder[0]!).toBeLessThan(run.mock.invocationCallOrder[0]!);
 
     const html = await (await req(app, "/setup")).text();
     expect(html).toMatch(/<input type="radio" name="aiMode" value="subscription" checked>/);
@@ -435,10 +439,11 @@ describe("how the app reaches Claude", () => {
   });
 
   test("API mode saves without running the check", async () => {
-    const { checker, run } = fakeChecker(WORKS);
+    const { checker, run, invalidate } = fakeChecker(WORKS);
     const { app } = setup({ checker });
     expect((await post(app, "/setup", { ...VALID_SETUP, aiMode: "api", claudeCommand: "claude" })).status).toBe(302);
     expect(run).not.toHaveBeenCalled();
+    expect(invalidate).not.toHaveBeenCalled();
   });
 
   test("no secret value ever appears in the HTML, with the check line shown", async () => {
