@@ -267,52 +267,68 @@ function describeFailure(err: unknown): string {
   return "unknown error";
 }
 
+export type RequestKind = "general" | { name: string; domains: string[] };
+
+/**
+ * The plan loop both search paths share: companies first, then the general request; each request gets
+ * what is left of the planned budget; finds merge by normalised URL; one failed request keeps the others'
+ * finds, and when every request failed the first error is thrown as a `WebSearchError`.
+ * `runOne` may throw a plain error. `stopOn` marks errors that end the whole run at once: the searches
+ * already spent are still counted, and the error is thrown as the `cause` of a `WebSearchError`.
+ */
+export async function runSearchPlan(
+  plan: WebSearchPlan,
+  runOne: (kind: RequestKind, maxUses: number) => Promise<RequestOutcome>,
+  log: (line: string) => void,
+  stopOn: (err: unknown) => boolean = () => false,
+): Promise<{ finds: WebFind[]; searchesUsed: number }> {
+  const requests: { kind: RequestKind; maxUses: number }[] = [
+    ...plan.companies.map((company) => ({ kind: { name: company.name, domains: company.domains }, maxUses: company.maxUses })),
+    ...(plan.general ? [{ kind: "general" as const, maxUses: plan.general.maxUses }] : []),
+  ];
+  // The plan fits the day's budget; a request that used more than it was given takes it out of the later ones.
+  const planned = requests.reduce((sum, request) => sum + request.maxUses, 0);
+
+  const finds = new Map<string, WebFind>();
+  let searchesUsed = 0;
+  let firstError: unknown = null;
+  let succeeded = 0;
+  for (const request of requests) {
+    const maxUses = Math.min(request.maxUses, planned - searchesUsed);
+    if (maxUses <= 0) break;
+    try {
+      const outcome = await runOne(request.kind, maxUses);
+      succeeded += 1;
+      searchesUsed += outcome.searchesUsed;
+      for (const find of outcome.finds) {
+        const key = normaliseUrl(find.url);
+        if (key !== null && !finds.has(key)) finds.set(key, find);
+      }
+    } catch (err) {
+      const failure = err instanceof RequestFailure ? err : new RequestFailure(err, 0);
+      // Searches billed before the failure still count against the day's budget.
+      searchesUsed += failure.searchesUsed;
+      if (stopOn(failure.cause)) throw new WebSearchError(failure.cause, searchesUsed);
+      firstError ??= failure.cause;
+      log(`web search request failed: ${describeFailure(failure.cause)}`);
+    }
+  }
+  if (succeeded === 0 && firstError !== null) throw new WebSearchError(firstError, searchesUsed);
+  return { finds: [...finds.values()], searchesUsed };
+}
+
 export function createClaudeJobSearch(
   client: ClaudeClient,
   getSettings: () => Settings,
   log: (line: string) => void = (line) => console.warn(line),
 ): JobSearchAi {
   return {
-    async findJobs(plan, terms) {
-      const requests: { kind: "general" | { name: string; domains: string[] }; maxUses: number }[] = [
-        ...plan.companies.map((company) => ({ kind: { name: company.name, domains: company.domains }, maxUses: company.maxUses })),
-        ...(plan.general ? [{ kind: "general" as const, maxUses: plan.general.maxUses }] : []),
-      ];
-      // The plan fits the day's budget; a request that used more than it was given takes it out of the later ones.
-      const planned = requests.reduce((sum, request) => sum + request.maxUses, 0);
-
-      const finds = new Map<string, WebFind>();
-      let searchesUsed = 0;
-      let firstError: unknown = null;
-      let succeeded = 0;
-      for (const request of requests) {
-        const maxUses = Math.min(request.maxUses, planned - searchesUsed);
-        if (maxUses <= 0) break;
-        try {
-          const outcome = await runRequest(
-            client,
-            getSettings().models.triage,
-            buildTool(request.kind, maxUses, terms),
-            describeRequest(request.kind, terms),
-            log,
-          );
-          succeeded += 1;
-          searchesUsed += outcome.searchesUsed;
-          for (const find of outcome.finds) {
-            const key = normaliseUrl(find.url);
-            if (key !== null && !finds.has(key)) finds.set(key, find);
-          }
-        } catch (err) {
-          const failure = err instanceof RequestFailure ? err : new RequestFailure(err, 0);
-          // Searches billed before the failure still count against the day's budget.
-          searchesUsed += failure.searchesUsed;
-          firstError ??= failure.cause;
-          log(`web search request failed: ${describeFailure(failure.cause)}`);
-        }
-      }
-      // One failed request keeps the others' finds; when every request failed the caller has to hear about it.
-      if (succeeded === 0 && firstError !== null) throw new WebSearchError(firstError, searchesUsed);
-      return { finds: [...finds.values()], searchesUsed };
-    },
+    findJobs: (plan, terms) =>
+      runSearchPlan(
+        plan,
+        (kind, maxUses) =>
+          runRequest(client, getSettings().models.triage, buildTool(kind, maxUses, terms), describeRequest(kind, terms), log),
+        log,
+      ),
   };
 }

@@ -5,7 +5,7 @@ import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
 import { emptyProfile, type Profile } from "../../src/profile/schema.js";
 import { createClaudeCodeJobSearch } from "../../src/search/claudeCodeSearch.js";
 import { deriveSearchTerms, type SearchTerms } from "../../src/search/terms.js";
-import { SYSTEM_RULES, WebSearchError, type WebSearchPlan } from "../../src/search/webSearch.js";
+import { SYSTEM_RULES, WebSearchError, searchesUsedBy, type WebSearchPlan } from "../../src/search/webSearch.js";
 
 const profile: Profile = {
   ...emptyProfile(),
@@ -235,12 +235,35 @@ describe("failures", () => {
     expect(t.run).toHaveBeenCalledTimes(2);
   });
 
-  test("SubscriptionLimitError from the runner is rethrown at once, not swallowed per request", async () => {
+  test("a limit stops the run, keeps the limit as the cause and counts the searches already spent", async () => {
+    const t = setup();
+    const limit = new SubscriptionLimitError(new Date(Date.now() + 3_600_000));
+    t.run
+      .mockResolvedValueOnce(result({ webSearchCalls: 2 }))
+      .mockRejectedValueOnce(limit)
+      .mockResolvedValue(result({}));
+    const plan: WebSearchPlan = {
+      general: { maxUses: 2 },
+      companies: [
+        { name: "Alpha", domains: [], maxUses: 2 },
+        { name: "Beta", domains: [], maxUses: 2 },
+      ],
+    };
+    const err = await t.ai.findJobs(plan, t.terms).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WebSearchError);
+    expect(searchesUsedBy(err)).toBe(2);
+    expect((err as WebSearchError).cause).toBe(limit);
+    expect(t.run).toHaveBeenCalledTimes(2);
+  });
+
+  test("a limit on the first request counts no searches", async () => {
     const t = setup();
     const limit = new SubscriptionLimitError(new Date(Date.now() + 3_600_000));
     t.run.mockRejectedValue(limit);
-    const plan: WebSearchPlan = { general: { maxUses: 2 }, companies: [{ name: "Alpha", domains: [], maxUses: 2 }] };
-    await expect(t.ai.findJobs(plan, t.terms)).rejects.toBe(limit);
+    const err = await t.ai.findJobs(GENERAL, t.terms).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WebSearchError);
+    expect(searchesUsedBy(err)).toBe(0);
+    expect((err as WebSearchError).cause).toBe(limit);
     expect(t.run).toHaveBeenCalledTimes(1);
   });
 

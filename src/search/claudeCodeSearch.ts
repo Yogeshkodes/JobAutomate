@@ -5,26 +5,21 @@ import type { SearchTerms } from "./terms.js";
 import {
   MAX_FINDS_PER_REQUEST,
   SYSTEM_RULES,
-  WebSearchError,
   describeRequest,
   normaliseUrl,
   parseJobLines,
+  runSearchPlan,
   type JobSearchAi,
+  type RequestKind,
   type WebFind,
 } from "./webSearch.js";
 
 // A search request can chain many WebSearch and WebFetch turns, so it gets far longer than an AI job.
 const REQUEST_TIMEOUT_MS = 600_000;
 
-type RequestKind = "general" | { name: string; domains: string[] };
-
 /** The tool-level allowance of the API path does not exist here, so the prompt asks for it. */
 function systemPrompt(maxUses: number): string {
   return `${SYSTEM_RULES}\nUse at most ${maxUses} web searches.`;
-}
-
-function errorClass(err: unknown): string {
-  return err instanceof Error ? err.name : "unknown error";
 }
 
 /**
@@ -69,39 +64,14 @@ export function createClaudeCodeJobSearch(
   }
 
   return {
-    async findJobs(plan, terms) {
-      const requests: { kind: RequestKind; maxUses: number }[] = [
-        ...plan.companies.map((company) => ({ kind: { name: company.name, domains: company.domains }, maxUses: company.maxUses })),
-        ...(plan.general ? [{ kind: "general" as const, maxUses: plan.general.maxUses }] : []),
-      ];
-      // The plan fits the day's budget; a request that used more than it was given takes it out of the later ones.
-      const planned = requests.reduce((sum, request) => sum + request.maxUses, 0);
-
-      const finds = new Map<string, WebFind>();
-      let searchesUsed = 0;
-      let firstError: unknown = null;
-      let succeeded = 0;
-      for (const request of requests) {
-        const maxUses = Math.min(request.maxUses, planned - searchesUsed);
-        if (maxUses <= 0) break;
-        try {
-          const outcome = await runRequest(request.kind, maxUses, terms);
-          succeeded += 1;
-          searchesUsed += outcome.searchesUsed;
-          for (const find of outcome.finds) {
-            const key = normaliseUrl(find.url);
-            if (key !== null && !finds.has(key)) finds.set(key, find);
-          }
-        } catch (err) {
-          // The limit stops the whole run: further requests would only be refused, and the caller must see it as it is.
-          if (err instanceof SubscriptionLimitError) throw err;
-          firstError ??= err;
-          log(`web search request failed: ${errorClass(err)}`);
-        }
-      }
-      // One failed request keeps the others' finds; when every request failed the caller has to hear about it.
-      if (succeeded === 0 && firstError !== null) throw new WebSearchError(firstError, searchesUsed);
-      return { finds: [...finds.values()], searchesUsed };
-    },
+    // The limit stops the whole run (further requests would only be refused). It is wrapped, with the
+    // limit as `cause`, so the searches already spent still count toward the daily budget.
+    findJobs: (plan, terms) =>
+      runSearchPlan(
+        plan,
+        (kind, maxUses) => runRequest(kind, maxUses, terms),
+        log,
+        (err) => err instanceof SubscriptionLimitError,
+      ),
   };
 }
