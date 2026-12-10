@@ -1,4 +1,6 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -19,6 +21,7 @@ const IS_WINDOWS = process.platform === "win32";
 const LIMIT_COPY = (hhmm: string) => `Claude subscription limit reached. Retry after about ${hhmm}.`;
 const NOT_LOGGED_IN_COPY = "Claude Code is not logged in on this computer. Run `claude` once and log in.";
 const NOT_FOUND_COPY = "Claude Code was not found. Install it, or set its path on the setup page.";
+const HOOKS_OFF = '{"disableAllHooks":true}';
 
 // Runs the fake through this Node binary, whatever command the runner resolved.
 const viaNode = ((_file: string, args: readonly string[], options: object) =>
@@ -37,6 +40,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await runner?.close();
   runner = undefined;
   vi.unstubAllEnvs();
@@ -120,6 +124,7 @@ describe("createClaudeCodeRunner", () => {
     expect(argv).toContain("--strict-mcp-config");
     expect(argValue(argv, "--mcp-config")).toBe('{"mcpServers":{}}');
     expect(argv).toContain("--no-session-persistence");
+    expect(argValue(argv, "--settings")).toBe(HOOKS_OFF);
     expect(argValue(argv, "--tools")).toBe("");
     expect(argv).not.toContain("--allowedTools");
     expect(argv).not.toContain("--system-prompt");
@@ -200,21 +205,23 @@ describe("createClaudeCodeRunner", () => {
     expect(callsLog()).toEqual(logBefore);
     expect(onLimit).toHaveBeenCalledTimes(1);
 
-    // The period ends, but the next call hits the limit again before any success: no second notice.
+    // The period ends and the next call hits the limit again before any success: that is a new
+    // period, so it notifies again (next 15:30 is tomorrow, capped at six hours).
     now = localTime(15, 31);
     expect(runner.limitedUntil()).toBeNull();
     scenario("limit");
     await expect(runner.run(makeCall())).rejects.toBeInstanceOf(SubscriptionLimitError);
-    expect(onLimit).toHaveBeenCalledTimes(1);
+    expect(onLimit).toHaveBeenCalledTimes(2);
+    expect(onLimit).toHaveBeenLastCalledWith(new Date(localTime(21, 31)));
 
-    // A success after the period clears it; the next limit is a new period and notifies again.
+    // A success after the period clears it; the next limit is again a new period.
     now = localTime(15, 32) + 24 * 3_600_000;
     scenario("ok-text");
     await expect(runner.run(makeCall())).resolves.toMatchObject({ text: "plain answer" });
     expect(runner.limitedUntil()).toBeNull();
     scenario("limit");
     await expect(runner.run(makeCall())).rejects.toBeInstanceOf(SubscriptionLimitError);
-    expect(onLimit).toHaveBeenCalledTimes(2);
+    expect(onLimit).toHaveBeenCalledTimes(3);
   });
 
   it("limit without a reset time rests for one hour, never more than six", async () => {
@@ -234,6 +241,26 @@ describe("createClaudeCodeRunner", () => {
     expect(far).toBeInstanceOf(SubscriptionLimitError);
     expect(far.resetAt.getTime()).toBe(now + 6 * 3_600_000);
     expect(runner.limitedUntil()?.getTime()).toBe(now + 6 * 3_600_000);
+  });
+
+  it("fails fast with SubscriptionLimitError on the first rate_limit or billing_error retry event", async () => {
+    const now = localTime(10, 0);
+    for (const error of ["rate_limit", "billing_error"]) {
+      const onLimit = vi.fn();
+      runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, now: () => now, onLimit });
+      scenario(`retry-hang:${error}`);
+      const started = Date.now();
+
+      const result = await runner.run(makeCall({ timeoutMs: 20_000 })).catch((e: unknown) => e);
+
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(result).toBeInstanceOf(SubscriptionLimitError);
+      expect((result as SubscriptionLimitError).resetAt.getTime()).toBe(now + 3_600_000);
+      expect(runner.limitedUntil()?.getTime()).toBe(now + 3_600_000);
+      expect(onLimit).toHaveBeenCalledTimes(1);
+      expect(isAlive(lastCall().pid)).toBe(false);
+      await runner.close();
+    }
   });
 
   it("not logged in and not found map to their errors with the exact copy", async () => {
@@ -351,6 +378,7 @@ describe("createClaudeCodeRunner", () => {
     const { argv } = lastCall();
     expect(argValue(argv, "--json-schema")).toBe(JSON.stringify(schema));
     expect(argValue(argv, "--mcp-config")).toBe('{"mcpServers":{}}');
+    expect(argValue(argv, "--settings")).toBe(HOOKS_OFF);
     expect(argValue(argv, "--tools")).toBe("");
   });
 
@@ -396,12 +424,58 @@ describe("createClaudeCodeRunner", () => {
     await expect(runner.run(makeCall())).rejects.toBeInstanceOf(ClaudeCodeError);
   });
 
+  it("settles a killed call whose process never closes and frees the queue", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    // A child that ignores kill() and never emits "close", like a grandchild holding the stdout pipe open.
+    const stuck = Object.assign(new EventEmitter(), {
+      pid: undefined,
+      exitCode: null,
+      signalCode: null,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: vi.fn(() => true),
+    });
+    let markSpawned!: () => void;
+    const spawned = new Promise<void>((r) => (markSpawned = r));
+    let spawns = 0;
+    const spawnImpl = ((file: string, args: readonly string[], options: object) => {
+      spawns += 1;
+      if (spawns > 1) return viaNode(file, args, options);
+      markSpawned();
+      return stuck as unknown as ChildProcess;
+    }) as unknown as typeof spawn;
+    const logs: string[] = [];
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl, log: (l) => logs.push(l) });
+
+    let settled = false;
+    const first = runner.run(makeCall({ timeoutMs: 1_000 })).catch((e: unknown) => e).finally(() => (settled = true));
+    scenario("ok-text");
+    const second = runner.run(makeCall());
+    await spawned;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(stuck.kill).toHaveBeenCalled();
+    expect(settled).toBe(false);
+
+    // Kill grace (POSIX: SIGTERM, then SIGKILL after 5 s) plus the 5 s backstop.
+    await vi.advanceTimersByTimeAsync(10_001);
+    const error = await first;
+    expect(error).toBeInstanceOf(ClaudeCodeError);
+    expect((error as ClaudeCodeError).category).toBe("timeout");
+    expect(stuck.stdout.destroyed).toBe(true);
+    expect(logs).toContain("Claude Code: timeout");
+
+    vi.useRealTimers();
+    await expect(second).resolves.toMatchObject({ text: "plain answer" });
+  });
+
   it("never passes --bare", async () => {
     runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
     for (const tools of ["none", "web"] as const) {
       scenario("ok-text");
       await runner.run(makeCall({ tools }));
       expect(lastCall().argv).not.toContain("--bare");
+      expect(argValue(lastCall().argv, "--settings")).toBe(HOOKS_OFF);
     }
   });
 });

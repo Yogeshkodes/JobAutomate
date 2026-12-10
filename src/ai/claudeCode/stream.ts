@@ -22,6 +22,9 @@ export type StreamSummary = {
   refused: boolean;
 };
 
+/** Why the runner killed the process: its time limit, `close()`, or a subscription-limit retry event. */
+export type KillReason = "timeout" | "closed" | "limit";
+
 export type Outcome =
   | { kind: "ok"; summary: StreamSummary }
   | { kind: "limit"; resetAt: Date | undefined }
@@ -44,6 +47,9 @@ export class StreamReader {
   private readonly webSearchIds = new Set<string>();
   private readonly urls = new Set<string>();
 
+  /** `onLimitSignal` runs once, on the first retry event that reports a subscription limit. */
+  constructor(private readonly onLimitSignal: () => void = () => {}) {}
+
   feed(chunk: string): void {
     this.buffer += chunk;
     let newline = this.buffer.indexOf("\n");
@@ -60,16 +66,18 @@ export class StreamReader {
   }
 
   /**
-   * A successful result wins even after a retry event or a timeout kill. Otherwise limit beats login,
-   * login beats refusal, and anything left is a plain error.
+   * A limit retry event always means a limit (the runner kills the call on it). Otherwise a successful
+   * result wins, even after a timeout kill; then limit text beats login, login beats refusal, and
+   * anything left is a plain error.
    */
-  classify(exit: { stderr: string; killedFor: "timeout" | "closed" | undefined }, now: number): Outcome {
+  classify(exit: { stderr: string; killedFor: KillReason | undefined }, now: number): Outcome {
     if (exit.killedFor === "closed") return { kind: "error", category: "closed" };
     const result = this.result;
+    const failureText = `${result?.text ?? ""}\n${exit.stderr}`;
+    if (this.limitSignal) return { kind: "limit", resetAt: parseResetAt(failureText, now) };
     if (result && !result.isError) return { kind: "ok", summary: this.summary(result) };
 
-    const failureText = `${result?.text ?? ""}\n${exit.stderr}`;
-    if (this.limitSignal || LIMIT_TEXT.test(failureText)) return { kind: "limit", resetAt: parseResetAt(failureText, now) };
+    if (LIMIT_TEXT.test(failureText)) return { kind: "limit", resetAt: parseResetAt(failureText, now) };
     if (this.authSignal || AUTH_TEXT.test(failureText)) return { kind: "not-logged-in" };
     if (exit.killedFor === "timeout") return { kind: "error", category: "timeout" };
     if (result && this.refusalSignal) return { kind: "ok", summary: { ...this.summary(result), structuredOutput: undefined } };
@@ -103,7 +111,10 @@ export class StreamReader {
     switch (event.type) {
       case "system":
         if (event.subtype === "api_retry" && typeof event.error === "string") {
-          if (LIMIT_CATEGORIES.has(event.error)) this.limitSignal = true;
+          if (LIMIT_CATEGORIES.has(event.error) && !this.limitSignal) {
+            this.limitSignal = true;
+            this.onLimitSignal();
+          }
           if (AUTH_CATEGORIES.has(event.error)) this.authSignal = true;
         }
         return;

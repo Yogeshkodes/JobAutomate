@@ -10,7 +10,7 @@ import {
   ClaudeCodeNotLoggedInError,
   SubscriptionLimitError,
 } from "./errors.js";
-import { StreamReader, type Outcome } from "./stream.js";
+import { StreamReader, type KillReason, type Outcome } from "./stream.js";
 
 export type ClaudeCodeCall = {
   model: string;
@@ -47,9 +47,11 @@ const STDERR_CAP = 64 * 1024;
 const STRIPPED_ENV = new Set(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
 const WEB_TOOLS = "WebSearch,WebFetch";
 const EMPTY_MCP_CONFIG = '{"mcpServers":{}}';
+// Without --bare the CLI loads the user's settings; their hooks must not run in (or inject into) app calls.
+const HOOKS_OFF_SETTINGS = '{"disableAllHooks":true}';
 
 type Job = { call: ClaudeCodeCall; resolve: (r: ClaudeCodeResult) => void; reject: (e: unknown) => void };
-type Running = { stop: (reason: "timeout" | "closed") => void; done: Promise<unknown> };
+type Running = { stop: (reason: "closed") => void; done: Promise<unknown> };
 type SpawnTarget = { file: string; args: string[]; viaCmd: boolean };
 
 export function createClaudeCodeRunner(opts: {
@@ -58,7 +60,7 @@ export function createClaudeCodeRunner(opts: {
   now?: () => number;
   spawnImpl?: SpawnImpl;
   log?: (line: string) => void;
-  /** Called once when a limited period starts; not again until a call succeeds after it. */
+  /** Called each time a limited period starts, including a new one right after the previous one expired. */
   onLimit?: (resetAt: Date) => void;
 }): ClaudeCodeRunner {
   const now = opts.now ?? Date.now;
@@ -68,7 +70,6 @@ export function createClaudeCodeRunner(opts: {
   let running: Running | undefined;
   let closed = false;
   let limitedUntilMs: number | null = null;
-  let limitNoticeSent = false;
 
   function activeLimit(): Date | null {
     return limitedUntilMs !== null && now() < limitedUntilMs ? new Date(limitedUntilMs) : null;
@@ -93,7 +94,6 @@ export function createClaudeCodeRunner(opts: {
     switch (outcome.kind) {
       case "ok":
         limitedUntilMs = null;
-        limitNoticeSent = false;
         return outcome.summary;
       case "limit":
         throw enterLimit(outcome.resetAt);
@@ -111,12 +111,12 @@ export function createClaudeCodeRunner(opts: {
 
   function enterLimit(parsed: Date | undefined): SubscriptionLimitError {
     const at = now();
+    const enteringPeriod = activeLimit() === null;
     const reset = parsed && parsed.getTime() > at ? parsed.getTime() : at + HOUR_MS;
     limitedUntilMs = Math.min(reset, at + MAX_REST_MS);
     const resetAt = new Date(limitedUntilMs);
     log("Claude Code: subscription limit reached");
-    if (!limitNoticeSent) {
-      limitNoticeSent = true;
+    if (enteringPeriod) {
       try {
         opts.onLimit?.(resetAt);
       } catch {
@@ -145,24 +145,38 @@ export function createClaudeCodeRunner(opts: {
 
   function spawnAndRead(call: ClaudeCodeCall, target: SpawnTarget, env: NodeJS.ProcessEnv): Promise<Outcome> {
     return new Promise<Outcome>((resolve) => {
-      const reader = new StreamReader();
+      // A limit retry event means the request was refused; retrying until the time limit only blocks the queue.
+      const reader = new StreamReader(() => stop("limit"));
       let stderr = "";
-      let killedFor: "timeout" | "closed" | undefined;
+      let killedFor: KillReason | undefined;
       let settled = false;
       let child: ChildProcess;
-      let graceTimer: NodeJS.Timeout | undefined;
+      const killTimers: NodeJS.Timeout[] = [];
 
       const settle = (outcome: Outcome): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        clearTimeout(graceTimer);
+        for (const t of killTimers) clearTimeout(t);
         resolve(outcome);
       };
-      const stop = (reason: "timeout" | "closed"): void => {
+      const finish = (): void => {
+        reader.end();
+        settle(reader.classify({ stderr, killedFor }, now()));
+      };
+      // A grandchild that inherited the stdout pipe can keep "close" from ever firing; give up on it
+      // so one stuck process cannot hold the single queue slot forever.
+      const abandon = (): void => {
+        if (settled) return;
+        log("Claude Code: process did not exit after kill");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish();
+      };
+      const stop = (reason: KillReason): void => {
         if (killedFor || settled) return;
         killedFor = reason;
-        graceTimer = terminate(child, target.viaCmd);
+        terminate(child, killTimers, abandon);
       };
       const timer = setTimeout(() => stop("timeout"), call.timeoutMs);
       if (closed) {
@@ -194,8 +208,7 @@ export function createClaudeCodeRunner(opts: {
         if (stderr.length < STDERR_CAP) stderr += chunk;
       });
       child.on("close", () => {
-        reader.end();
-        settle(reader.classify({ stderr, killedFor }, now()));
+        if (!settled) finish();
       });
       // A child that exits before reading stdin causes EPIPE here; its exit is classified on "close".
       child.stdin?.on("error", () => {});
@@ -239,6 +252,7 @@ function buildArgs(call: ClaudeCodeCall, promptFile: string): string[] {
     "--strict-mcp-config",
     "--mcp-config", EMPTY_MCP_CONFIG,
     "--no-session-persistence",
+    "--settings", HOOKS_OFF_SETTINGS,
     "--tools", call.tools === "web" ? WEB_TOOLS : "",
   ];
   if (call.tools === "web") args.push("--allowedTools", WEB_TOOLS);
@@ -263,19 +277,40 @@ function isNotFound(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ENOENT";
 }
 
-/** Windows: SIGTERM is a hard kill anyway, and a .cmd shim needs its whole process tree ended. */
-function terminate(child: ChildProcess, viaCmd: boolean): NodeJS.Timeout | undefined {
+/**
+ * Ends the process, then calls `onStuck` if it still has not closed KILL_GRACE_MS after the hard kill.
+ * Windows: SIGTERM is a hard kill anyway, and the whole tree must go (a .cmd shim's node, hook helpers).
+ */
+function terminate(child: ChildProcess, timers: NodeJS.Timeout[], onStuck: () => void): void {
+  // Already exited (only its pipes are still open): its pid may belong to another process by now.
+  if (child.exitCode !== null || child.signalCode !== null) {
+    timers.push(setTimeout(onStuck, KILL_GRACE_MS));
+    return;
+  }
   if (process.platform === "win32") {
-    if (viaCmd && child.pid !== undefined) {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-      killer.on("error", () => child.kill());
-    } else {
-      child.kill();
-    }
-    return undefined;
+    killTreeOnWindows(child);
+    timers.push(setTimeout(onStuck, KILL_GRACE_MS));
+    return;
   }
   child.kill("SIGTERM");
-  return setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
+  timers.push(
+    setTimeout(() => {
+      child.kill("SIGKILL");
+      timers.push(setTimeout(onStuck, KILL_GRACE_MS));
+    }, KILL_GRACE_MS),
+  );
+}
+
+function killTreeOnWindows(child: ChildProcess): void {
+  if (child.pid === undefined) {
+    child.kill();
+    return;
+  }
+  const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+  killer.on("error", () => child.kill());
+  killer.on("exit", (code) => {
+    if (code !== 0) child.kill();
+  });
 }
 
 function spawnTarget(command: string, args: string[], env: NodeJS.ProcessEnv): SpawnTarget | undefined {

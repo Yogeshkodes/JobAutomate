@@ -10,8 +10,9 @@ const scenarioFile = join(cwd, "scenario.txt");
 const rawScenario =
   process.env.FAKE_CLAUDE_SCENARIO ?? (existsSync(scenarioFile) ? readFileSync(scenarioFile, "utf8").trim() : "ok-json");
 const [scenario, param] = rawScenario.split(":");
-// For "limit-at" the parameter is the reset time in epoch seconds, not a delay.
-const delayMs = scenario === "limit-at" ? 0 : Number(param ?? 0);
+// For "limit-at" the parameter is the reset time in epoch seconds, and for "retry-hang" the retry
+// error category; neither is a delay.
+const delayMs = scenario === "limit-at" || scenario === "retry-hang" ? 0 : Number(param ?? 0);
 
 const argv = process.argv.slice(2);
 const flag = (name) => {
@@ -106,7 +107,6 @@ function play() {
       return finish();
     case "limit":
       init();
-      apiRetry("rate_limit");
       errorResult("You've hit your 5-hour limit · resets 3:30pm");
       return finish(1);
     case "limit-no-reset":
@@ -115,7 +115,6 @@ function play() {
       return finish(1);
     case "limit-at":
       init();
-      apiRetry("rate_limit");
       errorResult(`Claude AI usage limit reached|${param}`);
       return finish(1);
     case "not-logged-in":
@@ -125,6 +124,12 @@ function play() {
       return finish(1);
     case "hang":
       init();
+      setInterval(() => {}, 1000);
+      return;
+    case "retry-hang":
+      // A real limit: the CLI reports a retry and keeps retrying, with no result line.
+      init();
+      apiRetry(param);
       setInterval(() => {}, 1000);
       return;
     case "crash":
