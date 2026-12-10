@@ -1,0 +1,407 @@
+import { spawn } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ClaudeCodeError,
+  ClaudeCodeNotFoundError,
+  ClaudeCodeNotLoggedInError,
+  SubscriptionLimitError,
+} from "../../../src/ai/claudeCode/errors.js";
+import { createClaudeCodeRunner, type ClaudeCodeCall, type ClaudeCodeRunner } from "../../../src/ai/claudeCode/run.js";
+
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "fixtures");
+const FAKE = join(FIXTURES, "fake-claude.mjs");
+const IS_WINDOWS = process.platform === "win32";
+
+const LIMIT_COPY = (hhmm: string) => `Claude subscription limit reached. Retry after about ${hhmm}.`;
+const NOT_LOGGED_IN_COPY = "Claude Code is not logged in on this computer. Run `claude` once and log in.";
+const NOT_FOUND_COPY = "Claude Code was not found. Install it, or set its path on the setup page.";
+
+// Runs the fake through this Node binary, whatever command the runner resolved.
+const viaNode = ((_file: string, args: readonly string[], options: object) =>
+  spawn(process.execPath, [FAKE, ...args], options)) as unknown as typeof spawn;
+
+type LastCall = { argv: string[]; envKeys: string[]; stdin: string; systemPrompt: string | null; pid: number };
+
+let tempRoot: string;
+let workDir: string;
+let runner: ClaudeCodeRunner | undefined;
+
+beforeEach(() => {
+  tempRoot = mkdtempSync(join(tmpdir(), "claude-run-"));
+  workDir = join(tempRoot, "work");
+  mkdirSync(workDir);
+});
+
+afterEach(async () => {
+  await runner?.close();
+  runner = undefined;
+  vi.unstubAllEnvs();
+  rmSync(tempRoot, { recursive: true, force: true });
+});
+
+function scenario(name: string): void {
+  writeFileSync(join(workDir, "scenario.txt"), name);
+}
+
+function lastCall(): LastCall {
+  return JSON.parse(readFileSync(join(workDir, "last-call.json"), "utf8")) as LastCall;
+}
+
+function callsLog(): string[] {
+  return readFileSync(join(workDir, "calls.log"), "utf8").trim().split("\n");
+}
+
+function makeCall(over: Partial<ClaudeCodeCall> = {}): ClaudeCodeCall {
+  return {
+    model: "claude-test",
+    systemPrompt: "Follow the rules.",
+    content: [{ type: "text", text: "hello" }],
+    tools: "none",
+    priority: "ai",
+    timeoutMs: 15_000,
+    ...over,
+  };
+}
+
+function argValue(argv: string[], name: string): string | undefined {
+  const i = argv.indexOf(name);
+  return i === -1 ? undefined : argv[i + 1];
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+function localTime(h: number, m: number): number {
+  return new Date(2026, 11, 10, h, m, 0, 0).getTime();
+}
+
+describe("createClaudeCodeRunner", () => {
+  it("returns structured output from the result message", async () => {
+    scenario("ok-json");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+    const schema = { type: "object", properties: { fitScore: { type: "number" } } };
+
+    const result = await runner.run(makeCall({ jsonSchema: schema }));
+
+    expect(result).toEqual({
+      structuredOutput: { fitScore: 80, company: "Acme" },
+      text: "Done.",
+      toolResultUrls: [],
+      webSearchCalls: 0,
+      refused: false,
+    });
+    const { argv, stdin, systemPrompt } = lastCall();
+    expect(argv[0]).toBe("-p");
+    expect(argValue(argv, "--input-format")).toBe("stream-json");
+    expect(argValue(argv, "--output-format")).toBe("stream-json");
+    expect(argv).toContain("--verbose");
+    expect(argValue(argv, "--model")).toBe("claude-test");
+    expect(argValue(argv, "--json-schema")).toBe(JSON.stringify(schema));
+    expect(argValue(argv, "--permission-mode")).toBe("dontAsk");
+    expect(argValue(argv, "--permission-prompts")).toBe("none");
+    expect(argv).toContain("--strict-mcp-config");
+    expect(argValue(argv, "--mcp-config")).toBe('{"mcpServers":{}}');
+    expect(argv).toContain("--no-session-persistence");
+    expect(argValue(argv, "--tools")).toBe("");
+    expect(argv).not.toContain("--allowedTools");
+    expect(argv).not.toContain("--system-prompt");
+    expect(systemPrompt).toBe("Follow the rules.");
+    const lines = stdin.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toEqual({
+      type: "user",
+      message: { role: "user", content: [{ type: "text", text: "hello" }] },
+      parent_tool_use_id: null,
+    });
+    // The system prompt file is removed after the call.
+    expect(readdirSync(workDir).sort()).toEqual(["calls.log", "last-call.json", "scenario.txt"]);
+  });
+
+  it("skips non-JSON lines in the stream", async () => {
+    scenario("noise");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const result = await runner.run(makeCall());
+
+    expect(result.structuredOutput).toEqual({ ok: true });
+    expect(result.text).toBe("Done.");
+  });
+
+  it("collects tool result URLs and counts WebSearch calls", async () => {
+    scenario("web");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const result = await runner.run(makeCall({ tools: "web", priority: "search" }));
+
+    expect(result.webSearchCalls).toBe(2);
+    expect([...result.toolResultUrls].sort()).toEqual([
+      "http://beta.example/careers/3",
+      "https://acme.example/jobs/1",
+      "https://acme.example/jobs/2",
+      "https://gamma.example/apply/4",
+    ]);
+    expect(result.text).toContain("JOB https://acme.example/jobs/1");
+    expect(result.refused).toBe(false);
+    const { argv } = lastCall();
+    expect(argValue(argv, "--tools")).toBe("WebSearch,WebFetch");
+    expect(argValue(argv, "--allowedTools")).toBe("WebSearch,WebFetch");
+  });
+
+  it("marks a declined request as refused", async () => {
+    scenario("refusal");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const result = await runner.run(makeCall({ jsonSchema: { type: "object" } }));
+
+    expect(result.refused).toBe(true);
+    expect(result.structuredOutput).toBeUndefined();
+  });
+
+  it("limit: throws SubscriptionLimitError with the reset time and then refuses without spawning", async () => {
+    let now = localTime(10, 0);
+    const onLimit = vi.fn();
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, now: () => now, onLimit });
+
+    scenario("limit");
+    const first = await runner.run(makeCall()).catch((e: unknown) => e);
+    expect(first).toBeInstanceOf(SubscriptionLimitError);
+    const resetAt = (first as SubscriptionLimitError).resetAt;
+    expect(resetAt.getTime()).toBe(localTime(15, 30));
+    expect((first as Error).message).toBe(LIMIT_COPY("15:30"));
+    expect(runner.limitedUntil()?.getTime()).toBe(localTime(15, 30));
+    expect(onLimit).toHaveBeenCalledTimes(1);
+    expect(onLimit).toHaveBeenCalledWith(resetAt);
+
+    const before = readFileSync(join(workDir, "last-call.json"), "utf8");
+    const logBefore = callsLog();
+    scenario("ok-json");
+    const second = await runner.run(makeCall()).catch((e: unknown) => e);
+    expect(second).toBeInstanceOf(SubscriptionLimitError);
+    expect((second as Error).message).toBe(LIMIT_COPY("15:30"));
+    expect(readFileSync(join(workDir, "last-call.json"), "utf8")).toBe(before);
+    expect(callsLog()).toEqual(logBefore);
+    expect(onLimit).toHaveBeenCalledTimes(1);
+
+    // The period ends, but the next call hits the limit again before any success: no second notice.
+    now = localTime(15, 31);
+    expect(runner.limitedUntil()).toBeNull();
+    scenario("limit");
+    await expect(runner.run(makeCall())).rejects.toBeInstanceOf(SubscriptionLimitError);
+    expect(onLimit).toHaveBeenCalledTimes(1);
+
+    // A success after the period clears it; the next limit is a new period and notifies again.
+    now = localTime(15, 32) + 24 * 3_600_000;
+    scenario("ok-text");
+    await expect(runner.run(makeCall())).resolves.toMatchObject({ text: "plain answer" });
+    expect(runner.limitedUntil()).toBeNull();
+    scenario("limit");
+    await expect(runner.run(makeCall())).rejects.toBeInstanceOf(SubscriptionLimitError);
+    expect(onLimit).toHaveBeenCalledTimes(2);
+  });
+
+  it("limit without a reset time rests for one hour, never more than six", async () => {
+    let now = localTime(10, 0);
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, now: () => now });
+
+    scenario("limit-no-reset");
+    const noReset = (await runner.run(makeCall()).catch((e: unknown) => e)) as SubscriptionLimitError;
+    expect(noReset).toBeInstanceOf(SubscriptionLimitError);
+    expect(noReset.resetAt.getTime()).toBe(now + 3_600_000);
+    expect(noReset.message).toBe(LIMIT_COPY("11:00"));
+
+    now = localTime(12, 0);
+    const threeDaysOn = Math.floor((now + 3 * 24 * 3_600_000) / 1000);
+    scenario(`limit-at:${threeDaysOn}`);
+    const far = (await runner.run(makeCall()).catch((e: unknown) => e)) as SubscriptionLimitError;
+    expect(far).toBeInstanceOf(SubscriptionLimitError);
+    expect(far.resetAt.getTime()).toBe(now + 6 * 3_600_000);
+    expect(runner.limitedUntil()?.getTime()).toBe(now + 6 * 3_600_000);
+  });
+
+  it("not logged in and not found map to their errors with the exact copy", async () => {
+    scenario("not-logged-in");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+    const notLoggedIn = await runner.run(makeCall()).catch((e: unknown) => e);
+    expect(notLoggedIn).toBeInstanceOf(ClaudeCodeNotLoggedInError);
+    expect((notLoggedIn as Error).message).toBe(NOT_LOGGED_IN_COPY);
+    await runner.close();
+
+    for (const command of [join(tempRoot, "missing", "claude"), "claude-missing-command-for-tests"]) {
+      runner = createClaudeCodeRunner({ command: () => command, workDir });
+      const notFound = await runner.run(makeCall()).catch((e: unknown) => e);
+      expect(notFound).toBeInstanceOf(ClaudeCodeNotFoundError);
+      expect((notFound as Error).message).toBe(NOT_FOUND_COPY);
+      await runner.close();
+    }
+  });
+
+  it("maps a crash to ClaudeCodeError carrying only a category", async () => {
+    scenario("crash");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const error = await runner.run(makeCall({ systemPrompt: "SECRET-RULES" })).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaudeCodeError);
+    expect((error as ClaudeCodeError).category).toBe("crash");
+    expect((error as Error).message).not.toMatch(/boom|SECRET-RULES|hello/);
+  });
+
+  it("kills a hanging call at its time limit", async () => {
+    scenario("hang");
+    const logs: string[] = [];
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, log: (l) => logs.push(l) });
+
+    const error = await runner.run(makeCall({ timeoutMs: 500 })).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaudeCodeError);
+    expect((error as ClaudeCodeError).category).toBe("timeout");
+    expect(isAlive(lastCall().pid)).toBe(false);
+    expect(logs.join("\n")).toContain("Claude Code");
+    expect(logs.join("\n")).not.toContain("hello");
+  });
+
+  it("runs one call at a time and runs ai before search", async () => {
+    scenario("ok-text:150");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    await Promise.all([
+      runner.run(makeCall({ model: "search-1", priority: "search" })),
+      runner.run(makeCall({ model: "search-2", priority: "search" })),
+      runner.run(makeCall({ model: "ai-1", priority: "ai" })),
+    ]);
+
+    expect(callsLog()).toEqual([
+      "start search-1",
+      "end search-1",
+      "start ai-1",
+      "end ai-1",
+      "start search-2",
+      "end search-2",
+    ]);
+  });
+
+  it("strips API key variables from the child env", async () => {
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-api03-test");
+    vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "token-test");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test");
+    vi.stubEnv("FAKE_KEEP_ME", "1");
+    scenario("ok-text");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    await runner.run(makeCall());
+
+    const keys = lastCall().envKeys.map((k) => k.toUpperCase());
+    expect(keys).toContain("FAKE_KEEP_ME");
+    expect(keys).not.toContain("ANTHROPIC_API_KEY");
+    expect(keys).not.toContain("ANTHROPIC_AUTH_TOKEN");
+    expect(keys).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+  });
+
+  it("sends the prompt on stdin, never in argv", async () => {
+    scenario("ok-text");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+    const systemPrompt = `Candidate profile MARKER-PROFILE-7f3a ${"x".repeat(200_000)}`;
+    const content = [{ type: "text" as const, text: `MARKER-CONTENT-91bc ${"y".repeat(200_000)}` }];
+
+    await runner.run(makeCall({ systemPrompt, content }));
+
+    const call = lastCall();
+    for (const arg of call.argv) {
+      expect(arg.length).toBeLessThanOrEqual(8 * 1024);
+      expect(arg).not.toContain("MARKER-PROFILE-7f3a");
+      expect(arg).not.toContain("MARKER-CONTENT-91bc");
+    }
+    expect(call.stdin).toContain("MARKER-CONTENT-91bc");
+    expect(call.systemPrompt).toBe(systemPrompt);
+    expect(readdirSync(workDir).sort()).toEqual(["calls.log", "last-call.json", "scenario.txt"]);
+  });
+
+  it("works when the command path contains spaces", async () => {
+    const spaced = join(tempRoot, "has space");
+    mkdirSync(spaced);
+    copyFileSync(FAKE, join(spaced, "fake-claude.mjs"));
+    copyFileSync(join(FIXTURES, "fake-claude.cmd"), join(spaced, "fake-claude.cmd"));
+    chmodSync(join(spaced, "fake-claude.mjs"), 0o755);
+    const command = join(spaced, IS_WINDOWS ? "fake-claude.cmd" : "fake-claude.mjs");
+    scenario("ok-json");
+    runner = createClaudeCodeRunner({ command: () => command, workDir });
+    const schema = { type: "object", description: `a "quoted" & <b> | 50% ^ ! (x) %PATH% C:\\dir\\`, properties: {} };
+
+    const result = await runner.run(makeCall({ jsonSchema: schema }));
+
+    expect(result.structuredOutput).toEqual({ fitScore: 80, company: "Acme" });
+    const { argv } = lastCall();
+    expect(argValue(argv, "--json-schema")).toBe(JSON.stringify(schema));
+    expect(argValue(argv, "--mcp-config")).toBe('{"mcpServers":{}}');
+    expect(argValue(argv, "--tools")).toBe("");
+  });
+
+  it.skipIf(!IS_WINDOWS)("finds a .cmd command on PATH by its bare name", async () => {
+    const binDir = join(tempRoot, "bin dir");
+    mkdirSync(binDir);
+    copyFileSync(FAKE, join(binDir, "fake-claude.mjs"));
+    copyFileSync(join(FIXTURES, "fake-claude.cmd"), join(binDir, "fake-claude.cmd"));
+    vi.stubEnv("PATH", `${binDir};${process.env.PATH ?? ""}`);
+    scenario("ok-text");
+    runner = createClaudeCodeRunner({ command: () => "fake-claude", workDir });
+
+    await expect(runner.run(makeCall())).resolves.toMatchObject({ text: "plain answer" });
+  });
+
+  it.skipIf(!IS_WINDOWS)("kills the whole process tree of a hanging .cmd shim call", async () => {
+    const binDir = join(tempRoot, "shim");
+    mkdirSync(binDir);
+    copyFileSync(FAKE, join(binDir, "fake-claude.mjs"));
+    copyFileSync(join(FIXTURES, "fake-claude.cmd"), join(binDir, "fake-claude.cmd"));
+    scenario("hang");
+    runner = createClaudeCodeRunner({ command: () => join(binDir, "fake-claude.cmd"), workDir });
+
+    const error = await runner.run(makeCall({ timeoutMs: 1_000 })).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaudeCodeError);
+    expect((error as ClaudeCodeError).category).toBe("timeout");
+    expect(isAlive(lastCall().pid)).toBe(false);
+  });
+
+  it("close() kills a running call", async () => {
+    scenario("hang");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const running = runner.run(makeCall({ timeoutMs: 60_000 })).catch((e: unknown) => e);
+    await waitFor(() => existsSync(join(workDir, "last-call.json")));
+    await runner.close();
+    const error = await running;
+
+    expect(error).toBeInstanceOf(ClaudeCodeError);
+    expect((error as ClaudeCodeError).category).toBe("closed");
+    expect(isAlive(lastCall().pid)).toBe(false);
+    await expect(runner.run(makeCall())).rejects.toBeInstanceOf(ClaudeCodeError);
+  });
+
+  it("never passes --bare", async () => {
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+    for (const tools of ["none", "web"] as const) {
+      scenario("ok-text");
+      await runner.run(makeCall({ tools }));
+      expect(lastCall().argv).not.toContain("--bare");
+    }
+  });
+});
