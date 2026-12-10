@@ -650,4 +650,68 @@ describe("createClaudeCodeRunner", () => {
       expect(argValue(lastCall().argv, "--settings")).toBe(LOCKED_SETTINGS);
     }
   });
+
+  describe("when the command setting cannot be read", () => {
+    const badSettings = () => {
+      throw new Error("settings.json is not valid JSON");
+    };
+
+    function expectSettingsError(error: unknown): void {
+      expect(error).toBeInstanceOf(ClaudeCodeError);
+      expect((error as ClaudeCodeError).category).toBe("settings");
+    }
+
+    it("fails the call, keeps nothing queued, and runs the next call once the setting reads again", async () => {
+      scenario("ok-text");
+      let broken = true;
+      const logs: string[] = [];
+      runner = createClaudeCodeRunner({
+        command: () => (broken ? badSettings() : FAKE),
+        workDir,
+        spawnImpl: viaNode,
+        log: (l) => logs.push(l),
+      });
+
+      expectSettingsError(await runner.run(makeCall()).catch((e: unknown) => e));
+      expect(logs).toContain("Claude Code: could not read the command setting");
+      expect(existsSync(join(workDir, "calls.log"))).toBe(false);
+
+      broken = false;
+      await expect(runner.run(makeCall())).resolves.toMatchObject({ text: "plain answer" });
+      expect(callsLog().filter((l) => l.startsWith("start"))).toHaveLength(1);
+    });
+
+    it("fails the queued calls when the setting breaks while a call runs", async () => {
+      scenario("ok-text");
+      let reads = 0;
+      runner = createClaudeCodeRunner({
+        command: () => (++reads > 1 ? badSettings() : FAKE),
+        workDir,
+        spawnImpl: viaNode,
+      });
+
+      const first = runner.run(makeCall());
+      const second = runner.run(makeCall({ priority: "search" })).catch((e: unknown) => e);
+
+      await expect(first).resolves.toMatchObject({ text: "plain answer" });
+      expectSettingsError(await second);
+      expect(callsLog().filter((l) => l.startsWith("start"))).toHaveLength(1);
+    });
+
+    it("fails the queued calls when the setting breaks while the login check runs", async () => {
+      let broken = false;
+      runner = createClaudeCodeRunner({
+        command: () => (broken ? badSettings() : FAKE),
+        workDir,
+        spawnImpl: viaNode,
+        requireLoginCheck: true,
+      });
+      runner.setLoginCheck(async () => {
+        broken = true;
+      });
+
+      expectSettingsError(await runner.run(makeCall()).catch((e: unknown) => e));
+      expect(existsSync(join(workDir, "calls.log"))).toBe(false);
+    });
+  });
 });

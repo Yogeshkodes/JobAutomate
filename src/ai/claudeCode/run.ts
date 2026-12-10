@@ -142,6 +142,20 @@ export function createClaudeCodeRunner(opts: {
     for (const job of [...queues.ai.splice(0), ...queues.search.splice(0)]) job.reject(error);
   }
 
+  /**
+   * The command comes from the settings, which a bad hand edit can break. This runs outside any caller's
+   * promise, so a throw here would leave queued calls pending forever and crash the app.
+   */
+  function readCommand(): string | undefined {
+    try {
+      return normaliseCommand(opts.command());
+    } catch {
+      log("Claude Code: could not read the command setting");
+      rejectQueued(new ClaudeCodeError("settings"));
+      return undefined;
+    }
+  }
+
   function requestLoginCheck(command: string): void {
     if (loginCheckRunning) return;
     if (!loginCheck) {
@@ -155,7 +169,8 @@ export function createClaudeCodeRunner(opts: {
       .catch(() => {})
       .then(() => {
         loginCheckRunning = false;
-        const current = normaliseCommand(opts.command());
+        const current = readCommand();
+        if (current === undefined) return;
         // The settings moved on while that check ran: check again rather than fail.
         if (loginReady(current) || current !== command || loginToken !== token) {
           pump();
@@ -170,7 +185,8 @@ export function createClaudeCodeRunner(opts: {
     if (running || closed) return;
     if (queues.ai.length === 0 && queues.search.length === 0) return;
     // The command is read once here, so the process that starts is the one the check looked at.
-    const command = normaliseCommand(opts.command());
+    const command = readCommand();
+    if (command === undefined) return;
     if (!loginReady(command)) {
       requestLoginCheck(command);
       return;
