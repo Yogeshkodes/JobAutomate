@@ -15,6 +15,30 @@ const [scenario, param] = rawScenario.split(":");
 const delayMs = scenario === "limit-at" || scenario === "retry-hang" ? 0 : Number(param ?? 0);
 
 const argv = process.argv.slice(2);
+
+// `--version` prints <cwd>/version.txt (default a current version); `auth status` plays <cwd>/auth.txt:
+// an authMethod value, "none" (logged out), "unsupported" (an old CLI) or "garbage" (not JSON).
+const readOr = (name, fallback) => (existsSync(join(cwd, name)) ? readFileSync(join(cwd, name), "utf8").trim() : fallback);
+const infoCommand = argv[0] === "--version" || (argv[0] === "auth" && argv[1] === "status");
+if (infoCommand) {
+  appendFileSync(join(cwd, "commands.log"), `${argv.join(" ")}\n`);
+  if (argv[0] === "--version") {
+    process.stdout.write(`${readOr("version.txt", "2.1.300 (Claude Code)")}\n`);
+  } else {
+    const method = readOr("auth.txt", "claude.ai");
+    if (method === "unsupported") {
+      process.stderr.write("error: unknown command 'auth'\n");
+      process.exitCode = 1;
+    } else if (method === "garbage") {
+      process.stdout.write("Logged in somehow\n");
+    } else {
+      const loggedIn = method !== "none";
+      process.stdout.write(`${JSON.stringify({ loggedIn, authMethod: method, configDirectory: "/x/.claude" }, null, 2)}\n`);
+      process.exitCode = loggedIn ? 0 : 1;
+    }
+  }
+}
+
 const flag = (name) => {
   const i = argv.indexOf(name);
   return i === -1 ? undefined : argv[i + 1];
@@ -42,24 +66,26 @@ const apiRetry = (error) =>
   emit({ type: "system", subtype: "api_retry", attempt: 1, max_retries: 10, retry_delay_ms: 1000, error_status: 429, error });
 
 let stdin = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  stdin += chunk;
-});
-process.stdin.on("end", () => {
-  writeFileSync(
-    join(cwd, "last-call.json"),
-    JSON.stringify({
-      argv,
-      envKeys: Object.keys(process.env),
-      stdin,
-      systemPrompt: systemPromptFile && existsSync(systemPromptFile) ? readFileSync(systemPromptFile, "utf8") : null,
-      pid: process.pid,
-    }),
-  );
-  appendFileSync(join(cwd, "calls.log"), `start ${model}\n`);
-  setTimeout(play, delayMs);
-});
+if (!infoCommand) {
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    stdin += chunk;
+  });
+  process.stdin.on("end", () => {
+    writeFileSync(
+      join(cwd, "last-call.json"),
+      JSON.stringify({
+        argv,
+        envKeys: Object.keys(process.env),
+        stdin,
+        systemPrompt: systemPromptFile && existsSync(systemPromptFile) ? readFileSync(systemPromptFile, "utf8") : null,
+        pid: process.pid,
+      }),
+    );
+    appendFileSync(join(cwd, "calls.log"), `start ${model}\n`);
+    setTimeout(play, delayMs);
+  });
+}
 
 function finish(code = 0) {
   appendFileSync(join(cwd, "calls.log"), `end ${model}\n`);
@@ -132,6 +158,10 @@ function play() {
       apiRetry(param);
       setInterval(() => {}, 1000);
       return;
+    case "bad-model":
+      init();
+      errorResult(`There's an issue with the selected model (${model}). It may not exist or you may not have access to it. Run /model to pick a different model.`);
+      return finish(1);
     case "crash":
       process.stderr.write("boom\n");
       return finish(1);

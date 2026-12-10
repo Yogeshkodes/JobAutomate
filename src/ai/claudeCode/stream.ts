@@ -4,6 +4,8 @@ const LIMIT_CATEGORIES = new Set(["rate_limit", "billing_error"]);
 const AUTH_CATEGORIES = new Set(["authentication_failed", "oauth_org_not_allowed"]);
 const LIMIT_TEXT = /usage limit|limit reached|5-hour limit|weekly limit/i;
 const AUTH_TEXT = /not logged in|please run \/login|invalid api key/i;
+// To confirm in the owner's live test: the CLI's text for a model id it does not accept.
+const MODEL_TEXT = /issue with the selected model|model[^\n]{0,80}(?:not found|not_found_error|does not exist|may not exist)|invalid model/i;
 const WEB_TOOLS = new Set(["WebSearch", "WebFetch"]);
 const URL_PATTERN = /https?:\/\/[^\s"'<>()[\]{}\\`|^]+/gi;
 
@@ -80,6 +82,7 @@ export class StreamReader {
     if (LIMIT_TEXT.test(failureText)) return { kind: "limit", resetAt: parseResetAt(failureText, now) };
     if (this.authSignal || AUTH_TEXT.test(failureText)) return { kind: "not-logged-in" };
     if (exit.killedFor === "timeout") return { kind: "error", category: "timeout" };
+    if (MODEL_TEXT.test(failureText)) return { kind: "error", category: "model" };
     if (result && this.refusalSignal) return { kind: "ok", summary: { ...this.summary(result), structuredOutput: undefined } };
     if (result?.subtype.includes("structured_output")) return { kind: "error", category: "bad-output" };
     return { kind: "error", category: "crash" };

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeCodeError,
+  ClaudeCodeLoginTypeError,
   ClaudeCodeNotFoundError,
   ClaudeCodeNotLoggedInError,
   SubscriptionLimitError,
@@ -21,6 +22,8 @@ const IS_WINDOWS = process.platform === "win32";
 const LIMIT_COPY = (hhmm: string) => `Claude subscription limit reached. Retry after about ${hhmm}.`;
 const NOT_LOGGED_IN_COPY = "Claude Code is not logged in on this computer. Run `claude` once and log in.";
 const NOT_FOUND_COPY = "Claude Code was not found. Install it, or set its path on the setup page.";
+const LOGIN_TYPE_COPY =
+  "Claude Code on this computer is logged in with an API key, not a subscription. Log in with your Claude account, or choose API keys on the setup page.";
 const HOOKS_OFF = '{"disableAllHooks":true}';
 
 // Runs the fake through this Node binary, whatever command the runner resolved.
@@ -289,6 +292,38 @@ describe("createClaudeCodeRunner", () => {
     expect(error).toBeInstanceOf(ClaudeCodeError);
     expect((error as ClaudeCodeError).category).toBe("crash");
     expect((error as Error).message).not.toMatch(/boom|SECRET-RULES|hello/);
+  });
+
+  it("maps a rejected model to the model category", async () => {
+    scenario("bad-model");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const error = await runner.run(makeCall({ model: "claude-nope" })).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaudeCodeError);
+    expect((error as ClaudeCodeError).category).toBe("model");
+  });
+
+  it("a login block refuses calls without spawning, queued ones too, until it is cleared", async () => {
+    scenario("ok-text:200");
+    runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode });
+
+    const first = runner.run(makeCall({ model: "first" }));
+    const queued = runner.run(makeCall({ model: "queued" })).catch((e: unknown) => e);
+    runner.setLoginBlock(LOGIN_TYPE_COPY);
+    await first;
+    const queuedError = await queued;
+    const freshError = await runner.run(makeCall({ model: "fresh" })).catch((e: unknown) => e);
+
+    for (const error of [queuedError, freshError]) {
+      expect(error).toBeInstanceOf(ClaudeCodeLoginTypeError);
+      expect((error as Error).message).toBe(LOGIN_TYPE_COPY);
+    }
+    expect(callsLog()).toEqual(["start first", "end first"]);
+
+    runner.setLoginBlock(null);
+    await runner.run(makeCall({ model: "after" }));
+    expect(callsLog()).toEqual(["start first", "end first", "start after", "end after"]);
   });
 
   it("kills a hanging call at its time limit", async () => {

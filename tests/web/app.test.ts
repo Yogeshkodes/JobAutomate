@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { ClaudeCodeCheck, ClaudeCodeChecker } from "../../src/ai/claudeCode/check.js";
 import { SetupRequiredError, type Ai, type EmailDraft, type FormAnswers, type Triage } from "../../src/ai/types.js";
 import { Vault } from "../../src/accounts/vault.js";
 import { EmailSendError, type EmailSender, type OutgoingEmail } from "../../src/apply/emailSender.js";
@@ -97,6 +98,8 @@ type Opts = {
   settings?: Partial<Settings>;
   /** Passes the auto search repo and an idle scheduler to the app. */
   search?: boolean;
+  /** The Claude Code check the setup page runs. */
+  checker?: ClaudeCodeChecker;
 };
 
 function setup(opts: Opts = {}) {
@@ -136,6 +139,7 @@ function setup(opts: Opts = {}) {
     fetchFn,
     onSecretsChanged: (s) => changed.push(s),
     allowedHosts: [HOST, "localhost:4477"],
+    ...(opts.checker ? { claudeCodeCheck: opts.checker } : {}),
   };
   const app = createApp(opts.search ? { ...deps, searchHits: searchRepo, search: { repo: searchRepo, scheduler: idleScheduler } } : deps);
   return { app, deps, paths, repo, searchRepo, ai, sender, fetched, changed };
@@ -293,6 +297,157 @@ describe("several Anthropic API keys", () => {
     expect(extraHtml).toContain(LOGIN_TOKEN);
     expect(extraHtml).not.toContain("EXTRALEAK");
     expect(loadSecrets(paths)).toEqual(SECRETS);
+  });
+});
+
+function fakeChecker(result: ClaudeCodeCheck) {
+  let last: ClaudeCodeCheck | null = null;
+  const run = vi.fn<ClaudeCodeChecker["run"]>(async () => {
+    last = result;
+    return result;
+  });
+  const checker: ClaudeCodeChecker = { run, last: () => last };
+  return { checker, run };
+}
+
+describe("how the app reaches Claude", () => {
+  const SUBSCRIPTION_LABEL = "My Claude subscription (uses the Claude Code installed on this computer)";
+  const API_LABEL = "Anthropic API keys (pay as you go)";
+  const NOTE = "Uses the same limits as your own Claude use. When the limit is reached, jobs fail until it resets and you press Retry.";
+  const BACKUP_LABEL = "When the subscription limit is reached, use the API keys";
+  const NOT_LOGGED_IN = "Claude Code is not logged in on this computer. Run `claude` once and log in.";
+  const WORKS: ClaudeCodeCheck = { ok: true, version: "2.1.300", login: "subscription", message: "Claude Code 2.1.300 works." };
+  const subscriptionSetup = (over: Record<string, string> = {}) => {
+    const { anthropicApiKey: _key, ...rest } = VALID_SETUP;
+    return { ...rest, aiMode: "subscription", claudeCommand: "claude", ...over };
+  };
+
+  test('shows the "How should the app reach Claude?" choice with both options', async () => {
+    const { app } = setup();
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toContain("How should the app reach Claude?");
+    expect(html).toContain(SUBSCRIPTION_LABEL);
+    expect(html).toContain(API_LABEL);
+    expect(html).toContain(NOTE);
+    expect(html).toContain(BACKUP_LABEL);
+    expect(html).toMatch(/<input type="radio" name="aiMode" value="subscription"[^>]*>/);
+    // Old settings load as API mode, so that option is the one selected.
+    expect(html).toMatch(/<input type="radio" name="aiMode" value="api" checked>/);
+    expect(html).toContain('action="/setup/check-claude-code"');
+  });
+
+  test("saves subscription mode without any API key", async () => {
+    const { checker, run } = fakeChecker(WORKS);
+    const { app, paths } = setup({ secrets: false, profile: false, checker });
+    const res = await post(app, "/setup", subscriptionSetup());
+    expect(res.status).toBe(302);
+    expect(loadSettings(paths).ai).toEqual({ mode: "subscription", claudeCommand: "claude", useApiKeysWhenLimited: false });
+    const saved = loadSecrets(paths);
+    expect(saved?.anthropicApiKey).toBeUndefined();
+    expect(saved?.extraAnthropicApiKeys).toBeUndefined();
+    // The save runs the check with the tiny call.
+    expect(run).toHaveBeenCalledWith(true);
+
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toMatch(/<input type="radio" name="aiMode" value="subscription" checked>/);
+    expect(html).toContain("Claude Code 2.1.300 works.");
+  });
+
+  test("API mode still requires a key", async () => {
+    const { checker, run } = fakeChecker(WORKS);
+    const { app, paths } = setup({ secrets: false, profile: false, checker });
+    const res = await post(app, "/setup", subscriptionSetup({ aiMode: "api" }));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("Enter an Anthropic API key, or choose your Claude subscription.");
+    expect(loadSecrets(paths)).toBeNull();
+    expect(run).not.toHaveBeenCalled();
+
+    // An extra key alone is enough.
+    const extraOnly = await post(app, "/setup", subscriptionSetup({ aiMode: "api", extraAnthropicApiKeys: "sk-ant-api03-ONLY" }));
+    expect(extraOnly.status).toBe(302);
+    expect(loadSecrets(paths)?.extraAnthropicApiKeys).toEqual(["sk-ant-api03-ONLY"]);
+    expect(loadSettings(paths).ai.mode).toBe("api");
+  });
+
+  test("saves even when the check fails and shows the check message as a warning", async () => {
+    const { checker } = fakeChecker({ ok: false, version: "2.1.300", message: NOT_LOGGED_IN });
+    const { app, paths } = setup({ checker });
+    const res = await post(app, "/setup", subscriptionSetup());
+    expect(res.status).toBe(302);
+    expect(loadSettings(paths).ai.mode).toBe("subscription");
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toContain(`<p class="warn">${NOT_LOGGED_IN}</p>`);
+  });
+
+  test("the Check Claude Code button runs the check with the tiny call and shows the result", async () => {
+    const { checker, run } = fakeChecker({ ok: false, message: "Claude Code was not found. Install it, or set its path on the setup page." });
+    const { app } = setup({ checker });
+    const res = await post(app, "/setup/check-claude-code", {});
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/setup");
+    expect(run).toHaveBeenCalledWith(true);
+    expect(await (await req(app, "/setup")).text()).toContain("Claude Code was not found. Install it, or set its path on the setup page.");
+
+    const crossSite = await post(app, "/setup/check-claude-code", {}, { origin: "http://evil.example" });
+    expect(crossSite.status).toBe(403);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test("the backup checkbox is disabled when no API keys are saved", async () => {
+    const { checker } = fakeChecker(WORKS);
+    const none = setup({ secrets: false, profile: false, checker });
+    expect(await (await req(none.app, "/setup")).text()).toMatch(/<input type="checkbox" name="useApiKeysWhenLimited" value="on" disabled>/);
+    // A posted tick without any key is not kept.
+    await post(none.app, "/setup", subscriptionSetup({ useApiKeysWhenLimited: "on" }));
+    expect(loadSettings(none.paths).ai.useApiKeysWhenLimited).toBe(false);
+
+    const withKey = setup({ checker });
+    const enabled = await (await req(withKey.app, "/setup")).text();
+    expect(enabled).toMatch(/<input type="checkbox" name="useApiKeysWhenLimited" value="on">/);
+    await post(withKey.app, "/setup", subscriptionSetup({ useApiKeysWhenLimited: "on" }));
+    expect(loadSettings(withKey.paths).ai.useApiKeysWhenLimited).toBe(true);
+    expect(await (await req(withKey.app, "/setup")).text()).toMatch(/name="useApiKeysWhenLimited" value="on" checked>/);
+  });
+
+  test("the command path field defaults to claude and rejects an empty value", async () => {
+    const { checker, run } = fakeChecker(WORKS);
+    const { app, paths } = setup({ checker });
+    expect(await (await req(app, "/setup")).text()).toMatch(/<input type="text" id="claudeCommand" name="claudeCommand" value="claude">/);
+
+    const res = await post(app, "/setup", subscriptionSetup({ claudeCommand: "   " }));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("Enter the command that starts Claude Code");
+    expect(loadSettings(paths).ai.mode).toBe("api");
+    expect(run).not.toHaveBeenCalled();
+
+    await post(app, "/setup", subscriptionSetup({ claudeCommand: "  C:\\Tools\\claude.cmd " }));
+    expect(loadSettings(paths).ai.claudeCommand).toBe("C:\\Tools\\claude.cmd");
+  });
+
+  test("a page without the choice (opened before it existed) keeps the stored mode", async () => {
+    const { checker, run } = fakeChecker(WORKS);
+    const { app, paths } = setup({ settings: { ai: { mode: "subscription", claudeCommand: "my-claude", useApiKeysWhenLimited: true } }, checker });
+    expect((await post(app, "/setup", VALID_SETUP)).status).toBe(302);
+    expect(loadSettings(paths).ai).toEqual({ mode: "subscription", claudeCommand: "my-claude", useApiKeysWhenLimited: true });
+    expect(run).toHaveBeenCalledWith(true);
+  });
+
+  test("API mode saves without running the check", async () => {
+    const { checker, run } = fakeChecker(WORKS);
+    const { app } = setup({ checker });
+    expect((await post(app, "/setup", { ...VALID_SETUP, aiMode: "api", claudeCommand: "claude" })).status).toBe(302);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  test("no secret value ever appears in the HTML, with the check line shown", async () => {
+    const { checker } = fakeChecker({ ok: false, message: NOT_LOGGED_IN });
+    const { app, paths } = setup({ checker });
+    saveSecrets(paths, { ...SECRETS, extraAnthropicApiKeys: ["sk-ant-api03-EXTRA_SECRET"], telegramBotToken: BOT_TOKEN });
+    await post(app, "/setup", subscriptionSetup({ anthropicApiKey: "", gmailAppPassword: "", useApiKeysWhenLimited: "on" }));
+    await post(app, "/setup/check-claude-code", {});
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toContain(NOT_LOGGED_IN);
+    for (const secret of [API_KEY, APP_PASSWORD, BOT_TOKEN, "EXTRA_SECRET"]) expect(html).not.toContain(secret);
   });
 });
 

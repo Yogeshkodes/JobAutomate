@@ -29,7 +29,7 @@ Phase 2 adds career-page forms (see [Career page forms](#career-page-forms)). Ph
 
 - Node.js 24 or newer
 - [pnpm](https://pnpm.io/installation)
-- A Claude API key (paid, pay as you go)
+- Either a Claude subscription with [Claude Code](https://code.claude.com/docs/en/setup) installed on the same computer, or a Claude API key (paid, pay as you go)
 - A Gmail account with 2-Step Verification turned on
 
 ## Install and run
@@ -53,7 +53,8 @@ Then open <http://127.0.0.1:4477>. The server only listens on your own computer 
 
 The first visit opens the setup page. Fill in:
 
-- your Claude API key and your Gmail address and app password (see below),
+- how the app reaches Claude: your Claude subscription or your API keys (see below),
+- your Gmail address and app password (see below),
 - your profile (name, phone, location, summary, education, experience, skills),
 - one or more resumes (PDF or DOCX, up to 5 MB each), each with a label such as "Backend" or "Data".
 
@@ -77,6 +78,25 @@ One API key is enough, and it works on its own. If you have more keys, paste the
 - The saved keys are never shown again. The page only says how many extra keys are saved. Leave the box blank to keep them, type new ones to replace them, or tick **Remove the saved extra keys**.
 - Keys from the same Anthropic organization share that organization's rate and spend limits, so a second key from the same organization does not raise them. Only keys from different organizations add capacity.
 - Paste API keys only (they start with `sk-ant-api`). A Claude Code login token (starts with `sk-ant-oat`) is refused: those tokens are for Claude Code itself, not for other apps.
+
+### Use your Claude subscription
+
+Instead of API keys, the app can use your own Claude subscription (Pro or Max) through Claude Code, Anthropic's command-line tool, installed on the same computer.
+
+1. Install Claude Code: follow [Set up Claude Code](https://code.claude.com/docs/en/setup).
+2. In a terminal, run `claude` once and log in with your Claude account (not with an API key).
+3. On the setup page, under **How should the app reach Claude?**, choose **My Claude subscription (uses the Claude Code installed on this computer)**. No API key is needed for this.
+4. If the app cannot find Claude Code, enter its full path in **Claude Code command** (the default is `claude`).
+5. Save, or press **Check Claude Code**. The check finds Claude Code, reads its version, and makes one tiny call to prove the login works. The result shows on the setup page. The setup saves even when the check fails; fix what it says and press **Check Claude Code** again. When the app starts, it runs the same check without the tiny call and writes the result to the log.
+
+Good to know:
+
+- It uses the same limits as your own Claude use (the app counts against your 5-hour and weekly limits). When the limit is reached, jobs fail until it resets and you press **Retry**; Telegram tells you once when that happens. Auto search skips its Claude calls until then.
+- If you also saved API keys, you can tick **When the subscription limit is reached, use the API keys**. It is off by default. When ticked, a call the subscription limit refused is sent with your API keys, which spends API credit. With it off, the app never spends API money in subscription mode.
+- If Claude Code on this computer is logged in with an API key instead of your Claude account, the app refuses to use it in subscription mode, because that would spend API money. Log in with your Claude account (`claude auth login`) and press **Check Claude Code** again, or choose API keys.
+- If your Claude Code is too old to say how it is logged in, the check says the app could not tell.
+- Claude Code runs in an empty folder of the app's own, with no tools for writing emails and answering forms, and only web search and web fetch for auto search. Your own hooks and MCP servers are switched off for these calls.
+- Anthropic's terms say third-party products may not offer claude.ai login or subscription limits without approval ([Agent SDK overview](https://code.claude.com/docs/en/agent-sdk/overview)). This app does not: it never logs you in and never reads or stores your Claude login. It runs your own installed `claude`, which you logged into yourself, on your own computer.
 
 ### Create a Gmail app password
 

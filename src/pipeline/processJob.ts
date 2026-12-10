@@ -12,6 +12,7 @@ import type { Vault } from "../accounts/vault.js";
 import type { MailSource, WaitOptions } from "../accounts/verification.js";
 import {
   ClaudeCodeError,
+  ClaudeCodeLoginTypeError,
   ClaudeCodeNotFoundError,
   ClaudeCodeNotLoggedInError,
   SubscriptionLimitError,
@@ -299,9 +300,13 @@ export function failureReason(err: unknown): string {
   if (
     err instanceof SubscriptionLimitError ||
     err instanceof ClaudeCodeNotLoggedInError ||
-    err instanceof ClaudeCodeNotFoundError
+    err instanceof ClaudeCodeNotFoundError ||
+    err instanceof ClaudeCodeLoginTypeError
   ) {
     return err.message;
+  }
+  if (err instanceof ClaudeCodeError && err.category === "model") {
+    return "Claude Code did not accept the model. Check the model names in the settings.";
   }
   if (err instanceof ClaudeCodeError) return `Claude Code failed (${err.category}). Retry, or check the server log.`;
   // Anthropic SDK errors carry the server's message text, so only the kind (class or status) is used.

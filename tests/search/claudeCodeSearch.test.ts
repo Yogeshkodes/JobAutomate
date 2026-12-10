@@ -33,7 +33,7 @@ type Setup = {
 
 function setup(): Setup {
   const run = vi.fn<(call: ClaudeCodeCall) => Promise<ClaudeCodeResult>>();
-  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null };
+  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {} };
   const log = vi.fn<(line: string) => void>();
   const settings: Settings = DEFAULT_SETTINGS;
   return {

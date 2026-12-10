@@ -6,6 +6,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import {
   ClaudeCodeError,
+  ClaudeCodeLoginTypeError,
   ClaudeCodeNotFoundError,
   ClaudeCodeNotLoggedInError,
   SubscriptionLimitError,
@@ -36,6 +37,11 @@ export type ClaudeCodeRunner = {
   close(): Promise<void>;
   /** End of the current subscription-limit rest, or null when calls may run. */
   limitedUntil(): Date | null;
+  /**
+   * Set by the Claude Code check when the CLI is logged in with an API key: while set, every call (queued
+   * ones too) fails with ClaudeCodeLoginTypeError carrying this message, without starting `claude`.
+   */
+  setLoginBlock(message: string | null): void;
 };
 
 type SpawnImpl = typeof import("node:child_process").spawn;
@@ -70,6 +76,7 @@ export function createClaudeCodeRunner(opts: {
   let running: Running | undefined;
   let closed = false;
   let limitedUntilMs: number | null = null;
+  let loginBlock: string | null = null;
 
   function activeLimit(): Date | null {
     return limitedUntilMs !== null && now() < limitedUntilMs ? new Date(limitedUntilMs) : null;
@@ -88,6 +95,7 @@ export function createClaudeCodeRunner(opts: {
   }
 
   async function execute(call: ClaudeCodeCall): Promise<ClaudeCodeResult> {
+    if (loginBlock !== null) throw new ClaudeCodeLoginTypeError(loginBlock);
     const limit = activeLimit();
     if (limit) throw new SubscriptionLimitError(limit);
     const outcome = await runOnce(call);
@@ -220,6 +228,7 @@ export function createClaudeCodeRunner(opts: {
   return {
     run(call) {
       if (closed) return Promise.reject(new ClaudeCodeError("closed"));
+      if (loginBlock !== null) return Promise.reject(new ClaudeCodeLoginTypeError(loginBlock));
       const limit = activeLimit();
       if (limit) return Promise.reject(new SubscriptionLimitError(limit));
       return new Promise<ClaudeCodeResult>((resolve, reject) => {
@@ -236,7 +245,82 @@ export function createClaudeCodeRunner(opts: {
       }
     },
     limitedUntil: activeLimit,
+    setLoginBlock(message) {
+      loginBlock = message;
+    },
   };
+}
+
+export type CommandOutcome =
+  | { kind: "not-found" }
+  | { kind: "exit"; code: number | null; stdout: string; timedOut: boolean };
+
+const COMMAND_STDOUT_CAP = 64 * 1024;
+
+/**
+ * Runs `<command> <args>` once outside the queue (for `--version` and `auth status`), with the same
+ * command lookup, stripped environment and working folder as the calls. Nothing goes on stdin.
+ */
+export async function runClaudeCommandOnce(opts: {
+  command: string;
+  args: string[];
+  workDir: string;
+  timeoutMs: number;
+  spawnImpl?: SpawnImpl;
+}): Promise<CommandOutcome> {
+  const command = normaliseCommand(opts.command);
+  if (!command) return { kind: "not-found" };
+  const env = childEnv();
+  await mkdir(opts.workDir, { recursive: true });
+  const target = spawnTarget(command, opts.args, env);
+  if (!target) return { kind: "not-found" };
+  const spawnImpl = opts.spawnImpl ?? spawn;
+
+  return new Promise<CommandOutcome>((resolve) => {
+    let stdout = "";
+    let timedOut = false;
+    let settled = false;
+    let child: ChildProcess;
+    const killTimers: NodeJS.Timeout[] = [];
+    const settle = (outcome: CommandOutcome): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const t of killTimers) clearTimeout(t);
+      resolve(outcome);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminate(child, killTimers, () => {
+        child.stdout?.destroy();
+        settle({ kind: "exit", code: null, stdout, timedOut });
+      });
+    }, opts.timeoutMs);
+
+    try {
+      child = spawnImpl(target.file, target.args, {
+        cwd: opts.workDir,
+        env,
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: target.viaCmd,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch (error) {
+      settle(isNotFound(error) ? { kind: "not-found" } : { kind: "exit", code: null, stdout: "", timedOut: false });
+      return;
+    }
+    child.on("error", (error) => {
+      if (child.pid === undefined) {
+        settle(isNotFound(error) ? { kind: "not-found" } : { kind: "exit", code: null, stdout: "", timedOut: false });
+      }
+    });
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (stdout.length < COMMAND_STDOUT_CAP) stdout += chunk;
+    });
+    child.on("close", (code) => settle({ kind: "exit", code, stdout, timedOut }));
+  });
 }
 
 function buildArgs(call: ClaudeCodeCall, promptFile: string): string[] {

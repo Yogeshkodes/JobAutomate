@@ -76,6 +76,10 @@ export type SetupView = {
   hasApiKey: boolean;
   /** How many extra Anthropic API keys are stored. The keys themselves are never rendered. */
   extraKeyCount: number;
+  /** True when a main or extra API key is saved; the subscription backup needs one. */
+  hasAnyApiKey: boolean;
+  /** The latest Claude Code check, or null before the first one. Its message never holds a secret. */
+  claudeCheck: { ok: boolean; message: string } | null;
   hasAppPassword: boolean;
   hasBotToken: boolean;
   /** Shown so the user can send `/start <code>` to the bot. */
@@ -89,8 +93,15 @@ export type SetupView = {
   resumeError?: string;
 };
 
-function secretInput(name: string, label: string, stored: boolean, errors: FieldErrors, required = true): string {
-  const hint = stored ? "A value is stored. Leave blank to keep it." : required ? "Required." : "Optional.";
+function secretInput(
+  name: string,
+  label: string,
+  stored: boolean,
+  errors: FieldErrors,
+  required = true,
+  emptyHint?: string,
+): string {
+  const hint = stored ? "A value is stored. Leave blank to keep it." : (emptyHint ?? (required ? "Required." : "Optional."));
   // No value attribute, ever: stored secrets are never sent back to the browser.
   return `<label for="${name}">${e(label)}</label>
 <input type="password" id="${name}" name="${name}" value="" autocomplete="off">
@@ -111,6 +122,40 @@ function extraKeysInput(count: number, errors: FieldErrors): string {
 <textarea id="extraAnthropicApiKeys" name="extraAnthropicApiKeys" autocomplete="off" spellcheck="false"></textarea>
 <div class="hint">${e(stored)} Claude calls use the main key first and move to the next key when a key is rejected, rate limited or out of credit. Keys from one Anthropic organization share the same limits.</div>
 ${remove}${fieldError(errors, "extraAnthropicApiKeys")}`;
+}
+
+/** Plain text; escaped when rendered. */
+export const AI_CHOICE_TEXT = {
+  legend: "How should the app reach Claude?",
+  subscription: "My Claude subscription (uses the Claude Code installed on this computer)",
+  api: "Anthropic API keys (pay as you go)",
+  note: "Uses the same limits as your own Claude use. When the limit is reached, jobs fail until it resets and you press Retry.",
+  backup: "When the subscription limit is reached, use the API keys",
+};
+
+// The Check button submits a separate form (see the empty forms after the main one), like Unpair.
+function claudeSection(view: SetupView): string {
+  const { form, errors } = view;
+  const radio = (value: string, label: string): string =>
+    `<label><input type="radio" name="aiMode" value="${e(value)}"${form.aiMode === value ? " checked" : ""}> ${e(label)}</label>`;
+  const check = view.claudeCheck;
+  const checkLine = check
+    ? `<p class="${check.ok ? "hint" : "warn"}">${e(check.message)}</p>`
+    : `<p class="hint">Claude Code has not been checked yet.</p>`;
+  const backupHint = view.hasAnyApiKey
+    ? "Off by default. When ticked, a call the subscription limit refused is sent with your API keys, which spends API credit."
+    : "Save at least one API key below to use this.";
+  return `<fieldset><legend>${e(AI_CHOICE_TEXT.legend)}</legend>
+${radio("subscription", AI_CHOICE_TEXT.subscription)}
+${radio("api", AI_CHOICE_TEXT.api)}${fieldError(errors, "aiMode")}
+<div class="hint">${e(AI_CHOICE_TEXT.note)}</div>
+${textInput("claudeCommand", "Claude Code command (subscription only)", form.claudeCommand, errors)}
+<div class="hint">Usually just claude. Enter the full path if the app cannot find it.</div>
+${checkLine}
+<button type="submit" form="claude-check-form">Check Claude Code</button>
+<label><input type="checkbox" name="useApiKeysWhenLimited" value="on"${form.useApiKeysWhenLimited && view.hasAnyApiKey ? " checked" : ""}${view.hasAnyApiKey ? "" : " disabled"}> ${e(AI_CHOICE_TEXT.backup)}</label>
+<div class="hint">${e(backupHint)}</div>
+</fieldset>`;
 }
 
 // The Unpair and Regenerate buttons sit inside their fieldsets but submit separate forms (see the
@@ -206,8 +251,9 @@ ${cell("expStart", "Start (e.g. 2020-07)", r.start)}${cell("expEnd", "End (blank
     "Setup",
     `<h1>Setup</h1>${notice}${summary}
 <form method="post" action="/setup">
+${claudeSection(view)}
 <fieldset><legend>Accounts</legend>
-${secretInput("anthropicApiKey", "Anthropic API key", view.hasApiKey, errors)}
+${secretInput("anthropicApiKey", "Anthropic API key", view.hasApiKey, errors, true, "Needed when the app uses API keys.")}
 ${extraKeysInput(view.extraKeyCount, errors)}
 ${textInput("gmailAddress", "Gmail address", form.gmailAddress, errors, "email")}
 ${secretInput("gmailAppPassword", "Gmail app password", view.hasAppPassword, errors)}
@@ -245,6 +291,7 @@ ${portalSection(form, errors)}
 <button type="submit">Save</button>
 </form>
 <form id="unpair-form" method="post" action="/telegram/unpair"></form>
+<form id="claude-check-form" method="post" action="/setup/check-claude-code"></form>
 <form id="extension-form" method="post" action="/extension/regenerate"></form>
 <h2>Resumes</h2>${resumeError}${resumes}
 <form method="post" action="/resumes" enctype="multipart/form-data">

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { serve } from "@hono/node-server";
+import { createClaudeCodeChecker } from "./ai/claudeCode/check.js";
 import { createClaudeCodeRunner } from "./ai/claudeCode/run.js";
 import { resolvePaths } from "./config/paths.js";
 import { loadSecrets, saveSecrets, type Secrets } from "./config/secrets.js";
@@ -48,12 +49,15 @@ const getSettings = () => loadSettings(paths);
 // Subscription mode runs the local `claude` command here, one call at a time, in an empty folder of its own.
 // The limit notice is sent through Telegram, which is created further down.
 const limitNotice = createLimitNotice();
+const claudeCodeWorkDir = path.join(paths.dataDir, "claude-code-workdir");
 const claudeCode = createClaudeCodeRunner({
   command: () => getSettings().ai.claudeCommand,
-  workDir: path.join(paths.dataDir, "claude-code-workdir"),
+  workDir: claudeCodeWorkDir,
   log: (line) => console.error(line),
   onLimit: (resetAt) => limitNotice.onLimit(resetAt),
 });
+// Also tells the runner to refuse calls while Claude Code is logged in with an API key.
+const claudeCodeCheck = createClaudeCodeChecker({ runner: claudeCode, getSettings, workDir: claudeCodeWorkDir });
 
 const services = createServices(
   loadSecrets(paths),
@@ -138,6 +142,7 @@ const app = createApp({
   allowedHosts: [`${HOST}:${port}`, `localhost:${port}`],
   portal: createPortalApiDeps(pipelineDeps),
   search: { repo: searchRuntime.repo, scheduler: searchRuntime.scheduler },
+  claudeCodeCheck,
 });
 
 let sweeping = false;
@@ -159,6 +164,14 @@ async function sweep(): Promise<void> {
 const server = serve({ fetch: app.fetch, hostname: HOST, port }, () => {
   console.log(`JobAutomate is running at http://${HOST}:${port}`);
   console.log(`Data folder: ${paths.dataDir}`);
+  // Without the tiny call, to save the subscription limit; the setup page's Check button makes it.
+  if (getSettings().ai.mode === "subscription") {
+    void claudeCodeCheck.run(false).then((result) => {
+      const line = `Claude Code check: ${result.message}`;
+      if (result.ok) console.log(line);
+      else console.error(line);
+    });
+  }
   void sweep();
   // Started only once the port is ours: two copies polling one bot token would fight over its updates.
   telegram.start();

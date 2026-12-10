@@ -45,6 +45,10 @@ export type SetupForm = {
   portalPacingSeconds: string;
   allowAccountCreation: boolean;
   browserHeadless: boolean;
+  /** "api" | "subscription" as submitted; "" when the page had no such choice (opened before it existed). */
+  aiMode: string;
+  claudeCommand: string;
+  useApiKeysWhenLimited: boolean;
 };
 
 export type FieldErrors = Record<string, string>;
@@ -104,6 +108,9 @@ export function formFromStored(secrets: Secrets | null, profile: Profile | null,
     portalPacingSeconds: String(settings.portalPacingSeconds),
     allowAccountCreation: settings.allowAccountCreation,
     browserHeadless: settings.browserHeadless,
+    aiMode: settings.ai.mode,
+    claudeCommand: settings.ai.claudeCommand,
+    useApiKeysWhenLimited: settings.ai.useApiKeysWhenLimited,
   };
 }
 
@@ -184,6 +191,9 @@ export function readSetupBody(body: RawBody): SubmittedSetup {
       portalPacingSeconds: str(body, "portalPacingSeconds").trim(),
       allowAccountCreation: str(body, "allowAccountCreation") !== "",
       browserHeadless: str(body, "browserHeadless") !== "",
+      aiMode: str(body, "aiMode").trim(),
+      claudeCommand: str(body, "claudeCommand").trim(),
+      useApiKeysWhenLimited: str(body, "useApiKeysWhenLimited") !== "",
     },
   };
 }
@@ -196,7 +206,12 @@ const FIELD_KEYS: Record<string, string> = {
   "dailyCaps.email": "dailyEmailCap",
   "dailyCaps.form": "dailyFormCap",
   "dailyCaps.portal": "dailyPortalCap",
+  "ai.mode": "aiMode",
+  "ai.claudeCommand": "claudeCommand",
 };
+
+export const API_KEY_REQUIRED_MESSAGE = "Enter an Anthropic API key, or choose your Claude subscription.";
+export const CLAUDE_COMMAND_REQUIRED_MESSAGE = "Enter the command that starts Claude Code (usually claude).";
 
 function addIssues(errors: FieldErrors, issues: readonly { path: PropertyKey[]; message: string }[], prefix = ""): void {
   for (const issue of issues) {
@@ -244,18 +259,25 @@ export function parseSetup(
   const { form } = submitted;
   const errors: FieldErrors = {};
 
-  const anthropicApiKey = submitted.apiKey || existing.secrets?.anthropicApiKey || "";
+  const anthropicApiKey = submitted.apiKey || existing.secrets?.anthropicApiKey || undefined;
   // Typed keys replace the stored ones; a blank box keeps them unless the remove box is ticked.
   let extraKeys = submitted.removeExtraApiKeys ? [] : (existing.secrets?.extraAnthropicApiKeys ?? []);
   if (submitted.extraApiKeys.trim() !== "") {
-    const extra = parseExtraKeys(submitted.extraApiKeys, anthropicApiKey);
+    const extra = parseExtraKeys(submitted.extraApiKeys, anthropicApiKey ?? "");
     if ("error" in extra) errors[EXTRA_KEYS_FIELD] = extra.error;
     else extraKeys = extra.keys;
   }
   extraKeys = extraKeys.filter((key) => key !== anthropicApiKey);
 
+  // A page without the choice (opened before it existed) keeps the stored ai settings.
+  const aiPosted = form.aiMode !== "";
+  const mode = aiPosted ? form.aiMode : existing.settings.ai.mode;
+  const hasApiKeys = anthropicApiKey !== undefined || extraKeys.length > 0;
+  if (mode === "api" && !hasApiKeys) errors["anthropicApiKey"] = API_KEY_REQUIRED_MESSAGE;
+  if (aiPosted && form.claudeCommand === "") errors["claudeCommand"] = CLAUDE_COMMAND_REQUIRED_MESSAGE;
+
   const secrets = SaveSecretsSchema.safeParse({
-    anthropicApiKey,
+    ...(anthropicApiKey !== undefined ? { anthropicApiKey } : {}),
     ...(extraKeys.length > 0 ? { extraAnthropicApiKeys: extraKeys } : {}),
     gmailAddress: form.gmailAddress || existing.secrets?.gmailAddress || "",
     gmailAppPassword: submitted.appPassword || existing.secrets?.gmailAppPassword || "",
@@ -351,12 +373,20 @@ export function parseSetup(
       form.portalPacingSeconds === "" ? existing.settings.portalPacingSeconds : num(form.portalPacingSeconds),
     allowAccountCreation: form.allowAccountCreation,
     browserHeadless: form.browserHeadless,
+    ai: aiPosted
+      ? {
+          mode: form.aiMode,
+          claudeCommand: form.claudeCommand,
+          // The backup needs a key to fall back to; the checkbox is disabled on the page without one.
+          useApiKeysWhenLimited: hasApiKeys && form.useApiKeysWhenLimited,
+        }
+      : existing.settings.ai,
   });
   if (!settings.success) {
     addIssues(errors, settings.error.issues.map((i) => ({ path: i.path, message: i.message })));
   }
 
-  if (!secrets.success || !profile.success || !settings.success || errors[EXTRA_KEYS_FIELD] !== undefined) {
+  if (!secrets.success || !profile.success || !settings.success || Object.keys(errors).length > 0) {
     return { ok: false, errors };
   }
   return { ok: true, secrets: secrets.data, profile: profile.data, settings: settings.data };

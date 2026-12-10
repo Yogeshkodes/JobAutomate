@@ -14,6 +14,7 @@ import {
 import { Vault } from "../../src/accounts/vault.js";
 import {
   ClaudeCodeError,
+  ClaudeCodeLoginTypeError,
   ClaudeCodeNotFoundError,
   ClaudeCodeNotLoggedInError,
   SubscriptionLimitError,
@@ -1131,6 +1132,15 @@ describe("failureReason for Claude Code errors", () => {
     expect(failureReason(new ClaudeCodeError("timeout"))).toBe("Claude Code failed (timeout). Retry, or check the server log.");
     expect(failureReason(new ClaudeCodeError("bad-output"))).toBe(
       "Claude Code failed (bad-output). Retry, or check the server log.",
+    );
+  });
+
+  test("failureReason shows the api-key login refusal and the rejected model plainly", () => {
+    expect(failureReason(new ClaudeCodeLoginTypeError())).toBe(
+      "Claude Code on this computer is logged in with an API key, not a subscription. Log in with your Claude account, or choose API keys on the setup page.",
+    );
+    expect(failureReason(new ClaudeCodeError("model"))).toBe(
+      "Claude Code did not accept the model. Check the model names in the settings.",
     );
   });
 });

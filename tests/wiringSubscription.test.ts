@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { ClaudeCodeError, SubscriptionLimitError } from "../src/ai/claudeCode/errors.js";
+import { ClaudeCodeError, ClaudeCodeLoginTypeError, SubscriptionLimitError } from "../src/ai/claudeCode/errors.js";
 import { createClaudeCodeRunner, type ClaudeCodeResult, type ClaudeCodeRunner } from "../src/ai/claudeCode/run.js";
 import type { ClaudeClient } from "../src/ai/keyPool.js";
 import { SetupRequiredError, type Triage } from "../src/ai/types.js";
@@ -90,13 +90,30 @@ function fakeRunner(...answers: (ClaudeCodeResult | Error)[]) {
     if (next instanceof Error) throw next;
     return next;
   });
-  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => limited };
+  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => limited, setLoginBlock: () => {} };
   return { runner, run, endLimit: () => (limited = null) };
 }
 
 const limitError = () => new SubscriptionLimitError(new Date(Date.now() + 3_600_000));
 
 describe("subscription mode routing", () => {
+  test("backup on: an api-key login refusal is never moved to the pool and never counts as a limit", async () => {
+    const pool = fakePool();
+    const { runner, run } = fakeRunner(new ClaudeCodeLoginTypeError(), new ClaudeCodeLoginTypeError());
+    const settings = settingsWith({ mode: "subscription", useApiKeysWhenLimited: true });
+    const services = createServices(secrets, emptyProfile, () => settings, createLiveFactories(pool.makePool, { runner }));
+
+    await expect(services.ai.triage(input, emptyProfile())).rejects.toBeInstanceOf(ClaudeCodeLoginTypeError);
+    const searchErr = await services.searchAi.findJobs(plan, terms).catch((err: unknown) => err);
+    expect(searchErr).not.toBeInstanceOf(SubscriptionLimitError);
+    expect((searchErr as Error).cause).not.toBeInstanceOf(SubscriptionLimitError);
+
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(runner.limitedUntil()).toBeNull();
+    expect(pool.parse).not.toHaveBeenCalled();
+    expect(pool.create).not.toHaveBeenCalled();
+  });
+
   test("subscription mode never calls the pool when backup is off", async () => {
     const pool = fakePool();
     const { runner, run } = fakeRunner(limitError());

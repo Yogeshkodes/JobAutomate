@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import type { ClaudeCodeChecker } from "../ai/claudeCode/check.js";
 import { TriageSchema, type Triage } from "../ai/types.js";
 import { generateExtensionToken, loadSecrets, saveSecrets, type Secrets } from "../config/secrets.js";
 import { saveSettings } from "../config/settings.js";
@@ -63,6 +64,8 @@ export type AppDeps = PipelineDeps & {
   portal?: PortalApiDeps;
   /** Auto search storage and timer. Without it the Search page still saves settings, but "Search now" is refused. */
   search?: { repo: SearchRepo; scheduler: SearchScheduler };
+  /** Checks the local Claude Code for subscription mode. Without it the setup page cannot run the check. */
+  claudeCodeCheck?: ClaudeCodeChecker;
 };
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -84,6 +87,11 @@ const SECURITY_HEADERS: Record<string, string> = {
 
 const LINKEDIN_MESSAGE =
   "LinkedIn links can't be opened by the tool. Paste the post text or upload a screenshot.";
+
+// The tiny check call waits its turn behind a running Claude Code call, which can take minutes; the
+// page does not wait that long. The result shows on the setup page once it is in.
+const SETUP_CHECK_WAIT_MS = 15_000;
+const CHECK_RUNNING_NOTICE = "The Claude Code check is still running. Reload this page in a minute to see its result.";
 
 const STALE_ANSWER_MESSAGE = "That question changed — please answer the new one.";
 const EXPIRED_MESSAGE = "This job expired. It can't be answered any more.";
@@ -241,8 +249,10 @@ export function createApp(deps: AppDeps): Hono {
         errors: opts.errors ?? {},
         ...(opts.notice !== undefined ? { notice: opts.notice } : {}),
         ...(opts.resumeError !== undefined ? { resumeError: opts.resumeError } : {}),
-        hasApiKey: secrets !== null,
+        hasApiKey: secrets?.anthropicApiKey !== undefined,
         extraKeyCount: secrets?.extraAnthropicApiKeys?.length ?? 0,
+        hasAnyApiKey: secrets?.anthropicApiKey !== undefined || (secrets?.extraAnthropicApiKeys?.length ?? 0) > 0,
+        claudeCheck: deps.claudeCodeCheck?.last() ?? null,
         hasAppPassword: secrets !== null,
         hasBotToken: secrets?.telegramBotToken !== undefined,
         pairingCode: getPairingCode(deps.paths),
@@ -406,11 +416,27 @@ export function createApp(deps: AppDeps): Hono {
     return c.redirect(ready ? "/jobs" : "/setup");
   });
 
+  /** Runs the check with the tiny call; true when it finished within the time the page waits. */
+  async function checkClaudeCodeBriefly(checker: ClaudeCodeChecker): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const waited = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), SETUP_CHECK_WAIT_MS);
+    });
+    try {
+      return await Promise.race([checker.run(true).then(() => true), waited]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   app.get("/setup", (c) => {
     const newExtensionToken = freshExtensionToken ?? undefined;
     freshExtensionToken = null;
+    const saved = c.req.query("saved") === "1";
+    const checking = c.req.query("checking") === "1";
+    const notice = [saved ? "Saved." : "", checking ? CHECK_RUNNING_NOTICE : ""].filter((n) => n !== "").join(" ");
     return setupPage(c, {
-      ...(c.req.query("saved") === "1" ? { notice: "Saved." } : {}),
+      ...(notice !== "" ? { notice } : {}),
       ...(newExtensionToken !== undefined ? { newExtensionToken } : {}),
     });
   });
@@ -431,7 +457,16 @@ export function createApp(deps: AppDeps): Hono {
     saveProfile(deps.paths, parsed.profile);
     saveSettings(deps.paths, parsed.settings);
     deps.onSecretsChanged(parsed.secrets);
+    // Saving never waits on the check's outcome: a failed check shows as a warning on the page.
+    if (parsed.settings.ai.mode === "subscription" && deps.claudeCodeCheck) {
+      if (!(await checkClaudeCodeBriefly(deps.claudeCodeCheck))) return c.redirect("/setup?saved=1&checking=1");
+    }
     return c.redirect("/setup?saved=1");
+  });
+
+  app.post("/setup/check-claude-code", async (c) => {
+    if (!deps.claudeCodeCheck) return c.text("This app was started without the Claude Code check.", 404);
+    return c.redirect((await checkClaudeCodeBriefly(deps.claudeCodeCheck)) ? "/setup" : "/setup?checking=1");
   });
 
   app.post("/telegram/unpair", (c) => {

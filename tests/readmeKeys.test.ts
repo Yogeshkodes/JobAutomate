@@ -22,3 +22,25 @@ describe("several API keys documentation", () => {
     expect(readme).toContain("Open the [API keys page]");
   });
 });
+
+describe("subscription mode documentation", () => {
+  test("the README explains how to use a Claude subscription", () => {
+    const start = readme.indexOf("\n### Use your Claude subscription\n");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const next = readme.indexOf("\n### ", start + 5);
+    const body = readme.slice(start, next === -1 ? undefined : next);
+    for (const needle of [
+      "Install Claude Code",
+      "run `claude` once and log in",
+      "same limits as your own Claude use",
+      "When the subscription limit is reached, use the API keys",
+      "spends API credit",
+      "third-party products may not offer claude.ai login",
+      "runs your own installed `claude`",
+      "Check Claude Code",
+      "logged in with an API key",
+    ]) {
+      expect(body, needle).toContain(needle);
+    }
+  });
+});

@@ -26,7 +26,19 @@ export class ClaudeCodeNotFoundError extends Error {
   }
 }
 
-export type ClaudeCodeErrorCategory = "timeout" | "crash" | "bad-output" | "closed";
+export const LOGIN_TYPE_MESSAGE =
+  "Claude Code on this computer is logged in with an API key, not a subscription. Log in with your Claude account, or choose API keys on the setup page.";
+
+/** Subscription calls are refused because the last check found an API-key login (it would spend API money). */
+export class ClaudeCodeLoginTypeError extends Error {
+  constructor(message: string = LOGIN_TYPE_MESSAGE) {
+    super(message);
+    this.name = "ClaudeCodeLoginTypeError";
+  }
+}
+
+/** "model": the CLI did not accept the model id. */
+export type ClaudeCodeErrorCategory = "timeout" | "crash" | "bad-output" | "closed" | "model";
 
 /** Timeout, crash or unusable output. The message names the category only, never prompt or output text. */
 export class ClaudeCodeError extends Error {

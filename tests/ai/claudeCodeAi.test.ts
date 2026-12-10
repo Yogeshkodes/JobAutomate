@@ -42,7 +42,7 @@ function result(over: Partial<ClaudeCodeResult>): ClaudeCodeResult {
 
 function makeRunner(res: ClaudeCodeResult) {
   const run = vi.fn<(call: ClaudeCodeCall) => Promise<ClaudeCodeResult>>().mockResolvedValue(res);
-  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null };
+  const runner: ClaudeCodeRunner = { run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {} };
   return { runner, run };
 }
 
@@ -153,7 +153,7 @@ describe("createClaudeCodeAi", () => {
   test("a runner error passes through unchanged", async () => {
     const boom = new Error("limit");
     const run = vi.fn().mockRejectedValue(boom);
-    const ai = createClaudeCodeAi({ run, close: async () => {}, limitedUntil: () => null }, () => DEFAULT_SETTINGS);
+    const ai = createClaudeCodeAi({ run, close: async () => {}, limitedUntil: () => null, setLoginBlock: () => {} }, () => DEFAULT_SETTINGS);
     await expect(ai.triage(textInput, profile)).rejects.toBe(boom);
   });
 });
