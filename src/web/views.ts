@@ -78,6 +78,8 @@ export type SetupView = {
   extraKeyCount: number;
   /** True when a main or extra API key is saved; the subscription backup needs one. */
   hasAnyApiKey: boolean;
+  /** How many Claude subscription tokens are stored. The tokens themselves are never rendered. */
+  subscriptionTokenCount: number;
   /** The latest Claude Code check, or null before the first one. Its message never holds a secret. */
   claudeCheck: { ok: boolean; message: string } | null;
   hasAppPassword: boolean;
@@ -124,6 +126,22 @@ function extraKeysInput(count: number, errors: FieldErrors): string {
 ${remove}${fieldError(errors, "extraAnthropicApiKeys")}`;
 }
 
+// Always rendered empty, like the extra keys: only the count of stored tokens is shown.
+function subscriptionTokensInput(count: number, errors: FieldErrors): string {
+  const stored =
+    count > 0
+      ? `${count} ${count === 1 ? "token" : "tokens"} saved. Leave blank to keep them; tokens typed here replace them.`
+      : "Optional. Without tokens, the app uses the account Claude Code is logged in with on this computer.";
+  const remove =
+    count > 0
+      ? `<label><input type="checkbox" name="removeClaudeSubscriptionTokens" value="on"> Remove the saved tokens</label>`
+      : "";
+  return `<label for="claudeSubscriptionTokens">Claude subscription tokens (optional, one per line)</label>
+<textarea id="claudeSubscriptionTokens" name="claudeSubscriptionTokens" autocomplete="off" spellcheck="false"></textarea>
+<div class="hint">${e(stored)} Make one per Claude account with <code>claude setup-token</code>. The app uses the first token and moves to the next when its limit is reached.</div>
+${remove}${fieldError(errors, "claudeSubscriptionTokens")}`;
+}
+
 /** Plain text; escaped when rendered. */
 export const AI_CHOICE_TEXT = {
   legend: "How should the app reach Claude?",
@@ -151,6 +169,7 @@ ${radio("api", AI_CHOICE_TEXT.api)}${fieldError(errors, "aiMode")}
 <div class="hint">${e(AI_CHOICE_TEXT.note)}</div>
 ${textInput("claudeCommand", "Claude Code command (subscription only)", form.claudeCommand, errors)}
 <div class="hint">Usually just claude. Enter the full path if the app cannot find it.</div>
+${subscriptionTokensInput(view.subscriptionTokenCount, errors)}
 ${checkLine}
 <button type="submit" form="claude-check-form">Check Claude Code</button>
 <div class="hint">The check uses the saved command. Save first if you changed it.</div>

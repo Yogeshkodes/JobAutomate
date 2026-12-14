@@ -82,7 +82,9 @@ const SECURITY_HEADERS: Record<string, string> = {
     "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "no-referrer",
+  // Not "no-referrer": with it, browsers send `Origin: null` on the app's own form posts, and the CSRF guard refuses them.
+  // "same-origin" still sends nothing to other sites.
+  "Referrer-Policy": "same-origin",
 };
 
 const LINKEDIN_MESSAGE =
@@ -252,6 +254,7 @@ export function createApp(deps: AppDeps): Hono {
         hasApiKey: secrets?.anthropicApiKey !== undefined,
         extraKeyCount: secrets?.extraAnthropicApiKeys?.length ?? 0,
         hasAnyApiKey: secrets?.anthropicApiKey !== undefined || (secrets?.extraAnthropicApiKeys?.length ?? 0) > 0,
+        subscriptionTokenCount: secrets?.claudeSubscriptionTokens?.length ?? 0,
         claudeCheck: deps.claudeCodeCheck?.last() ?? null,
         hasAppPassword: secrets !== null,
         hasBotToken: secrets?.telegramBotToken !== undefined,

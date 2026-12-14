@@ -651,6 +651,99 @@ describe("createClaudeCodeRunner", () => {
     }
   });
 
+  describe("with saved subscription tokens", () => {
+    const A = "sk-ant-oat01-AAAA";
+    const B = "sk-ant-oat01-BBBB";
+
+    function tokenCalls(): string[] {
+      const file = join(workDir, "token-calls.log");
+      return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : [];
+    }
+    const limitTokens = (...tokens: string[]) => writeFileSync(join(workDir, "limited-tokens.txt"), tokens.join("\n"));
+
+    it("passes the first token as CLAUDE_CODE_OAUTH_TOKEN in place of the user's own", async () => {
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-USER_OWN");
+      scenario("ok-text");
+      runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, tokens: () => [A, B] });
+
+      await runner.run(makeCall());
+
+      expect(lastCall().claudeEnv["CLAUDE_CODE_OAUTH_TOKEN"]).toBe(A);
+      expect(tokenCalls()).toEqual([A]);
+      expect(lastCall().argv.join(" ")).not.toContain(A);
+    });
+
+    it("moves a call to the next token when one hits its limit, and keeps the limited one resting", async () => {
+      scenario("ok-text");
+      limitTokens(A);
+      let now = localTime(12, 0);
+      const onLimit = vi.fn();
+      const logs: string[] = [];
+      runner = createClaudeCodeRunner({
+        command: () => FAKE,
+        workDir,
+        spawnImpl: viaNode,
+        now: () => now,
+        onLimit,
+        log: (l) => logs.push(l),
+        tokens: () => [A, B],
+      });
+
+      await expect(runner.run(makeCall())).resolves.toMatchObject({ text: "plain answer" });
+      await expect(runner.run(makeCall())).resolves.toMatchObject({ text: "plain answer" });
+      expect(tokenCalls()).toEqual([A, B, B]);
+      expect(onLimit).not.toHaveBeenCalled();
+      expect(runner.limitedUntil()).toBeNull();
+      expect(logs).toContain("Claude Code: token 1 reached its limit; trying the next token");
+      expect(logs.join("\n")).not.toContain(A);
+
+      // The fake's limit resets at 15:30; after that token 1 is first again.
+      limitTokens();
+      now = localTime(15, 31);
+      await runner.run(makeCall());
+      expect(tokenCalls().at(-1)).toBe(A);
+    });
+
+    it("fails with the earliest reset when every token is limited, and tells the owner once", async () => {
+      scenario("ok-text");
+      limitTokens(A, B);
+      const now = localTime(12, 0);
+      const onLimit = vi.fn();
+      runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, now: () => now, onLimit, tokens: () => [A, B] });
+
+      const error = await runner.run(makeCall()).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(SubscriptionLimitError);
+      expect((error as Error).message).toBe(LIMIT_COPY("15:30"));
+      expect(onLimit).toHaveBeenCalledTimes(1);
+      expect(tokenCalls()).toEqual([A, B]);
+      await expect(runner.run(makeCall())).rejects.toBeInstanceOf(SubscriptionLimitError);
+      expect(tokenCalls()).toEqual([A, B]);
+    });
+
+    it("names the refused token by its position", async () => {
+      scenario("ok-text");
+      limitTokens(A);
+      writeFileSync(join(workDir, "refused-tokens.txt"), B);
+      runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, tokens: () => [A, B] });
+
+      const error = await runner.run(makeCall()).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ClaudeCodeNotLoggedInError);
+      expect((error as Error).message).toBe(
+        "Claude subscription token 2 was refused. Make a new one with `claude setup-token` and save it on the setup page.",
+      );
+    });
+
+    it("with no tokens saved, uses Claude Code's own login and sets no token", async () => {
+      scenario("ok-text");
+      runner = createClaudeCodeRunner({ command: () => FAKE, workDir, spawnImpl: viaNode, tokens: () => [] });
+      await runner.run(makeCall());
+      expect(lastCall().claudeEnv["CLAUDE_CODE_OAUTH_TOKEN"]).toBeUndefined();
+      expect(tokenCalls()).toEqual([]);
+    });
+  });
+
   describe("when the command setting cannot be read", () => {
     const badSettings = () => {
       throw new Error("settings.json is not valid JSON");

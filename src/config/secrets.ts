@@ -6,12 +6,19 @@ import { invalidFields, readJsonFile, writeJsonFile } from "./json-file.js";
 /** At most this many keys besides the main one. */
 export const MAX_EXTRA_API_KEYS = 10;
 
+/** At most this many Claude subscription tokens. */
+export const MAX_SUBSCRIPTION_TOKENS = 10;
+
+export const NOT_SUBSCRIPTION_TOKEN_MESSAGE =
+  "This is not a Claude subscription token. Make one with `claude setup-token` (it starts with sk-ant-oat).";
+
 export const LOGIN_TOKEN_MESSAGE =
   "This looks like a Claude Code login token, not an API key. Create an API key at console.anthropic.com.";
 
 /**
  * Claude Code subscription login tokens start with this prefix. They are not meant for
- * third-party apps, so they are refused wherever an API key is saved.
+ * third-party apps, so they are refused wherever an API key is saved. They are only ever handed to
+ * the Claude Code CLI itself (subscription mode), never to the Anthropic SDK.
  */
 export function isClaudeCodeLoginToken(key: string): boolean {
   return key.trim().startsWith("sk-ant-oat");
@@ -28,6 +35,15 @@ export const SecretsSchema = z.object({
     .array(z.string().min(1).regex(/^\S+$/, "Must not contain spaces"))
     .transform((keys) => [...new Set(keys)])
     .refine((keys) => keys.length <= MAX_EXTRA_API_KEYS, `At most ${MAX_EXTRA_API_KEYS} extra keys`)
+    .optional(),
+  /**
+   * Optional Claude subscription tokens from `claude setup-token`, one per Claude account. Subscription
+   * mode passes the first one not at its limit to Claude Code; with none, Claude Code uses its own login.
+   */
+  claudeSubscriptionTokens: z
+    .array(z.string().min(1).regex(/^\S+$/, "Must not contain spaces"))
+    .transform((tokens) => [...new Set(tokens)])
+    .refine((tokens) => tokens.length <= MAX_SUBSCRIPTION_TOKENS, `At most ${MAX_SUBSCRIPTION_TOKENS} tokens`)
     .optional(),
   gmailAddress: z.email(),
   gmailAppPassword: z.string().min(1),
@@ -51,6 +67,11 @@ export const SaveSecretsSchema = SecretsSchema.superRefine((s, ctx) => {
   for (const [index, key] of (s.extraAnthropicApiKeys ?? []).entries()) {
     if (isClaudeCodeLoginToken(key)) {
       ctx.addIssue({ code: "custom", path: ["extraAnthropicApiKeys", index], message: LOGIN_TOKEN_MESSAGE });
+    }
+  }
+  for (const [index, token] of (s.claudeSubscriptionTokens ?? []).entries()) {
+    if (!isClaudeCodeLoginToken(token)) {
+      ctx.addIssue({ code: "custom", path: ["claudeSubscriptionTokens", index], message: NOT_SUBSCRIPTION_TOKEN_MESSAGE });
     }
   }
 });

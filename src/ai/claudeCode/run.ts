@@ -10,6 +10,7 @@ import {
   ClaudeCodeNotFoundError,
   ClaudeCodeNotLoggedInError,
   SubscriptionLimitError,
+  tokenRefusedMessage,
 } from "./errors.js";
 import { StreamReader, type KillReason, type Outcome } from "./stream.js";
 
@@ -64,6 +65,9 @@ const MAX_REST_MS = 6 * HOUR_MS;
 const KILL_GRACE_MS = 5_000;
 const STDERR_CAP = 64 * 1024;
 const STRIPPED_ENV = new Set(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+const OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
+/** The account key for Claude Code's own login (no saved token). Never a real token: tokens have no spaces. */
+const OWN_LOGIN = "";
 /**
  * Set in every child, over any value the user has. The job post and form labels are untrusted, so an
  * `@path` in them must stay text (not attach a file such as data/secrets.json), and the owner's CLAUDE.md,
@@ -114,6 +118,11 @@ export function createClaudeCodeRunner(opts: {
    * login would spend API money). Calls wait in the queue; the runner asks the registered check to run.
    */
   requireLoginCheck?: boolean;
+  /**
+   * Saved subscription tokens (`claude setup-token`), in the order they are tried. Each call uses the first
+   * one not at its limit, passed as CLAUDE_CODE_OAUTH_TOKEN. Empty or absent: Claude Code's own login.
+   */
+  tokens?: () => readonly string[];
 }): ClaudeCodeRunner {
   const now = opts.now ?? Date.now;
   const spawnImpl = opts.spawnImpl ?? spawn;
@@ -121,7 +130,8 @@ export function createClaudeCodeRunner(opts: {
   const queues: Record<ClaudeCodeCall["priority"], Job[]> = { ai: [], search: [] };
   let running: Running | undefined;
   let closed = false;
-  let limitedUntilMs: number | null = null;
+  // End of each account's limit rest, keyed by its token; OWN_LOGIN is Claude Code's own login.
+  const limitedUntilMs = new Map<string, number>();
   let loginBlock: string | null = null;
   let loginToken = 0;
   let checkedCommand: string | null = null;
@@ -130,8 +140,34 @@ export function createClaudeCodeRunner(opts: {
   let activeChild: ChildProcess | undefined;
   let leftoversSwept: Promise<void> | undefined;
 
+  function accounts(): readonly string[] {
+    const tokens = opts.tokens?.() ?? [];
+    return tokens.length > 0 ? tokens : [OWN_LOGIN];
+  }
+
+  function restOf(account: string): number | null {
+    const until = limitedUntilMs.get(account);
+    return until !== undefined && now() < until ? until : null;
+  }
+
+  function freeAccount(): string | undefined {
+    return accounts().find((account) => restOf(account) === null);
+  }
+
+  /** Null while any account may run calls; else the earliest time one of them can again. */
   function activeLimit(): Date | null {
-    return limitedUntilMs !== null && now() < limitedUntilMs ? new Date(limitedUntilMs) : null;
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const account of accounts()) {
+      const until = restOf(account);
+      if (until === null) return null;
+      earliest = Math.min(earliest, until);
+    }
+    return new Date(earliest);
+  }
+
+  /** "token 2" for a saved token, for log lines that must never hold the token itself. */
+  function accountName(account: string): string {
+    return account === OWN_LOGIN ? "the Claude Code login" : `token ${accounts().indexOf(account) + 1}`;
   }
 
   function loginReady(command: string): boolean {
@@ -203,33 +239,48 @@ export function createClaudeCodeRunner(opts: {
 
   async function execute(call: ClaudeCodeCall, command: string): Promise<ClaudeCodeResult> {
     if (loginBlock !== null) throw new ClaudeCodeLoginTypeError(loginBlock);
-    const limit = activeLimit();
-    if (limit) throw new SubscriptionLimitError(limit);
-    const outcome = await runOnce(call, command);
-    switch (outcome.kind) {
-      case "ok":
-        limitedUntilMs = null;
-        return withoutWordJoiners(outcome.summary);
-      case "limit":
-        throw enterLimit(outcome.resetAt);
-      case "not-logged-in":
-        log("Claude Code: not logged in");
-        throw new ClaudeCodeNotLoggedInError();
-      case "not-found":
-        log("Claude Code: command not found");
-        throw new ClaudeCodeNotFoundError();
-      case "error":
-        log(`Claude Code: ${outcome.category}`);
-        throw new ClaudeCodeError(outcome.category);
+    // A token at its limit hands the call to the next free one; the call fails only when all are limited.
+    for (;;) {
+      const account = freeAccount();
+      if (account === undefined) throw new SubscriptionLimitError(activeLimit() ?? new Date(now() + HOUR_MS));
+      const outcome = await runOnce(call, command, account);
+      switch (outcome.kind) {
+        case "ok":
+          limitedUntilMs.delete(account);
+          return withoutWordJoiners(outcome.summary);
+        case "limit": {
+          const allLimited = enterLimit(account, outcome.resetAt);
+          if (allLimited) throw allLimited;
+          continue;
+        }
+        case "not-logged-in":
+          if (account === OWN_LOGIN) {
+            log("Claude Code: not logged in");
+            throw new ClaudeCodeNotLoggedInError();
+          }
+          log(`Claude Code: ${accountName(account)} was refused`);
+          throw new ClaudeCodeNotLoggedInError(tokenRefusedMessage(accounts().indexOf(account) + 1));
+        case "not-found":
+          log("Claude Code: command not found");
+          throw new ClaudeCodeNotFoundError();
+        case "error":
+          log(`Claude Code: ${outcome.category}`);
+          throw new ClaudeCodeError(outcome.category);
+      }
     }
   }
 
-  function enterLimit(parsed: Date | undefined): SubscriptionLimitError {
+  /** Rests `account`. Returns the error to throw when every account is now limited, else null. */
+  function enterLimit(account: string, parsed: Date | undefined): SubscriptionLimitError | null {
     const at = now();
     const enteringPeriod = activeLimit() === null;
     const reset = parsed && parsed.getTime() > at ? parsed.getTime() : at + HOUR_MS;
-    limitedUntilMs = Math.min(reset, at + MAX_REST_MS);
-    const resetAt = new Date(limitedUntilMs);
+    limitedUntilMs.set(account, Math.min(reset, at + MAX_REST_MS));
+    const resetAt = activeLimit();
+    if (resetAt === null) {
+      log(`Claude Code: ${accountName(account)} reached its limit; trying the next token`);
+      return null;
+    }
     log("Claude Code: subscription limit reached");
     if (enteringPeriod) {
       try {
@@ -241,9 +292,9 @@ export function createClaudeCodeRunner(opts: {
     return new SubscriptionLimitError(resetAt);
   }
 
-  async function runOnce(call: ClaudeCodeCall, command: string): Promise<Outcome> {
+  async function runOnce(call: ClaudeCodeCall, command: string, account: string): Promise<Outcome> {
     if (!command) return { kind: "not-found" };
-    const env = childEnv();
+    const env = childEnv(account);
     await mkdir(opts.workDir, { recursive: true });
     leftoversSwept ??= sweepPromptFiles();
     await leftoversSwept;
@@ -417,10 +468,12 @@ export async function runClaudeCommandOnce(opts: {
   workDir: string;
   timeoutMs: number;
   spawnImpl?: SpawnImpl;
+  /** A saved subscription token, so `auth status` reports the login the calls will use. */
+  oauthToken?: string;
 }): Promise<CommandOutcome> {
   const command = normaliseCommand(opts.command);
   if (!command) return { kind: "not-found" };
-  const env = childEnv();
+  const env = childEnv(opts.oauthToken);
   await mkdir(opts.workDir, { recursive: true });
   const target = spawnTarget(command, opts.args, env);
   if (!target) return { kind: "not-found" };
@@ -495,13 +548,14 @@ function buildArgs(call: ClaudeCodeCall, promptFile: string): string[] {
   return args;
 }
 
-function childEnv(): NodeJS.ProcessEnv {
+/** The user's own token variables are always dropped; a saved token (when given) is set in their place. */
+function childEnv(oauthToken: string = OWN_LOGIN): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     const upper = key.toUpperCase();
     if (!STRIPPED_ENV.has(upper) && !Object.hasOwn(LOCKED_ENV, upper)) env[key] = value;
   }
-  return { ...env, ...LOCKED_ENV };
+  return { ...env, ...LOCKED_ENV, ...(oauthToken === OWN_LOGIN ? {} : { [OAUTH_TOKEN_ENV]: oauthToken }) };
 }
 
 function neutraliseMentions(block: Anthropic.ContentBlockParam): Anthropic.ContentBlockParam {

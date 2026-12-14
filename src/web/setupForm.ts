@@ -3,6 +3,8 @@ import {
   isClaudeCodeLoginToken,
   LOGIN_TOKEN_MESSAGE,
   MAX_EXTRA_API_KEYS,
+  MAX_SUBSCRIPTION_TOKENS,
+  NOT_SUBSCRIPTION_TOKEN_MESSAGE,
   SaveSecretsSchema,
   type Secrets,
 } from "../config/secrets.js";
@@ -133,6 +135,10 @@ export type SubmittedSetup = {
   extraApiKeys: string;
   /** The "Remove the saved extra keys" checkbox. */
   removeExtraApiKeys: boolean;
+  /** The subscription tokens textarea as typed: one token per line. Blank keeps the stored tokens. */
+  subscriptionTokens: string;
+  /** The "Remove the saved tokens" checkbox. */
+  removeSubscriptionTokens: boolean;
   appPassword: string;
   botToken: string;
 };
@@ -147,6 +153,8 @@ export function readSetupBody(body: RawBody): SubmittedSetup {
     apiKey: str(body, "anthropicApiKey").trim(),
     extraApiKeys: str(body, "extraAnthropicApiKeys"),
     removeExtraApiKeys: str(body, "removeExtraAnthropicApiKeys") !== "",
+    subscriptionTokens: str(body, SUBSCRIPTION_TOKENS_FIELD),
+    removeSubscriptionTokens: str(body, "removeClaudeSubscriptionTokens") !== "",
     appPassword: str(body, "gmailAppPassword").trim(),
     botToken: str(body, "telegramBotToken").trim(),
     form: {
@@ -242,6 +250,24 @@ function parseExtraKeys(raw: string, mainKey: string): { keys: string[] } | { er
   return { keys };
 }
 
+export const SUBSCRIPTION_TOKENS_FIELD = "claudeSubscriptionTokens";
+
+/** Reads the subscription tokens textarea. Like the extra keys, problems name the line number only. */
+function parseSubscriptionTokens(raw: string): { tokens: string[] } | { error: string } {
+  const problems: string[] = [];
+  const tokens: string[] = [];
+  for (const [index, line] of raw.split(/\r?\n/).entries()) {
+    const token = line.trim();
+    if (token === "") continue;
+    if (/\s/.test(token)) problems.push(`Line ${index + 1}: a token must not contain spaces.`);
+    else if (!isClaudeCodeLoginToken(token)) problems.push(`Line ${index + 1}: ${NOT_SUBSCRIPTION_TOKEN_MESSAGE}`);
+    else if (!tokens.includes(token)) tokens.push(token);
+  }
+  if (problems.length > 0) return { error: problems.join(" ") };
+  if (tokens.length > MAX_SUBSCRIPTION_TOKENS) return { error: `Enter at most ${MAX_SUBSCRIPTION_TOKENS} tokens.` };
+  return { tokens };
+}
+
 export type ParsedSetup =
   | { ok: true; secrets: Secrets; profile: Profile; settings: Settings }
   | { ok: false; errors: FieldErrors };
@@ -269,6 +295,13 @@ export function parseSetup(
   }
   extraKeys = extraKeys.filter((key) => key !== anthropicApiKey);
 
+  let subscriptionTokens = submitted.removeSubscriptionTokens ? [] : (existing.secrets?.claudeSubscriptionTokens ?? []);
+  if (submitted.subscriptionTokens.trim() !== "") {
+    const typed = parseSubscriptionTokens(submitted.subscriptionTokens);
+    if ("error" in typed) errors[SUBSCRIPTION_TOKENS_FIELD] = typed.error;
+    else subscriptionTokens = typed.tokens;
+  }
+
   // A page without the choice (opened before it existed) keeps the stored ai settings.
   const aiPosted = form.aiMode !== "";
   const mode = aiPosted ? form.aiMode : existing.settings.ai.mode;
@@ -279,6 +312,7 @@ export function parseSetup(
   const secrets = SaveSecretsSchema.safeParse({
     ...(anthropicApiKey !== undefined ? { anthropicApiKey } : {}),
     ...(extraKeys.length > 0 ? { extraAnthropicApiKeys: extraKeys } : {}),
+    ...(subscriptionTokens.length > 0 ? { claudeSubscriptionTokens: subscriptionTokens } : {}),
     gmailAddress: form.gmailAddress || existing.secrets?.gmailAddress || "",
     gmailAppPassword: submitted.appPassword || existing.secrets?.gmailAppPassword || "",
     telegramBotToken: submitted.botToken || existing.secrets?.telegramBotToken,
@@ -291,7 +325,7 @@ export function parseSetup(
     addIssues(
       errors,
       secrets.error.issues.map((i) => ({
-        path: i.path[0] === EXTRA_KEYS_FIELD ? [EXTRA_KEYS_FIELD] : i.path,
+        path: i.path[0] === EXTRA_KEYS_FIELD || i.path[0] === SUBSCRIPTION_TOKENS_FIELD ? [i.path[0]] : i.path,
         message: i.message,
       })),
     );

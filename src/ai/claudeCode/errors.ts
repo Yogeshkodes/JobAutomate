@@ -12,9 +12,14 @@ export class SubscriptionLimitError extends Error {
   }
 }
 
+/** Shown when a saved subscription token is refused (expired or revoked). `position` counts from 1. */
+export function tokenRefusedMessage(position: number): string {
+  return `Claude subscription token ${position} was refused. Make a new one with \`claude setup-token\` and save it on the setup page.`;
+}
+
 export class ClaudeCodeNotLoggedInError extends Error {
-  constructor() {
-    super("Claude Code is not logged in on this computer. Run `claude` once and log in.");
+  constructor(message = "Claude Code is not logged in on this computer. Run `claude` once and log in.") {
+    super(message);
     this.name = "ClaudeCodeNotLoggedInError";
   }
 }

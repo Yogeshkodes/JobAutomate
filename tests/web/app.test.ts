@@ -203,6 +203,48 @@ const VALID_SETUP: Record<string, string | string[]> = {
 
 const BOT_TOKEN = "123456789:AAH-bot_token_value-XYZ";
 
+describe("Claude subscription tokens", () => {
+  const TOKEN_A = "sk-ant-oat01-TOKEN_A-value";
+  const TOKEN_B = "sk-ant-oat01-TOKEN_B-value";
+
+  test("tokens are saved in order, deduplicated, counted on the page and never rendered", async () => {
+    const { app, paths, changed } = setup();
+    const res = await post(app, "/setup", { ...VALID_SETUP, claudeSubscriptionTokens: `${TOKEN_A}\r\n\n ${TOKEN_B} \n${TOKEN_A}` });
+    expect(res.status).toBe(302);
+    expect(loadSecrets(paths)?.claudeSubscriptionTokens).toEqual([TOKEN_A, TOKEN_B]);
+    expect(changed.at(-1)?.claudeSubscriptionTokens).toEqual([TOKEN_A, TOKEN_B]);
+
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toContain("Claude subscription tokens (optional, one per line)");
+    expect(html).toContain("2 tokens saved");
+    expect(html).toContain("Remove the saved tokens");
+    for (const fragment of ["TOKEN_A", "TOKEN_B"]) expect(html).not.toContain(fragment);
+    expect(html).toMatch(/<textarea[^>]*name="claudeSubscriptionTokens"[^>]*><\/textarea>/);
+  });
+
+  test("a blank box keeps the saved tokens, new lines replace them, and the remove box clears them", async () => {
+    const { app, paths } = setup();
+    await post(app, "/setup", { ...VALID_SETUP, claudeSubscriptionTokens: `${TOKEN_A}\n${TOKEN_B}` });
+    await post(app, "/setup", { ...VALID_SETUP, claudeSubscriptionTokens: " \n" });
+    expect(loadSecrets(paths)?.claudeSubscriptionTokens).toEqual([TOKEN_A, TOKEN_B]);
+    await post(app, "/setup", { ...VALID_SETUP, claudeSubscriptionTokens: TOKEN_B });
+    expect(loadSecrets(paths)?.claudeSubscriptionTokens).toEqual([TOKEN_B]);
+    await post(app, "/setup", { ...VALID_SETUP, removeClaudeSubscriptionTokens: "on" });
+    expect(loadSecrets(paths)?.claudeSubscriptionTokens).toBeUndefined();
+  });
+
+  test("a line that is not a subscription token is reported by number, without the value, and nothing is saved", async () => {
+    const { app, paths } = setup();
+    const res = await post(app, "/setup", { ...VALID_SETUP, claudeSubscriptionTokens: `${TOKEN_A}\nsk-ant-api03-APILEAK` });
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain("Line 2");
+    expect(html).toContain("This is not a Claude subscription token.");
+    for (const fragment of ["APILEAK", "TOKEN_A"]) expect(html).not.toContain(fragment);
+    expect(loadSecrets(paths)).toEqual(SECRETS);
+  });
+});
+
 describe("several Anthropic API keys", () => {
   const EXTRA_A = "sk-ant-api03-EXTRA_A-value";
   const EXTRA_B = "sk-ant-api03-EXTRA_B-value";
@@ -1036,7 +1078,7 @@ describe("security headers", () => {
       "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
+    "referrer-policy": "same-origin",
   };
 
   test("every page carries the CSP, framing, sniffing and referrer headers", async () => {

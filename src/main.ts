@@ -44,9 +44,13 @@ const getSettings = () => loadSettings(paths);
 // The limit notice is sent through Telegram, which is created further down.
 const limitNotice = createLimitNotice();
 const claudeCodeWorkDir = path.join(paths.dataDir, "claude-code-workdir");
+// Kept in memory and replaced when the setup page saves secrets, so a call never reads the file.
+let subscriptionTokens: readonly string[] = loadSecrets(paths)?.claudeSubscriptionTokens ?? [];
+const getSubscriptionTokens = (): readonly string[] => subscriptionTokens;
 const claudeCode = createClaudeCodeRunner({
   command: () => getSettings().ai.claudeCommand,
   workDir: claudeCodeWorkDir,
+  tokens: getSubscriptionTokens,
   log: (line) => console.error(line),
   onLimit: (resetAt) => limitNotice.onLimit(resetAt),
   // An API-key login would spend API money, so no call starts before the check has read the login type.
@@ -54,7 +58,12 @@ const claudeCode = createClaudeCodeRunner({
 });
 // Also tells the runner to refuse calls while Claude Code is logged in with an API key, and runs when a
 // call is waiting for that answer.
-const claudeCodeCheck = createClaudeCodeChecker({ runner: claudeCode, getSettings, workDir: claudeCodeWorkDir });
+const claudeCodeCheck = createClaudeCodeChecker({
+  runner: claudeCode,
+  getSettings,
+  workDir: claudeCodeWorkDir,
+  getTokens: getSubscriptionTokens,
+});
 
 const services = createServices(
   loadSecrets(paths),
@@ -128,6 +137,12 @@ limitNotice.setSend((text) => telegram.sendText(text));
 
 /** Saving secrets on the setup page rebuilds the AI, sender and inbox reader, and the bot if its token changed. */
 function onSecretsChanged(secrets: Secrets): void {
+  const tokens = secrets.claudeSubscriptionTokens ?? [];
+  if (tokens.join("\n") !== subscriptionTokens.join("\n")) {
+    subscriptionTokens = tokens;
+    // The login is read with the first token, so calls wait for a fresh check.
+    claudeCodeCheck.invalidate();
+  }
   services.onSecretsChanged(secrets);
   telegram.onSecretsChanged(secrets);
 }

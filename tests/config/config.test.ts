@@ -459,6 +459,19 @@ describe("secrets", () => {
     expect(fs.existsSync(p.secretsFile)).toBe(false);
   });
 
+  test("subscription tokens round-trip deduplicated; anything else is refused without echoing it", () => {
+    saveSecrets(p, { ...valid, claudeSubscriptionTokens: ["sk-ant-oat01-ONE", "sk-ant-oat01-TWO", "sk-ant-oat01-ONE"] });
+    expect(loadSecrets(p)?.claudeSubscriptionTokens).toEqual(["sk-ant-oat01-ONE", "sk-ant-oat01-TWO"]);
+
+    const apiKey = errorMessage(() => saveSecrets(p, { ...valid, claudeSubscriptionTokens: ["sk-ant-api03-APILEAK"] }));
+    expect(apiKey).toMatch(/claudeSubscriptionTokens/);
+    expect(apiKey).not.toContain("APILEAK");
+    const eleven = Array.from({ length: 11 }, (_, i) => `sk-ant-oat01-T${i}`);
+    expect(() => saveSecrets(p, { ...valid, claudeSubscriptionTokens: eleven })).toThrow(/claudeSubscriptionTokens/);
+    expect(() => saveSecrets(p, { ...valid, claudeSubscriptionTokens: ["sk-ant-oat01 x"] })).toThrow(/claudeSubscriptionTokens/);
+    expect(loadSecrets(p)?.claudeSubscriptionTokens).toEqual(["sk-ant-oat01-ONE", "sk-ant-oat01-TWO"]);
+  });
+
   test("generateExtensionToken gives 32 random bytes as 64 hex characters", () => {
     const a = generateExtensionToken();
     expect(a).toMatch(/^[0-9a-f]{64}$/);

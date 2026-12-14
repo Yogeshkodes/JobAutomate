@@ -47,9 +47,18 @@ export async function checkClaudeCode(opts: {
   /** Where `claude` runs; the same folder as the calls, so the same settings apply. */
   workDir: string;
   spawnImpl?: SpawnImpl;
+  /** The first saved subscription token, if any: the login is read as the calls will use it. */
+  oauthToken?: string;
 }): Promise<ClaudeCodeCheck> {
   const once = (args: string[]) =>
-    runClaudeCommandOnce({ command: opts.command, args, workDir: opts.workDir, timeoutMs: COMMAND_TIMEOUT_MS, ...(opts.spawnImpl ? { spawnImpl: opts.spawnImpl } : {}) });
+    runClaudeCommandOnce({
+      command: opts.command,
+      args,
+      workDir: opts.workDir,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      ...(opts.spawnImpl ? { spawnImpl: opts.spawnImpl } : {}),
+      ...(opts.oauthToken ? { oauthToken: opts.oauthToken } : {}),
+    });
   // Settings saved while this check runs make its answer stale; the runner then ignores it.
   const token = opts.runner.loginCheckToken();
   const loginRead = (block: string | null) => opts.runner.setLoginChecked(token, opts.command, block);
@@ -91,7 +100,7 @@ export async function checkClaudeCode(opts: {
     login,
     message:
       login === "subscription"
-        ? `Claude Code ${version} works with your Claude subscription.`
+        ? `Claude Code ${version} works with your Claude subscription${opts.oauthToken ? " (saved tokens)" : ""}.`
         : `Claude Code ${version} works.${unknownNote}`,
   };
 }
@@ -180,6 +189,8 @@ export function createClaudeCodeChecker(opts: {
   getSettings: () => { ai: { claudeCommand: string }; models: { triage: string } };
   workDir: string;
   spawnImpl?: SpawnImpl;
+  /** The saved subscription tokens; the check reads the login with the first one. */
+  getTokens?: () => readonly string[];
 }): ClaudeCodeChecker {
   let last: ClaudeCodeCheck | null = null;
   type Running = { ping: boolean; token: number; command: string; done: Promise<ClaudeCodeCheck> };
@@ -193,6 +204,7 @@ export function createClaudeCodeChecker(opts: {
       return running.done.then(() => run(pingNow));
     }
     const token = opts.runner.loginCheckToken();
+    const oauthToken = opts.getTokens?.()[0];
     const done = checkClaudeCode({
       command: settings.ai.claudeCommand,
       runner: opts.runner,
@@ -200,6 +212,7 @@ export function createClaudeCodeChecker(opts: {
       ping: pingNow,
       workDir: opts.workDir,
       ...(opts.spawnImpl ? { spawnImpl: opts.spawnImpl } : {}),
+      ...(oauthToken ? { oauthToken } : {}),
     })
       .catch((err: unknown): ClaudeCodeCheck => ({
         ok: false,

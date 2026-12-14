@@ -36,6 +36,7 @@ function answerInfo() {
       process.stdout.write("Logged in somehow\n");
     } else {
       const loggedIn = method !== "none";
+      if (process.env.CLAUDE_CODE_OAUTH_TOKEN !== undefined) appendFileSync(join(cwd, "auth-token.log"), `${process.env.CLAUDE_CODE_OAUTH_TOKEN}\n`);
       process.stdout.write(`${JSON.stringify({ loggedIn, authMethod: method, configDirectory: "/x/.claude" }, null, 2)}\n`);
       process.exitCode = loggedIn ? 0 : 1;
     }
@@ -87,6 +88,13 @@ if (!infoCommand) {
       }),
     );
     appendFileSync(join(cwd, "calls.log"), `start ${model}\n`);
+    // Per-token answers: a token listed in limited-tokens.txt hits its limit, one in refused-tokens.txt
+    // is refused; token-calls.log records which token each call used (only calls that had one).
+    const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    if (token !== undefined) appendFileSync(join(cwd, "token-calls.log"), `${token}\n`);
+    const listed = (name) => token !== undefined && readOr(name, "").split("\n").map((l) => l.trim()).includes(token);
+    if (listed("limited-tokens.txt")) return setTimeout(() => play("limit"), delayMs);
+    if (listed("refused-tokens.txt")) return setTimeout(() => play("not-logged-in"), delayMs);
     setTimeout(play, delayMs);
   });
 }
@@ -96,8 +104,8 @@ function finish(code = 0) {
   process.exitCode = code;
 }
 
-function play() {
-  switch (scenario) {
+function play(override) {
+  switch (override ?? scenario) {
     case "ok-json":
       init();
       assistant([{ type: "text", text: "Done." }]);

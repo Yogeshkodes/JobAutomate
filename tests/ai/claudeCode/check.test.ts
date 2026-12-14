@@ -95,6 +95,28 @@ describe("checkClaudeCode", () => {
     });
   });
 
+  test("reads the login with the first saved token, and says the saved tokens work", async () => {
+    authStatus("oauth_token");
+    const { runner } = fakeRunner();
+    const result = await check(runner, { oauthToken: "sk-ant-oat01-FIRST" });
+    expect(result).toMatchObject({ ok: true, login: "subscription" });
+    expect(result.message).toBe("Claude Code 2.1.300 works with your Claude subscription (saved tokens).");
+    expect(readFileSync(join(workDir, "auth-token.log"), "utf8").trim()).toBe("sk-ant-oat01-FIRST");
+  });
+
+  test("the checker passes the first saved token", async () => {
+    const { runner } = fakeRunner();
+    const checker = createClaudeCodeChecker({
+      runner,
+      getSettings: () => ({ ...DEFAULT_SETTINGS, ai: { ...DEFAULT_SETTINGS.ai, claudeCommand: FAKE } }),
+      workDir,
+      spawnImpl: viaNode,
+      getTokens: () => ["sk-ant-oat01-ONE", "sk-ant-oat01-TWO"],
+    });
+    await checker.run(false);
+    expect(readFileSync(join(workDir, "auth-token.log"), "utf8").trim()).toBe("sk-ant-oat01-ONE");
+  });
+
   test("reports not found", async () => {
     const { runner, run } = fakeRunner();
     const result = await checkClaudeCode({
