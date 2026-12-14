@@ -83,10 +83,15 @@ describe("setup page Claude Code check", () => {
   });
 
   test("the status panel says when the check is still running", () => {
-    const panel = statusPanel(renderSetup(view({ notice: RUNNING })));
-    expect(panel).toContain(RUNNING);
-    // Saved and running together (after a save) still shows the running line in the panel.
-    expect(statusPanel(renderSetup(view({ notice: `Saved. ${RUNNING}` })))).toContain(RUNNING);
+    const html = renderSetup(view({ checkRunning: true }));
+    expect(statusPanel(html)).toContain(RUNNING);
+    // Shown once: in the panel only, not also in a page notice.
+    expect(html.split(RUNNING)).toHaveLength(2);
+    // Saved and running together (after a save): "Saved." is the notice, the running line stays in the panel.
+    const saved = renderSetup(view({ notice: "Saved.", checkRunning: true }));
+    expect(statusPanel(saved)).toContain(RUNNING);
+    expect(saved.split(RUNNING)).toHaveLength(2);
+    expect(saved).toContain("Saved.");
   });
 
   test("there is exactly one status panel", () => {

@@ -45,7 +45,6 @@ import { parseSearchForm, searchFormFromSettings, type SearchFormValues } from "
 import { renderSearch, sourceLabel } from "./searchViews.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
 import {
-  CHECK_RUNNING_TEXT,
   renderJob,
   renderJobs,
   renderLogins,
@@ -240,6 +239,7 @@ export function createApp(deps: AppDeps): Hono {
       form?: SetupForm;
       errors?: FieldErrors;
       notice?: string;
+      checkRunning?: boolean;
       resumeError?: string;
       newExtensionToken?: string;
       status?: 200 | 400;
@@ -252,6 +252,7 @@ export function createApp(deps: AppDeps): Hono {
         form: opts.form ?? formFromStored(secrets, profile, deps.getSettings()),
         errors: opts.errors ?? {},
         ...(opts.notice !== undefined ? { notice: opts.notice } : {}),
+        ...(opts.checkRunning === true ? { checkRunning: true } : {}),
         ...(opts.resumeError !== undefined ? { resumeError: opts.resumeError } : {}),
         hasApiKey: secrets?.anthropicApiKey !== undefined,
         extraKeyCount: secrets?.extraAnthropicApiKeys?.length ?? 0,
@@ -439,9 +440,10 @@ export function createApp(deps: AppDeps): Hono {
     freshExtensionToken = null;
     const saved = c.req.query("saved") === "1";
     const checking = c.req.query("checking") === "1";
-    const notice = [saved ? "Saved." : "", checking ? CHECK_RUNNING_TEXT : ""].filter((n) => n !== "").join(" ");
+    // A check that outlived the wait is reported once, in the check status panel, not in the notice.
     return setupPage(c, {
-      ...(notice !== "" ? { notice } : {}),
+      ...(saved ? { notice: "Saved." } : {}),
+      ...(checking ? { checkRunning: true } : {}),
       ...(newExtensionToken !== undefined ? { newExtensionToken } : {}),
     });
   });

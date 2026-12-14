@@ -13,7 +13,21 @@ const NAV: Array<{ key: NavKey; href: string; label: string; icon: IconName }> =
   { key: "setup", href: "/setup", label: "Setup", icon: "setup" },
 ];
 
-const HTMX_CONFIG = JSON.stringify({ allowEval: false, includeIndicatorStyles: false, selfRequestsOnly: true });
+// htmx's default is to swap nothing on a 4xx/5xx, so a failed request would look like no click at all.
+// Here an error answer is swapped into the target as-is ("select": "unset" drops the element's
+// hx-select, which would find nothing in a plain-text error body). The server's error bodies are fixed
+// plain-text sentences.
+const HTMX_CONFIG = JSON.stringify({
+  allowEval: false,
+  includeIndicatorStyles: false,
+  selfRequestsOnly: true,
+  responseHandling: [
+    { code: "204", swap: false },
+    { code: "[23]..", swap: true },
+    { code: "[45]..", swap: true, error: true, select: "unset" },
+    { code: "...", swap: false },
+  ],
+});
 
 const NAV_LINK =
   "flex items-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";

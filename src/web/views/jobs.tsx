@@ -5,6 +5,8 @@ import {
   CONTROL_CLASS,
   Card,
   EmptyState,
+  FileInput,
+  OutsideLink,
   PageHeader,
   Pill,
   Stat,
@@ -37,15 +39,15 @@ export const STAT_GROUPS: Record<string, string> = {
   needs_input: "Needs you",
   needs_user: "Needs you",
   sent: "Applied",
-  // A practice run finished the job without sending; it is done as far as the tool is concerned.
-  practiced: "Applied",
+  // A practice run finished the job without sending anything, so it is not counted as applied.
+  practiced: "Practiced",
   dropped: "Skipped/failed",
   failed: "Skipped/failed",
   expired: "Skipped/failed",
 };
 
 /** The stats-row cards, in display order. */
-const STAT_ORDER = ["New", "In progress", "Needs you", "Applied", "Skipped/failed"] as const;
+const STAT_ORDER = ["New", "In progress", "Needs you", "Applied", "Practiced", "Skipped/failed"] as const;
 
 /**
  * The status pill colour per job state, used by the Jobs list and the Job page header.
@@ -73,23 +75,13 @@ export function stateTone(state: string): Tone {
 export const PROSE_LINKS =
   "[&_a:not([class])]:text-accent [&_a:not([class])]:underline-offset-2 [&_a:not([class]):hover]:underline [&_a:not([class])]:break-all";
 
-function isHttp(url: string): boolean {
-  return /^https?:\/\//i.test(url);
-}
-
 /** "Found by search · via <board>", the board name linking to its listing page in a new tab. */
 export function FoundViaText(props: { via: FoundVia }): JSX.Element {
   const { via } = props;
   return (
     <>
       Found by search · via{" "}
-      {via.url !== null && isHttp(via.url) ? (
-        <a href={via.url} rel="noopener noreferrer" target="_blank">
-          {via.label}
-        </a>
-      ) : (
-        via.label
-      )}
+      {via.url !== null ? <OutsideLink url={via.url}>{via.label}</OutsideLink> : via.label}
     </>
   );
 }
@@ -115,12 +107,6 @@ function FitScore(props: { fit: string }): JSX.Element {
     </span>
   );
 }
-
-const FILE_INPUT = cx(
-  "block w-full text-sm text-muted",
-  "file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-solid file:border-line file:bg-raised file:px-3 file:py-1.5 file:text-sm file:font-semibold file:text-text hover:file:border-muted/40",
-  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-bg rounded-lg",
-);
 
 const LABEL = "block text-sm font-medium text-text";
 
@@ -195,13 +181,7 @@ export function renderJobs(view: {
                 <label for="screenshot" class={LABEL}>
                   Or upload a screenshot (PNG, JPEG or WebP, up to 5 MB)
                 </label>
-                <input
-                  type="file"
-                  id="screenshot"
-                  name="screenshot"
-                  accept="image/png,image/jpeg,image/webp"
-                  class={FILE_INPUT}
-                />
+                <FileInput id="screenshot" name="screenshot" accept="image/png,image/jpeg,image/webp" />
               </div>
               <div>
                 <Button>Process</Button>
@@ -209,7 +189,7 @@ export function renderJobs(view: {
             </form>
           </div>
         </Card>
-        <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           {STAT_ORDER.map((label) => (
             <Stat label={label} value={counts.get(label) ?? 0} />
           ))}

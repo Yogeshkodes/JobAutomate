@@ -197,7 +197,7 @@ describe("search page", () => {
     const html = await res.text();
 
     expect(html).toMatch(/<a href="\/search"[^>]*>(?:(?!<\/a>)[\s\S])*Search<\/span><\/a>/);
-    expect(html).toMatch(/<input type="checkbox" name="enabled" value="on" checked(?:="")? [^>]*>/);
+    expect(html).toMatch(/<input type="checkbox" name="enabled" value="on" checked(?:="")?\/?>/);
     expect(html).toContain("React Developer");
     expect(html).toContain("greenhouse acme Acme &lt;Corp&gt;");
     expect(html).toContain("about USD 0.01 per search plus tokens");

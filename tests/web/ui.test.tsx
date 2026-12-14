@@ -52,7 +52,33 @@ describe("app shell", () => {
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
       .replace(/&amp;/g, "&");
-    expect(JSON.parse(decoded)).toEqual({ allowEval: false, includeIndicatorStyles: false, selfRequestsOnly: true });
+    expect(JSON.parse(decoded)).toEqual({
+      allowEval: false,
+      includeIndicatorStyles: false,
+      selfRequestsOnly: true,
+      responseHandling: [
+        { code: "204", swap: false },
+        { code: "[23]..", swap: true },
+        { code: "[45]..", swap: true, error: true, select: "unset" },
+        { code: "...", swap: false },
+      ],
+    });
+  });
+
+  test("htmx swaps error answers as-is instead of dropping them", () => {
+    const html = renderDocument(<Shell title="Jobs">x</Shell>);
+    const raw = /<meta name="htmx-config" content="([^"]*)"/.exec(html)?.[1] ?? "";
+    const config = JSON.parse(raw.replace(/&quot;/g, '"').replace(/&amp;/g, "&")) as {
+      responseHandling: { code: string; swap: boolean; error?: boolean; select?: string }[];
+    };
+    // htmx uses the first rule whose code pattern matches the status.
+    const rule = (status: number) => config.responseHandling.find((r) => new RegExp(r.code).test(String(status)));
+    for (const status of [403, 404, 413, 500, 503]) {
+      expect(rule(status), String(status)).toEqual({ code: "[45]..", swap: true, error: true, select: "unset" });
+    }
+    expect(rule(200)?.swap).toBe(true);
+    expect(rule(204)?.swap).toBe(false);
+    expect(rule(101)?.swap).toBe(false);
   });
 
   test("skip link is the first focusable element and targets main", () => {

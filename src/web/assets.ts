@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -15,7 +16,6 @@ export const DEFAULT_CSS_FILE: string = fileURLToPath(new URL("../../dist/public
 const require = createRequire(import.meta.url);
 
 const STYLES_NOT_BUILT = "Styles not built. Run pnpm build:css.";
-const LONG_CACHE = "public, max-age=604800";
 
 type Asset = { file: () => string; type: string; cache: string };
 
@@ -33,7 +33,8 @@ export function mountAssets(app: Hono, opts: { cssFile?: string } = {}): void {
     [ASSET_URLS.font]: {
       file: () => require.resolve("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2"),
       type: "font/woff2",
-      cache: LONG_CACHE,
+      // Unversioned URL too: a long cache would keep serving the old font after an upgrade of the font package.
+      cache: "no-cache",
     },
   };
 
@@ -48,7 +49,11 @@ export function mountAssets(app: Hono, opts: { cssFile?: string } = {}): void {
         }
         throw err;
       }
-      return c.body(new Uint8Array(body), 200, { "Content-Type": asset.type, "Cache-Control": asset.cache });
+      // "no-cache" makes the browser ask every time; the ETag lets it keep its copy when nothing changed.
+      const etag = `"${createHash("sha256").update(body).digest("base64url").slice(0, 27)}"`;
+      const headers = { "Content-Type": asset.type, "Cache-Control": asset.cache, ETag: etag };
+      if (c.req.header("if-none-match") === etag) return c.body(null, 304, headers);
+      return c.body(new Uint8Array(body), 200, headers);
     });
   }
 }

@@ -516,6 +516,27 @@ describe("how the app reaches Claude", () => {
     const html = await (await req(app, "/setup?checking=1")).text();
     const panel = /<div[^>]*id="claude-check-panel"[^>]*>[\s\S]*?<\/div>/.exec(html)?.[0] ?? "";
     expect(panel).toContain("The Claude Code check is still running. Reload this page in a minute to see its result.");
+    // The sentence appears once on the page: in the panel, not again in the notice banner.
+    expect(html.split("The Claude Code check is still running.")).toHaveLength(2);
+    expect(html).not.toMatch(/class="notice[\s"]/);
+
+    const saved = await (await req(app, "/setup?saved=1&checking=1")).text();
+    expect(saved.split("The Claude Code check is still running.")).toHaveLength(2);
+    expect(saved).toMatch(/class="notice[\s"][\s\S]*?Saved\./);
+  });
+
+  test("a failed check request answers plain text that htmx swaps into the status region", async () => {
+    // Started without the check: the same 404 text with or without htmx (JS-off behaviour unchanged).
+    const { app } = setup();
+    const variants: Record<string, string>[] = [{}, { "hx-request": "true" }];
+    for (const headers of variants) {
+      const res = await post(app, "/setup/check-claude-code", {}, headers);
+      expect(res.status).toBe(404);
+      expect(await res.text()).toBe("This app was started without the Claude Code check.");
+    }
+    // The button targets the live region, so an error body (no #claude-check-panel in it) lands there.
+    const html = await (await req(app, "/setup")).text();
+    expect(html).toMatch(/<button[^>]*hx-target="#claude-check-status"/);
   });
 
   test("saved secrets are never in the page", async () => {

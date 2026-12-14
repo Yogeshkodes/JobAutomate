@@ -159,26 +159,105 @@ export function TextArea(
   );
 }
 
+type SelectAttrs = Omit<JSX.IntrinsicElements["select"], "id" | "name" | "class" | "children">;
+
+/** A styled `<select>`; pass the `<option>` elements as children. */
+export function Select(props: { id?: string; name: string; class?: string; children?: Child } & SelectAttrs): JSX.Element {
+  const { class: extra, children, ...rest } = props;
+  return (
+    <select class={cx(CONTROL_CLASS, extra)} {...rest}>
+      {children}
+    </select>
+  );
+}
+
+/**
+ * A checkbox (or radio) wrapped in its label. The input itself carries no class or id (it is styled
+ * from the label), so its markup stays the plain `type name value checked disabled` shape.
+ * `tile` draws the label as a bordered card that lights up when checked.
+ */
 export function Checkbox(props: {
+  type?: "checkbox" | "radio";
   name: string;
-  checked?: boolean;
   value?: string;
-  id?: string;
+  checked?: boolean;
+  disabled?: boolean;
+  tile?: boolean;
   children?: Child;
 }): JSX.Element {
   return (
-    <label class="inline-flex cursor-pointer items-center gap-2.5 text-sm text-text">
+    <label
+      class={cx(
+        "flex cursor-pointer items-start gap-2.5 text-sm leading-snug text-text",
+        "has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60",
+        "[&_input]:mt-0.5 [&_input]:size-4 [&_input]:shrink-0 [&_input]:cursor-pointer [&_input]:accent-accent",
+        "[&_input]:focus-visible:outline-2 [&_input]:focus-visible:outline-offset-2 [&_input]:focus-visible:outline-accent",
+        props.tile === true &&
+          "rounded-lg border border-line bg-bg px-3.5 py-3 transition-colors hover:border-muted/40 has-[:checked]:border-accent/70 has-[:checked]:bg-accent/5",
+      )}
+    >
       <input
-        type="checkbox"
-        id={props.id}
+        type={props.type ?? "checkbox"}
         name={props.name}
-        value={props.value}
+        value={props.value ?? "on"}
         checked={props.checked === true}
-        class={cx("size-4 shrink-0 cursor-pointer rounded accent-accent", FOCUS_RING)}
+        disabled={props.disabled === true}
       />
       <span>{props.children}</span>
     </label>
   );
+}
+
+/** A muted help line under a control or section (legacy `hint` class kept). */
+export function Hint(props: { children?: Child }): JSX.Element {
+  return <div class="hint text-xs leading-relaxed text-muted">{props.children}</div>;
+}
+
+/** A labelled number input; its error comes from `errors[name]`. `class` goes on the input. */
+export function NumberField(props: {
+  name: string;
+  label: string;
+  value: string;
+  errors: Readonly<Record<string, string>>;
+  class?: string;
+}): JSX.Element {
+  const error = props.errors[props.name];
+  return (
+    <Field id={props.name} label={props.label} {...(error !== undefined ? { error } : {})}>
+      <TextInput type="number" id={props.name} name={props.name} value={props.value} class={props.class} />
+    </Field>
+  );
+}
+
+export function isHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url);
+}
+
+/**
+ * An outside link that opens in a new tab without giving the new page a handle on this one.
+ * Anything that is not http(s) (javascript:, data:, a bare word) is shown as plain text instead.
+ * The text defaults to the URL itself.
+ */
+export function OutsideLink(props: { url: string; class?: string; children?: Child }): JSX.Element {
+  const text = props.children ?? props.url;
+  return isHttpUrl(props.url) ? (
+    <a href={props.url} rel="noopener noreferrer" target="_blank" class={props.class}>
+      {text}
+    </a>
+  ) : (
+    <>{text}</>
+  );
+}
+
+const FILE_INPUT_CLASS = cx(
+  "block w-full rounded-lg text-sm text-muted",
+  "file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-solid file:border-line file:bg-raised file:px-3 file:py-1.5 file:text-sm file:font-semibold file:text-text hover:file:border-muted/40",
+  FOCUS_RING,
+);
+
+export function FileInput(props: { id: string; name: string; accept?: string } & InputAttrs): JSX.Element {
+  const { id, name, accept, ...rest } = props;
+  return <input type="file" id={id} name={name} accept={accept} class={FILE_INPUT_CLASS} {...rest} />;
 }
 
 export type Tone = "ok" | "warn" | "danger" | "neutral";

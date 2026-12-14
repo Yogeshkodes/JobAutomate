@@ -4,7 +4,22 @@ import type { Board, HitRow, RemoteSourceId, SourceId, SourceState, SourceStatus
 import { REMOTE_SOURCE_IDS } from "../../search/types.js";
 import { TERM_LABELS, type SearchFormValues, type TermField } from "../searchForm.js";
 import type { FieldErrors } from "../setupForm.js";
-import { Banner, Button, Checkbox, EmptyState, Field, PageHeader, Pill, Table, TextArea, TextInput, type Tone } from "../ui/components.js";
+import {
+  Banner,
+  Button,
+  Checkbox,
+  EmptyState,
+  Field,
+  Hint,
+  NumberField as KitNumberField,
+  OutsideLink,
+  PageHeader,
+  Pill,
+  Table,
+  TextArea,
+  TextInput,
+  type Tone,
+} from "../ui/components.js";
 import { renderDocument } from "../ui/document.js";
 import { Shell } from "../ui/shell.js";
 
@@ -105,16 +120,9 @@ function Section(props: { legend: string; children?: Child }): JSX.Element {
   );
 }
 
-function Hint(props: { children?: Child }): JSX.Element {
-  return <div class="hint text-xs leading-relaxed text-muted">{props.children}</div>;
-}
-
+/** Search's number inputs are short, so they sit narrower than the page. */
 function NumberField(props: { name: string; label: string; value: string; errors: FieldErrors }): JSX.Element {
-  return (
-    <Field id={props.name} label={props.label} error={props.errors[props.name]}>
-      <TextInput type="number" id={props.name} name={props.name} value={props.value} class="max-w-48" />
-    </Field>
-  );
+  return <KitNumberField {...props} class="max-w-48" />;
 }
 
 function TermsField(props: { field: TermField; view: SearchPageView }): JSX.Element {
@@ -128,17 +136,6 @@ function TermsField(props: { field: TermField; view: SearchPageView }): JSX.Elem
       <TextArea id={field} name={field} placeholder={view.placeholders[field].join("\n")} value={view.form[field]} />
       {errs}
     </div>
-  );
-}
-
-/** An outside link that opens in a new tab; anything that is not http(s) is shown as plain text. */
-function OutsideLink(props: { url: string; text: string }): JSX.Element {
-  return /^https?:\/\//i.test(props.url) ? (
-    <a href={props.url} rel="noopener noreferrer" target="_blank" class={LINK_CLASS}>
-      {props.text}
-    </a>
-  ) : (
-    <>{props.text}</>
   );
 }
 
@@ -176,7 +173,9 @@ function FindsTable(props: { view: SearchPageView }): JSX.Element {
           <td>{h.listing.sourceLabel}</td>
           <td class="font-medium text-white">{h.listing.company}</td>
           <td>
-            <OutsideLink url={h.listing.url} text={h.listing.title} />
+            <OutsideLink url={h.listing.url} class={LINK_CLASS}>
+              {h.listing.title}
+            </OutsideLink>
           </td>
           <td>
             <Pill tone={HIT_TONE[h.status] ?? "neutral"}>{h.status}</Pill>

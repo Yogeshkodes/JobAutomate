@@ -50,20 +50,27 @@ describe("jobs page", () => {
   test("stats row counts states", () => {
     const applied = Object.keys(STAT_GROUPS).filter((s) => STAT_GROUPS[s] === "Applied");
     const needsYou = Object.keys(STAT_GROUPS).filter((s) => STAT_GROUPS[s] === "Needs you");
-    expect(applied).toContain("sent");
+    // Applied counts only really-sent jobs; a practice run is its own group.
+    expect(applied).toEqual(["sent"]);
+    expect(STAT_GROUPS["practiced"]).toBe("Practiced");
     expect(needsYou).toEqual(expect.arrayContaining(["needs_input", "needs_user"]));
     expect(STAT_GROUPS["dropped"]).toBe("Skipped/failed");
     expect(STAT_GROUPS["failed"]).toBe("Skipped/failed");
 
     const html = renderJobs({
-      jobs: [job(1, "sent"), job(2, "sent"), job(3, "needs_user"), job(4, "dropped")],
+      jobs: [job(1, "sent"), job(2, "sent"), job(3, "needs_user"), job(4, "dropped"), job(5, "practiced")],
       practiceMode: false,
     });
     expect(statValue(html, "Applied")).toBe("2");
+    expect(statValue(html, "Practiced")).toBe("1");
     expect(statValue(html, "Needs you")).toBe("1");
     expect(statValue(html, "Skipped/failed")).toBe("1");
     expect(statValue(html, "New")).toBe("0");
     expect(statValue(html, "In progress")).toBe("0");
+
+    const practiceOnly = renderJobs({ jobs: [job(1, "practiced"), job(2, "practiced")], practiceMode: true });
+    expect(statValue(practiceOnly, "Applied")).toBe("0");
+    expect(statValue(practiceOnly, "Practiced")).toBe("2");
   });
 
   test("every job state belongs to a stat group", () => {

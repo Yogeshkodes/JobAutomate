@@ -6,10 +6,14 @@ import {
   Banner,
   Button,
   Card,
-  CONTROL_CLASS,
+  Checkbox,
   cx,
   Field,
+  FileInput,
+  Hint,
+  NumberField,
   PageHeader,
+  Select,
   Table,
   TextArea,
   TextInput,
@@ -22,6 +26,8 @@ export type SetupView = {
   form: SetupForm;
   errors: FieldErrors;
   notice?: string;
+  /** True while a Claude Code check outlived the page's wait (`?checking=1`); the status panel says so. */
+  checkRunning?: boolean;
   hasApiKey: boolean;
   /** How many extra Anthropic API keys are stored. The keys themselves are never rendered. */
   extraKeyCount: number;
@@ -61,11 +67,10 @@ export const PORTAL_RISK_TEXT = [
   "The browser with the JobAutomate extension must stay open while this runs.",
 ];
 
-// The server puts this sentence in the page notice when it stops waiting for a check (app.ts).
-// The status panel repeats it, because an htmx check swaps only the panel.
+// Shown in the check status panel (not the page notice) when the server stops waiting for a check
+// (app.ts), so it appears once and also reaches an htmx check, which swaps only the panel.
 export const CHECK_RUNNING_TEXT = "The Claude Code check is still running. Reload this page in a minute to see its result.";
 
-const HINT = "hint text-xs leading-relaxed text-muted";
 const ERROR = "error text-xs font-medium text-danger-text";
 const CODE = "rounded bg-raised px-1.5 py-0.5 font-mono text-[0.8em] text-text";
 
@@ -86,46 +91,6 @@ function RowErrors(props: { errors: FieldErrors; group: string; index: number })
           </div>
         ))}
     </>
-  );
-}
-
-function Hint(props: { children?: Child }): JSX.Element {
-  return <div class={HINT}>{props.children}</div>;
-}
-
-/**
- * A checkbox or radio wrapped in its label. The input itself carries no class (it is styled from the
- * label), so its markup stays the plain `type name value checked disabled` shape.
- */
-function Choice(props: {
-  type: "checkbox" | "radio";
-  name: string;
-  value: string;
-  checked?: boolean;
-  disabled?: boolean;
-  tile?: boolean;
-  children?: Child;
-}): JSX.Element {
-  return (
-    <label
-      class={cx(
-        "flex cursor-pointer items-start gap-2.5 text-sm leading-snug text-text",
-        "has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60",
-        "[&_input]:mt-0.5 [&_input]:size-4 [&_input]:shrink-0 [&_input]:cursor-pointer [&_input]:accent-accent",
-        "[&_input]:focus-visible:outline-2 [&_input]:focus-visible:outline-offset-2 [&_input]:focus-visible:outline-accent",
-        props.tile === true &&
-          "rounded-lg border border-line bg-bg px-3.5 py-3 transition-colors hover:border-muted/40 has-[:checked]:border-accent/70 has-[:checked]:bg-accent/5",
-      )}
-    >
-      <input
-        type={props.type}
-        name={props.name}
-        value={props.value}
-        checked={props.checked === true}
-        disabled={props.disabled === true}
-      />
-      <span>{props.children}</span>
-    </label>
   );
 }
 
@@ -195,17 +160,13 @@ function SecretListField(props: {
         {props.stored} {props.rest}
       </Hint>
       {props.count > 0 && (
-        <Choice type="checkbox" name={props.removeName} value="on">
+        <Checkbox name={props.removeName} value="on">
           {props.removeLabel}
-        </Choice>
+        </Checkbox>
       )}
       <FieldError errors={props.errors} name={props.name} />
     </div>
   );
-}
-
-function NumberField(props: { name: string; label: string; value: string; errors: FieldErrors }): JSX.Element {
-  return <TextField type="number" name={props.name} label={props.label} value={props.value} errors={props.errors} />;
 }
 
 function CheckStatus(props: { check: SetupView["claudeCheck"]; running: boolean }): JSX.Element {
@@ -220,9 +181,16 @@ function CheckStatus(props: { check: SetupView["claudeCheck"]; running: boolean 
   const icon = running ? "refresh" : check?.ok === true ? "check" : "alert";
   // The outer live region stays in the page so screen readers announce changes; the htmx check
   // swaps only the inner panel. Its lines are plain <p class="hint|warn"> elements placed in the
-  // grid's second column; colour comes from the panel's tone.
+  // grid's second column; colour comes from the panel's tone. When the check route answers an error
+  // (4xx/5xx), htmx swaps that plain-text body in place of the panel (see responseHandling in
+  // shell.tsx), so the region's own text style is the error look.
   return (
-    <div id="claude-check-status" role="status" aria-live="polite" class="min-w-0 flex-1">
+    <div
+      id="claude-check-status"
+      role="status"
+      aria-live="polite"
+      class="min-w-0 flex-1 text-sm leading-relaxed text-warn-text"
+    >
       <div
         id="claude-check-panel"
         class={cx(
@@ -248,7 +216,7 @@ function CheckStatus(props: { check: SetupView["claudeCheck"]; running: boolean 
 function ClaudeSection(props: { view: SetupView }): JSX.Element {
   const { view } = props;
   const { form, errors } = view;
-  const running = view.notice?.includes(CHECK_RUNNING_TEXT) === true;
+  const running = view.checkRunning === true;
   const tokens = view.subscriptionTokenCount;
   const backupHint = view.hasAnyApiKey
     ? "Off by default. When ticked, a call the subscription limit refused is sent with your API keys, which spends API credit."
@@ -258,12 +226,12 @@ function ClaudeSection(props: { view: SetupView }): JSX.Element {
       <div class="space-y-5">
         <div class="space-y-2">
           <div role="radiogroup" aria-label={AI_CHOICE_TEXT.legend} class="grid gap-2.5 sm:grid-cols-2">
-            <Choice type="radio" name="aiMode" value="subscription" checked={form.aiMode === "subscription"} tile>
+            <Checkbox type="radio" name="aiMode" value="subscription" checked={form.aiMode === "subscription"} tile>
               {AI_CHOICE_TEXT.subscription}
-            </Choice>
-            <Choice type="radio" name="aiMode" value="api" checked={form.aiMode === "api"} tile>
+            </Checkbox>
+            <Checkbox type="radio" name="aiMode" value="api" checked={form.aiMode === "api"} tile>
               {AI_CHOICE_TEXT.api}
-            </Choice>
+            </Checkbox>
           </div>
           <FieldError errors={errors} name="aiMode" />
           <Hint>{AI_CHOICE_TEXT.note}</Hint>
@@ -318,15 +286,14 @@ function ClaudeSection(props: { view: SetupView }): JSX.Element {
         </div>
 
         <div class="space-y-1.5 border-t border-line-soft pt-4">
-          <Choice
-            type="checkbox"
+          <Checkbox
             name="useApiKeysWhenLimited"
             value="on"
             checked={form.useApiKeysWhenLimited && view.hasAnyApiKey}
             disabled={!view.hasAnyApiKey}
           >
             {AI_CHOICE_TEXT.backup}
-          </Choice>
+          </Checkbox>
           <Hint>{backupHint}</Hint>
         </div>
       </div>
@@ -554,21 +521,21 @@ function SettingsSection(props: { form: SetupForm; errors: FieldErrors }): JSX.E
   return (
     <Card title="Settings">
       <div class="space-y-5">
-        <Choice type="checkbox" name="practiceMode" value="on" checked={form.practiceMode}>
+        <Checkbox name="practiceMode" value="on" checked={form.practiceMode}>
           Practice mode (write emails but do not send them)
-        </Choice>
+        </Checkbox>
         <div class="grid gap-5 sm:grid-cols-3">
           <NumberField name="fitThreshold" label="Fit threshold (0-100)" value={form.fitThreshold} errors={errors} />
           <NumberField name="dailyEmailCap" label="Daily email cap" value={form.dailyEmailCap} errors={errors} />
           <NumberField name="dailyFormCap" label="Daily application form cap" value={form.dailyFormCap} errors={errors} />
         </div>
         <div class="space-y-3">
-          <Choice type="checkbox" name="allowAccountCreation" value="on" checked={form.allowAccountCreation}>
+          <Checkbox name="allowAccountCreation" value="on" checked={form.allowAccountCreation}>
             Allow creating accounts on career sites (new logins are stored encrypted on this computer)
-          </Choice>
-          <Choice type="checkbox" name="browserHeadless" value="on" checked={form.browserHeadless}>
+          </Checkbox>
+          <Checkbox name="browserHeadless" value="on" checked={form.browserHeadless}>
             Run the browser hidden (leave off to watch it fill in forms)
-          </Choice>
+          </Checkbox>
         </div>
       </div>
     </Card>
@@ -598,11 +565,11 @@ function PortalSection(props: { form: SetupForm; errors: FieldErrors }): JSX.Ele
             label="Portal apply mode"
             {...(errors["portalApplyMode"] !== undefined ? { error: errors["portalApplyMode"] } : {})}
           >
-            <select id="portalApplyMode" name="portalApplyMode" class={CONTROL_CLASS}>
+            <Select id="portalApplyMode" name="portalApplyMode">
               {option("off", "Off (never touch a portal)")}
               {option("assisted", "Assisted (you click the final button)")}
               {option("auto", "Auto (submits by itself)")}
-            </select>
+            </Select>
           </Field>
           <NumberField name="dailyPortalCap" label="Daily portal cap" value={form.dailyPortalCap} errors={errors} />
           <NumberField
@@ -654,16 +621,7 @@ function ResumesSection(props: { view: SetupView }): JSX.Element {
             <TextInput id="label" name="label" />
           </Field>
           <Field id="file" label="PDF or DOCX, up to 5 MB">
-            <input
-              type="file"
-              id="file"
-              name="file"
-              accept=".pdf,.docx"
-              class={cx(
-                CONTROL_CLASS,
-                "cursor-pointer py-1.5 file:mr-3 file:cursor-pointer file:rounded-md file:border-0 file:bg-raised file:px-3 file:py-1 file:text-sm file:font-medium file:text-text",
-              )}
-            />
+            <FileInput id="file" name="file" accept=".pdf,.docx" />
           </Field>
           <p>
             <Button icon="upload">Upload resume</Button>

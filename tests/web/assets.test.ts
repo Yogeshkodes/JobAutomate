@@ -79,6 +79,29 @@ describe("assets route", () => {
     expect(await res.text()).toBe("Styles not built. Run pnpm build:css.");
   });
 
+  test("an unchanged asset answers 304 to its ETag, a changed one sends the new file", async () => {
+    const cssFile = path.join(tmpDir(), "app.css");
+    fs.writeFileSync(cssFile, "body{color:red}");
+    const app = assetsApp(cssFile);
+    const first = await get(app, ASSET_URLS.css);
+    const etag = first.headers.get("etag");
+    expect(etag).toMatch(/^"[A-Za-z0-9_-]+"$/);
+
+    const again = await app.request(`http://${HOST}${ASSET_URLS.css}`, {
+      headers: { host: HOST, "if-none-match": etag ?? "" },
+    });
+    expect(again.status).toBe(304);
+    expect(await again.text()).toBe("");
+
+    fs.writeFileSync(cssFile, "body{color:blue}");
+    const changed = await app.request(`http://${HOST}${ASSET_URLS.css}`, {
+      headers: { host: HOST, "if-none-match": etag ?? "" },
+    });
+    expect(changed.status).toBe(200);
+    expect(await changed.text()).toBe("body{color:blue}");
+    expect(changed.headers.get("etag")).not.toBe(etag);
+  });
+
   test("serves htmx and the font", async () => {
     const app = buildApp();
     const js = await get(app, ASSET_URLS.htmx);
@@ -90,6 +113,8 @@ describe("assets route", () => {
     const font = await get(app, ASSET_URLS.font);
     expect(font.status).toBe(200);
     expect(font.headers.get("content-type")).toBe("font/woff2");
+    // The font URL carries no version, so it must not be cached for days across a font upgrade.
+    expect(font.headers.get("cache-control")).toBe("no-cache");
     expect((await font.arrayBuffer()).byteLength).toBeGreaterThan(1000);
   });
 
