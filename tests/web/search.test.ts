@@ -196,8 +196,8 @@ describe("search page", () => {
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(html).toContain('<a href="/search">Search</a>');
-    expect(html).toMatch(/<input type="checkbox" name="enabled" value="on" checked>/);
+    expect(html).toMatch(/<a href="\/search"[^>]*>(?:(?!<\/a>)[\s\S])*Search<\/span><\/a>/);
+    expect(html).toMatch(/<input type="checkbox" name="enabled" value="on" checked(?:="")? [^>]*>/);
     expect(html).toContain("React Developer");
     expect(html).toContain("greenhouse acme Acme &lt;Corp&gt;");
     expect(html).toContain("about USD 0.01 per search plus tokens");
@@ -209,13 +209,15 @@ describe("search page", () => {
     expect(html).toContain("blocked by robots.txt");
     expect(html).toContain("robots_disallow");
     expect(html).toContain("2026-12-07T14:00:00.000Z");
-    expect(html).toContain("<td>7</td>");
+    expect(html).toMatch(/<td[^>]*>7<\/td>/);
 
     // Recent finds: the admitted one links to its job, the hostile title is escaped.
     expect(html).toContain(`href="/jobs/${job.id}"`);
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<script>alert(1)</script>");
     expect(html).toContain("title_mismatch");
+    expect(html).toContain('<span class="sr-only">Job</span>');
+    expect(html).not.toMatch(/<th[^>]*><\/th>/);
 
     // Deloitte has no board, and web search is off.
     expect(html).toContain("need web search");
@@ -344,7 +346,7 @@ describe("search page", () => {
   test("the page still renders and saves without the search runtime; Search now is refused", async () => {
     const { app, paths } = setup({ withSearch: false });
     const html = await (await req(app, "/search")).text();
-    expect(html).toContain("<h1>Search</h1>");
+    expect(html).toMatch(/<h1[^>]*>Search<\/h1>/);
     expect((await post(app, "/search", { ...BASE_FORM, roles: "QA Engineer" })).status).toBe(302);
     expect(loadSettings(paths).search.roles).toEqual(["QA Engineer"]);
     expect((await post(app, "/search/run")).status).toBe(503);

@@ -166,7 +166,7 @@ function portalJob(
 }
 
 const handoffBox = (html: string): string =>
-  /<div class="warn"><strong>This application needs you\.<\/strong>([\s\S]*?)<form/.exec(html)?.[1] ?? "";
+  /<div[^>]*class="warn\b[^"]*"[^>]*>(?:(?!<\/div>)[\s\S])*?<strong>This application needs you\.<\/strong>([\s\S]*?)<form/.exec(html)?.[1] ?? "";
 
 const PORTAL_CODES = [
   "portal_queued",

@@ -38,12 +38,14 @@ import { deriveSearchTerms } from "../search/terms.js";
 import { getPairingCode, rotatePairingCode } from "../telegram/pairing.js";
 import { createTelegramState } from "../telegram/state.js";
 import { INTAKE_PATH, mountIntakeApi } from "./api.js";
+import { mountAssets } from "./assets.js";
 import { createExtensionGuards } from "./extensionGuards.js";
 import { PORTAL_REPORT_PATH, mountPortalApi, type PortalApiDeps } from "./portalApi.js";
 import { parseSearchForm, searchFormFromSettings, type SearchFormValues } from "./searchForm.js";
 import { renderSearch, sourceLabel } from "./searchViews.js";
 import { formFromStored, parseSetup, readSetupBody, type FieldErrors, type SetupForm } from "./setupForm.js";
 import {
+  CHECK_RUNNING_TEXT,
   renderJob,
   renderJobs,
   renderLogins,
@@ -79,7 +81,7 @@ const UNKNOWN_MIMES = new Set(["", "application/octet-stream"]);
 
 const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy":
-    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
   // Not "no-referrer": with it, browsers send `Origin: null` on the app's own form posts, and the CSRF guard refuses them.
@@ -93,7 +95,6 @@ const LINKEDIN_MESSAGE =
 // The tiny check call waits its turn behind a running Claude Code call, which can take minutes; the
 // page does not wait that long. The result shows on the setup page once it is in.
 const SETUP_CHECK_WAIT_MS = 15_000;
-const CHECK_RUNNING_NOTICE = "The Claude Code check is still running. Reload this page in a minute to see its result.";
 
 const STALE_ANSWER_MESSAGE = "That question changed — please answer the new one.";
 const EXPIRED_MESSAGE = "This job expired. It can't be answered any more.";
@@ -177,8 +178,8 @@ export function createApp(deps: AppDeps): Hono {
   const allowedHosts = new Set(deps.allowedHosts.map((h) => h.toLowerCase()));
   const allowedOrigins = new Set(deps.allowedHosts.map((h) => `http://${h.toLowerCase()}`));
 
-  // The pages only need inline CSS and same-origin forms. Denying everything else, and refusing to be
-  // framed, stops a hostile page from embedding /jobs/N and tricking a click on Retry or Delete.
+  // The pages load only same-origin assets (CSS, htmx, font) and post same-origin forms. Denying everything
+  // else, and refusing to be framed, stops a hostile page from embedding /jobs/N and tricking a click on Retry or Delete.
   app.use("*", async (c, next) => {
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.header(name, value);
     await next();
@@ -203,6 +204,7 @@ export function createApp(deps: AppDeps): Hono {
     await next();
   });
 
+  mountAssets(app);
   // One guards object for every extension route, so intake and portal share one rate limit.
   const extensionGuards = createExtensionGuards(deps);
   mountIntakeApi(app, deps, extensionGuards);
@@ -437,7 +439,7 @@ export function createApp(deps: AppDeps): Hono {
     freshExtensionToken = null;
     const saved = c.req.query("saved") === "1";
     const checking = c.req.query("checking") === "1";
-    const notice = [saved ? "Saved." : "", checking ? CHECK_RUNNING_NOTICE : ""].filter((n) => n !== "").join(" ");
+    const notice = [saved ? "Saved." : "", checking ? CHECK_RUNNING_TEXT : ""].filter((n) => n !== "").join(" ");
     return setupPage(c, {
       ...(notice !== "" ? { notice } : {}),
       ...(newExtensionToken !== undefined ? { newExtensionToken } : {}),

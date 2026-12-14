@@ -375,7 +375,7 @@ describe("how the app reaches Claude", () => {
     expect(html).toContain(BACKUP_LABEL);
     expect(html).toMatch(/<input type="radio" name="aiMode" value="subscription"[^>]*>/);
     // Old settings load as API mode, so that option is the one selected.
-    expect(html).toMatch(/<input type="radio" name="aiMode" value="api" checked>/);
+    expect(html).toMatch(/<input type="radio" name="aiMode" value="api" checked=""\/?>/);
     expect(html).toContain('action="/setup/check-claude-code"');
     // The button checks the saved command, not the text typed in the field.
     expect(html).toContain("The check uses the saved command. Save first if you changed it.");
@@ -397,7 +397,7 @@ describe("how the app reaches Claude", () => {
     expect(invalidate.mock.invocationCallOrder[0]!).toBeLessThan(run.mock.invocationCallOrder[0]!);
 
     const html = await (await req(app, "/setup")).text();
-    expect(html).toMatch(/<input type="radio" name="aiMode" value="subscription" checked>/);
+    expect(html).toMatch(/<input type="radio" name="aiMode" value="subscription" checked=""\/?>/);
     expect(html).toContain("Claude Code 2.1.300 works.");
   });
 
@@ -444,23 +444,23 @@ describe("how the app reaches Claude", () => {
   test("the backup checkbox is disabled when no API keys are saved", async () => {
     const { checker } = fakeChecker(WORKS);
     const none = setup({ secrets: false, profile: false, checker });
-    expect(await (await req(none.app, "/setup")).text()).toMatch(/<input type="checkbox" name="useApiKeysWhenLimited" value="on" disabled>/);
+    expect(await (await req(none.app, "/setup")).text()).toMatch(/<input type="checkbox" name="useApiKeysWhenLimited" value="on" disabled=""\/?>/);
     // A posted tick without any key is not kept.
     await post(none.app, "/setup", subscriptionSetup({ useApiKeysWhenLimited: "on" }));
     expect(loadSettings(none.paths).ai.useApiKeysWhenLimited).toBe(false);
 
     const withKey = setup({ checker });
     const enabled = await (await req(withKey.app, "/setup")).text();
-    expect(enabled).toMatch(/<input type="checkbox" name="useApiKeysWhenLimited" value="on">/);
+    expect(enabled).toMatch(/<input type="checkbox" name="useApiKeysWhenLimited" value="on"\/?>/);
     await post(withKey.app, "/setup", subscriptionSetup({ useApiKeysWhenLimited: "on" }));
     expect(loadSettings(withKey.paths).ai.useApiKeysWhenLimited).toBe(true);
-    expect(await (await req(withKey.app, "/setup")).text()).toMatch(/name="useApiKeysWhenLimited" value="on" checked>/);
+    expect(await (await req(withKey.app, "/setup")).text()).toMatch(/name="useApiKeysWhenLimited" value="on" checked=""\/?>/);
   });
 
   test("the command path field defaults to claude and rejects an empty value", async () => {
     const { checker, run } = fakeChecker(WORKS);
     const { app, paths } = setup({ checker });
-    expect(await (await req(app, "/setup")).text()).toMatch(/<input type="text" id="claudeCommand" name="claudeCommand" value="claude">/);
+    expect(await (await req(app, "/setup")).text()).toMatch(/<input type="text"[^>]* id="claudeCommand" name="claudeCommand" value="claude"(?: aria-describedby="claudeCommand-hint")?\/?>/);
 
     const res = await post(app, "/setup", subscriptionSetup({ claudeCommand: "   " }));
     expect(res.status).toBe(400);
@@ -497,6 +497,47 @@ describe("how the app reaches Claude", () => {
     const html = await (await req(app, "/setup")).text();
     expect(html).toContain(NOT_LOGGED_IN);
     for (const secret of [API_KEY, APP_PASSWORD, BOT_TOKEN, "EXTRA_SECRET"]) expect(html).not.toContain(secret);
+  });
+
+  test("htmx request passes the csrf guard", async () => {
+    const { checker, run } = fakeChecker(WORKS);
+    const { app } = setup({ checker });
+    const res = await post(app, "/setup/check-claude-code", {}, { origin: `http://${HOST}`, "hx-request": "true" });
+    expect(res.status).not.toBe(403);
+    expect(res.status).toBe(302);
+    expect(run).toHaveBeenCalledWith(true);
+    // htmx follows the redirect and swaps the status panel out of the page it gets.
+    const html = await (await req(app, res.headers.get("location") ?? "/setup")).text();
+    expect(html).toMatch(/<div[^>]*id="claude-check-panel"[^>]*>[\s\S]*?Claude Code 2\.1\.300 works\./);
+  });
+
+  test("a check still running shows in the status panel", async () => {
+    const { app } = setup();
+    const html = await (await req(app, "/setup?checking=1")).text();
+    const panel = /<div[^>]*id="claude-check-panel"[^>]*>[\s\S]*?<\/div>/.exec(html)?.[0] ?? "";
+    expect(panel).toContain("The Claude Code check is still running. Reload this page in a minute to see its result.");
+  });
+
+  test("saved secrets are never in the page", async () => {
+    const { app, paths } = setup({ secrets: false, profile: false });
+    const res = await post(app, "/setup", {
+      ...VALID_SETUP,
+      anthropicApiKey: "sk-ant-api-SECRET-2",
+      gmailAppPassword: "pw-SECRET-1",
+      claudeSubscriptionTokens: "sk-ant-oat01-SECRET-3",
+    });
+    expect(res.status).toBe(302);
+    expect(loadSecrets(paths)).toMatchObject({
+      anthropicApiKey: "sk-ant-api-SECRET-2",
+      gmailAppPassword: "pw-SECRET-1",
+      claudeSubscriptionTokens: ["sk-ant-oat01-SECRET-3"],
+    });
+    for (const url of ["/setup", "/setup?saved=1", "/setup?checking=1"]) {
+      const html = await (await req(app, url)).text();
+      for (const secret of ["pw-SECRET-1", "sk-ant-api-SECRET-2", "sk-ant-oat01-SECRET-3", "SECRET"]) {
+        expect(html).not.toContain(secret);
+      }
+    }
   });
 });
 
@@ -727,7 +768,7 @@ describe("routing and setup", () => {
     expect(res.status).toBe(400);
     const html = await res.text();
     // One rendered message per invalid field (the CSS rule ".error" alone must not satisfy this).
-    expect(html.match(/<div class="error">/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    expect(html.match(/<div class="error[\s"]/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
     expect(html).not.toContain("sk-ant-test");
     expect(html).not.toContain(APP_PASSWORD);
     expect(loadSecrets(paths)).toBeNull();
@@ -816,11 +857,11 @@ describe("routing and setup", () => {
   test("setup page has a Portal applications section with the risk text and the defaults", async () => {
     const { app } = setup();
     const html = await (await req(app, "/setup")).text();
-    expect(html).toContain("<legend>Portal applications</legend>");
+    expect(html).toMatch(/<h2[^>]*>Portal applications<\/h2>/);
     expect(html).toContain("may break the terms of use of the portal");
     expect(html).toContain("get your account restricted");
     expect(html).toContain("must stay open");
-    expect(html).toMatch(/<option value="assisted" selected>/);
+    expect(html).toMatch(/<option value="assisted" selected="">/);
     expect(html).toMatch(/<option value="off"(?! selected)/);
     expect(html).toMatch(/<option value="auto"(?! selected)/);
     expect(html).toMatch(/name="dailyPortalCap"[^>]*value="20"/);
@@ -844,7 +885,7 @@ describe("routing and setup", () => {
       dailyCaps: { portal: 5 },
     });
     const html = await (await req(app, "/setup")).text();
-    expect(html).toMatch(/<option value="auto" selected>/);
+    expect(html).toMatch(/<option value="auto" selected="">/);
     expect(html).toMatch(/name="dailyPortalCap"[^>]*value="5"/);
     expect(html).toMatch(/name="portalPacingSeconds"[^>]*value="120"/);
   });
@@ -875,7 +916,7 @@ describe("routing and setup", () => {
       const res = await post(app, "/setup", { ...VALID_SETUP, anthropicApiKey: "", gmailAppPassword: "", ...bad });
       expect(res.status).toBe(400);
       const html = await res.text();
-      expect(html.match(/<div class="error">/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
+      expect(html.match(/<div class="error[\s"]/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
       expect(loadSettings(paths)).toEqual(before);
     }
   });
@@ -891,7 +932,7 @@ describe("routing and setup", () => {
     });
     expect(res.status).toBe(400);
     const html = await res.text();
-    expect(html.match(/<div class="error">/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
+    expect(html.match(/<div class="error[\s"]/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
     expect(loadSettings(paths)).toEqual(before);
   });
 
@@ -1075,7 +1116,7 @@ describe("jobs", () => {
 describe("security headers", () => {
   const EXPECTED: Record<string, string> = {
     "content-security-policy":
-      "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
     "referrer-policy": "same-origin",
@@ -1089,6 +1130,36 @@ describe("security headers", () => {
       for (const [name, value] of Object.entries(EXPECTED)) {
         expect(res.headers.get(name), `${url} ${name}`).toBe(value);
       }
+    }
+  });
+
+  test("no page has inline script or external url", async () => {
+    const { app, deps } = setup({ search: true });
+    deps.vault.set("careers.acme.com", "me@gmail.com", "Pa55word");
+    const pages: Array<[string, string]> = [];
+    const get = async (label: string, res: Response | Promise<Response>) => {
+      const r = await res;
+      expect(r.status, label).toBe(200);
+      pages.push([label, await r.text()]);
+    };
+    await get("jobs (empty)", req(app, "/jobs"));
+    await post(app, "/jobs", { text: POST });
+    await get("jobs (one job)", req(app, "/jobs"));
+    await get("job", req(app, "/jobs/1"));
+    await get("setup", req(app, "/setup"));
+    await get("logins", req(app, "/logins"));
+    await get("reveal", post(app, "/logins/reveal", { host: "careers.acme.com" }));
+    await get("search", req(app, "/search"));
+    expect(pages).toHaveLength(7);
+
+    for (const [label, html] of pages) {
+      expect(html, label).toMatch(/^<!doctype html>/i);
+      expect(html, label).not.toMatch(/<script(?![^>]*\ssrc="\/)[^>]*>/);
+      expect(html, label).not.toMatch(/<[a-z][^>]*\son[a-z]+=/i);
+      expect(html, label).not.toMatch(/<(?:link|script|img|iframe|source)\b[^>]*\s(?:src|href)="(?:https?:)?\/\//i);
+      expect(html, label).not.toMatch(/<form\b[^>]*\saction="(?:https?:)?\/\//i);
+      expect(html, label).not.toMatch(/url\(\s*["']?(?:https?:)?\/\//i);
+      expect(html, label).not.toContain("javascript:");
     }
   });
 
@@ -1221,7 +1292,7 @@ describe("needs input", () => {
     expect(page).toContain("Retry");
     expect(page).not.toContain('name="answer"');
     // The Retry form names the question too, so a click on an old page cannot resume a different one.
-    expect(page).toContain(`<input type="hidden" name="expectedQuestion" value="${NO_RESUME_QUESTION}">`);
+    expect(page).toContain(`<input type="hidden" name="expectedQuestion" value="${NO_RESUME_QUESTION}"/>`);
 
     addResume(paths, "General", "cv.pdf", new Uint8Array([1, 2, 3]));
     const res = await answerForm(app, id, "", NO_RESUME_QUESTION);
@@ -1251,7 +1322,7 @@ describe("needs input", () => {
       const { app, location } = await parkOn('What is your "notice" period & <b>CTC</b>?');
       const page = await (await req(app, location)).text();
       expect(page).toContain(
-        '<input type="hidden" name="expectedQuestion" value="What is your &quot;notice&quot; period &amp; &lt;b&gt;CTC&lt;/b&gt;?">',
+        '<input type="hidden" name="expectedQuestion" value="What is your &quot;notice&quot; period &amp; &lt;b&gt;CTC&lt;/b&gt;?"/>',
       );
       expect(page).not.toContain("<b>CTC</b>");
     });
@@ -1855,7 +1926,7 @@ describe("form channel: reason help texts (Q2, Q3)", () => {
     for (const code of codes) {
       const job = formJob(repo, { state: "needs_user", reason: `form: ${code}` });
       const html = await (await req(app, `/jobs/${job.id}`)).text();
-      const handoff = /<div class="warn"><strong>This application needs you\.<\/strong>([\s\S]*?)<form/.exec(html)?.[1] ?? "";
+      const handoff = /<div[^>]*class="warn\b[^"]*"[^>]*>(?:(?!<\/div>)[\s\S])*?<strong>This application needs you\.<\/strong>([\s\S]*?)<form/.exec(html)?.[1] ?? "";
       expect(handoff, code).toMatch(/<p>[^<]{20,}<\/p>/);
     }
   });
@@ -2337,7 +2408,7 @@ describe("logins page", () => {
 
   test("the nav links to the logins page", async () => {
     const { app } = setup();
-    expect(await (await req(app, "/jobs")).text()).toContain('<a href="/logins">Logins</a>');
+    expect(await (await req(app, "/jobs")).text()).toMatch(/<a href="\/logins"[^>]*>(?:(?!<\/a>)[\s\S])*Logins<\/span><\/a>/);
   });
 });
 
@@ -2409,6 +2480,6 @@ describe("found jobs", () => {
 
   test("every page links to Search", async () => {
     const { app } = setup();
-    expect(await (await req(app, "/jobs")).text()).toContain('<a href="/search">Search</a>');
+    expect(await (await req(app, "/jobs")).text()).toMatch(/<a href="\/search"[^>]*>(?:(?!<\/a>)[\s\S])*Search<\/span><\/a>/);
   });
 });
